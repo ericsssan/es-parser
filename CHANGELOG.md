@@ -6,6 +6,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **Deeply chained expressions and type operators no longer overflow the
+  stack.** Right-recursive paths skipped the nesting-depth guard: `a=a=…`
+  (and `||=`, `&&=`, `??=`), `a?b:a?b:…`, `a**a**…`, `a=>a=>…`,
+  `yield yield …`, nested call arguments, spreads and computed members, and
+  the TypeScript type operators `keyof`, `readonly`, `unique` and
+  `infer … extends`. A few kilobytes of such input crashed the host process
+  with SIGSEGV. The guard now sits on `parseExpressionPrec`, which parses every
+  expression operand, and on `parsePrimaryType`, which parses every
+  type-operator operand. Inputs that reach the cap get the usual
+  `maximum nesting depth (400) exceeded` diagnostic.
+  - The cap stays at 400. `parsePrimaryExpression` no longer counts a level of
+    its own, because every path into it already passes through a guarded
+    function. Parenthesised, array and object nesting keep the same capacity
+    as before. Across ~177k surveyed files (conformance suites and large
+    node_modules trees) the deepest real-world nesting is 146. The worst-case
+    stack at the cap is ~13 MiB in Debug and ~4 MiB in ReleaseSafe/ReleaseFast.
+    That fits Zig's default 16 MiB stacks in every mode, and an 8 MiB host
+    thread in optimized builds.
+  - Backtracking a speculative parse now frees the diagnostics it discards.
+    `restoreSpeculative` and five inline backtrack sites truncated the list
+    without freeing the messages, which leaked whenever a speculation had
+    emitted one. The depth guard firing inside `infer X extends …` is one way
+    to reach that.
+
 ### Changed
 
 - **Builds on Zig 0.17.0.** `minimum_zig_version` is now `0.17.0` (was

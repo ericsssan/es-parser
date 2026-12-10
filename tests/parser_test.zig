@@ -492,20 +492,178 @@ test "deeply nested input is rejected, not a stack overflow" {
     // An order of magnitude beyond the recursion cap — would overflow the
     // native stack if the depth guard were removed.
     const reps = @as(usize, Parser.max_recursion_depth) * 12;
-    try expectRejectsDeepNesting("", "(", "", reps, .js); // expressions (parsePrimaryExpression)
+    try expectRejectsDeepNesting("", "(", "", reps, .js); // expressions (parseExpressionPrec)
     try expectRejectsDeepNesting("", "{", "", reps, .js); // statements (parseStatement)
     try expectRejectsDeepNesting("let ", "[", "", reps, .js); // binding patterns (parseBindingPattern)
     try expectRejectsDeepNesting("type T=", "(", "", reps, .ts); // TS types (parseType)
     try expectRejectsDeepNesting("x=", "<a>", "1", reps, .tsx); // JSX (parseJsxElement)
-    // Prefix-operator recursion recurses on its operand, never re-entering
-    // parsePrimaryExpression — so each needs its own guard (parseUnaryOp,
-    // parseAwaitExpression, parseNewExpression).
+    // Prefix operators carry their own guard (parseUnaryOp,
+    // parseAwaitExpression, parseNewExpression); `new new …` recurses without
+    // passing through parseExpressionPrec.
     try expectRejectsDeepNesting("", "new ", "Foo()", reps, .js); // parseNewExpression
     try expectRejectsDeepNesting("x=", "!", "y", reps, .js); // parseUnaryOp (logical not)
     try expectRejectsDeepNesting("x=", "typeof ", "y", reps, .js); // parseUnaryOp (typeof)
     try expectRejectsDeepNesting("x=", "void ", "y", reps, .js); // parseUnaryOp (void)
     try expectRejectsDeepNesting("x=", "-", "y", reps, .js); // parseUnaryOp (unary minus)
     try expectRejectsDeepNesting("await ", "await ", "y", reps, .js); // parseAwaitExpression
+}
+
+// ── Right-recursive chains (depth guard on every operand) ───────────
+//
+// Right-associative chains, nested call arguments and TS type operators
+// recurse on their operand without passing through parsePrimaryExpression, so
+// depth is counted at parseExpressionPrec (every expression operand) and
+// parsePrimaryType (every type-operator operand). Each vector is `prefix ++ open×N ++ mid ++
+// close×N`, parsed as a module, and must stop at the cap with the nesting
+// diagnostic instead of overflowing the native stack.
+
+const ChainVector = struct {
+    lang: es_parser.token.Language,
+    prefix: []const u8,
+    open: []const u8,
+    mid: []const u8,
+    close: []const u8 = "",
+    /// False where the parser reaches the cap inside a speculative parse that
+    /// backtracks, dropping the diagnostic; the input must still be rejected.
+    nest_diag: bool = true,
+    /// False where the chain is an error at any depth (so it is skipped by the
+    /// clean-parse check below).
+    valid: bool = true,
+};
+
+const right_recursive_chains = [_]ChainVector{
+    .{ .lang = .js, .prefix = "x=", .open = "a=", .mid = "1;" },
+    .{ .lang = .js, .prefix = "x=", .open = "a||=", .mid = "1;" },
+    .{ .lang = .js, .prefix = "x=", .open = "a&&=", .mid = "1;" },
+    .{ .lang = .js, .prefix = "x=", .open = "a??=", .mid = "1;" },
+    .{ .lang = .js, .prefix = "x=", .open = "a?b:", .mid = "c;" },
+    .{ .lang = .js, .prefix = "x=", .open = "a?", .mid = "b", .close = ":c" },
+    .{ .lang = .js, .prefix = "x=", .open = "a**", .mid = "a;" },
+    .{ .lang = .js, .prefix = "x=", .open = "a=>", .mid = "1;" },
+    .{ .lang = .js, .prefix = "function*g(){x=", .open = "yield ", .mid = "1}" },
+    .{ .lang = .js, .prefix = "function*g(){x=", .open = "yield*", .mid = "1}" },
+    .{ .lang = .js, .prefix = "export default ", .open = "a=", .mid = "1;" },
+    .{ .lang = .js, .prefix = "for(x of ", .open = "a=", .mid = "b);" },
+    .{ .lang = .js, .prefix = "x=", .open = "f(", .mid = "0", .close = ")" },
+    .{ .lang = .js, .prefix = "x=", .open = "f(...", .mid = "0", .close = ")" },
+    .{ .lang = .js, .prefix = "x=", .open = "a?.(", .mid = "0", .close = ")" },
+    .{ .lang = .js, .prefix = "x=", .open = "a[", .mid = "0", .close = "]" },
+    .{ .lang = .ts, .prefix = "type T = ", .open = "keyof ", .mid = "A;" },
+    .{ .lang = .ts, .prefix = "type T = ", .open = "readonly ", .mid = "A[];", .valid = false }, // TS1354 when nested
+    .{ .lang = .ts, .prefix = "type T = A extends ", .open = "infer X extends ", .mid = "B ? 1 : 2;", .nest_diag = false, .valid = false },
+};
+
+/// Recursion-heavy paths that were already guarded: the costliest stack
+/// frames per level (class bodies, `for` statements, parens, type args).
+/// Used to check the cap fits a worker-thread stack.
+const heavy_nesting = [_]ChainVector{
+    .{ .lang = .js, .prefix = "x=", .open = "class{a=", .mid = "1", .close = "}" },
+    .{ .lang = .js, .prefix = "x=", .open = "class{[", .mid = "1", .close = "]}" },
+    .{ .lang = .js, .prefix = "", .open = "for(;;)", .mid = ";" },
+    .{ .lang = .js, .prefix = "x=", .open = "(", .mid = "1", .close = ")" },
+    .{ .lang = .js, .prefix = "x=", .open = "{a:", .mid = "1", .close = "}" },
+    .{ .lang = .ts, .prefix = "type T = ", .open = "A<", .mid = "B", .close = ">" },
+    .{ .lang = .ts, .prefix = "type T = ", .open = "(", .mid = "A", .close = ")" },
+    .{ .lang = .ts, .prefix = "x=", .open = "(x:", .mid = "A", .close = ")" },
+};
+
+fn buildChain(allocator: std.mem.Allocator, v: ChainVector, reps: usize) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.ensureTotalCapacity(allocator, v.prefix.len + reps * (v.open.len + v.close.len) + v.mid.len);
+    buf.appendSliceAssumeCapacity(v.prefix);
+    for (0..reps) |_| buf.appendSliceAssumeCapacity(v.open);
+    buf.appendSliceAssumeCapacity(v.mid);
+    for (0..reps) |_| buf.appendSliceAssumeCapacity(v.close);
+    return buf.toOwnedSlice(allocator);
+}
+
+const ChainOutcome = struct { errors: usize = 0, nest_diag: bool = false };
+
+fn parseChain(allocator: std.mem.Allocator, v: ChainVector, reps: usize) !ChainOutcome {
+    const src = try buildChain(allocator, v, reps);
+    defer allocator.free(src);
+    var lr = try Lexer.tokenizeWithLanguage(allocator, src, v.lang);
+    defer lr.deinit(allocator);
+    var tree = Parser.parseWithOptions(allocator, src, lr.tokens.slice(), .{ .language = v.lang, .is_module = true }) catch |e| {
+        if (e != error.ParseError) return e;
+        return .{ .errors = 1 };
+    };
+    defer tree.deinit(allocator);
+    var out: ChainOutcome = .{ .errors = tree.errors.len };
+    for (tree.errors) |d| {
+        if (std.mem.indexOf(u8, d.message, "maximum nesting depth") != null) out.nest_diag = true;
+    }
+    return out;
+}
+
+fn expectChainRejected(v: ChainVector, reps: usize) !void {
+    const out = try parseChain(testing.allocator, v, reps);
+    if (out.errors == 0 or (v.nest_diag and !out.nest_diag)) {
+        std.debug.print("not rejected at the depth cap: {s}{s}…{s}\n", .{ v.prefix, v.open, v.mid });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "right-recursive chains are rejected at the depth cap, not a stack overflow" {
+    for (right_recursive_chains) |v| try expectChainRejected(v, 50_000);
+    for (heavy_nesting) |v| try expectChainRejected(v, 50_000);
+}
+
+test "deep but realistic chains still parse cleanly under the depth cap" {
+    // Comfortably inside the cap: these shapes appear in generated and
+    // minified code and must not trip the guard.
+    const reps = 300;
+    for (right_recursive_chains) |v| {
+        if (!v.valid) continue;
+        const out = try parseChain(testing.allocator, v, reps);
+        if (out.errors != 0) {
+            std.debug.print("rejected at {d} levels: {s}{s}…{s}\n", .{ reps, v.prefix, v.open, v.mid });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Closure Compiler's unrolled MD5 (firebase-compat.js): 64 rounds of
+    // `a=(r=(i=(s=(t=…`, the deepest nesting found in real-world bundles.
+    const md5_round = ChainVector{ .lang = .js, .prefix = "var a,r,i,s,t;a=", .open = "(r=(i=(s=(t=", .mid = "r", .close = "))))" };
+    const out = try parseChain(testing.allocator, md5_round, 16);
+    try testing.expectEqual(@as(usize, 0), out.errors);
+}
+
+const ThreadJob = struct {
+    failed: ?[]const u8 = null,
+    err: ?anyerror = null,
+
+    fn run(job: *ThreadJob) void {
+        const all = right_recursive_chains ++ heavy_nesting;
+        for (all) |v| {
+            const out = parseChain(std.heap.c_allocator, v, 50_000) catch |e| {
+                job.err = e;
+                return;
+            };
+            if (out.errors == 0 or (v.nest_diag and !out.nest_diag)) {
+                job.failed = v.open;
+                return;
+            }
+        }
+    }
+};
+
+test "depth cap fits a worker-thread stack" {
+    // ez parses on `std.Thread` workers with the default stack
+    // (`std.Thread.SpawnConfig.default_stack_size`, 16 MiB). Optimized builds
+    // must also fit an 8 MiB host thread such as Node's main thread (ez.node).
+    const stack_size: usize = if (@import("builtin").mode == .debug)
+        std.Thread.SpawnConfig.default_stack_size
+    else
+        8 * 1024 * 1024;
+    var job: ThreadJob = .{};
+    const t = try std.Thread.spawn(.{ .stack_size = stack_size }, ThreadJob.run, .{&job});
+    t.join();
+    if (job.err) |e| return e;
+    if (job.failed) |open| {
+        std.debug.print("not rejected on a worker thread: {s}…\n", .{open});
+        return error.TestUnexpectedResult;
+    }
 }
 
 // ── Annex B: flag-less `\u{…}` in regex (web reality) vs TypeScript TS1538 ──

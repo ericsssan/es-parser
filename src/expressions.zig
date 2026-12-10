@@ -110,6 +110,14 @@ pub inline fn parseAssignmentExpression(p: *Parser) Error!NodeIndex {
 // =====================================================================
 
 fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
+    // Depth guard. Every expression operand is parsed through here, including
+    // the right-recursive edges that never pass through parsePrimaryExpression:
+    // assignment RHS, conditional branches, the `**` RHS, concise arrow
+    // bodies, `yield` operands, call/`new` arguments, computed members and
+    // spreads. Without it `a=a=a=…` and similar chains of a few kilobytes
+    // overflow the native stack.
+    try p.enterRecursion();
+    defer p.leaveRecursion();
     // `#x` as primary is only valid at relational precedence (LHS of `in`).
     // Set a one-shot flag so parsePrimary's .hash branch can validate.
     const saved_priv_lhs = p.private_in_lhs_allowed;
@@ -2457,8 +2465,10 @@ fn checkStrictOctalString(p: *Parser) !void {
 // =====================================================================
 
 pub fn parsePrimaryExpression(p: *Parser) Error!NodeIndex {
-    try p.enterRecursion();
-    defer p.leaveRecursion();
+    // No depth guard of its own: the only callers are parsePrefixExpression
+    // (reached solely from the guarded parseExpressionPrec) and the guarded
+    // parseNewExpression, so every recursion through here already counts one
+    // level. Counting again would halve the nesting real code may use.
     const tag = p.peek();
     return switch (tag) {
         .identifier, .escaped_keyword,
@@ -3012,7 +3022,7 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
         }
         // Backtrack — not a generic arrow
         p.tok_i = saved_tok;
-        p.diagnostics.shrinkRetainingCapacity(saved_diag);
+        p.truncateDiagnostics(saved_diag);
         p.nodes.len = @intCast(saved_nodes);
         p.extra_data.shrinkRetainingCapacity(saved_extra);
     }
@@ -7409,7 +7419,7 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
         }
 
         p.tok_i = saved_tok;
-        p.diagnostics.shrinkRetainingCapacity(saved_diag);
+        p.truncateDiagnostics(saved_diag);
         p.nodes.len = @intCast(saved_nodes);
         p.extra_data.shrinkRetainingCapacity(saved_extra);
     }
@@ -7610,7 +7620,7 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
     p.undoTokMuts(saved_mut_top);
     p.record_tok_muts = prev_record;
     p.tok_i = saved_tok;
-    p.diagnostics.shrinkRetainingCapacity(saved_diag_len);
+    p.truncateDiagnostics(saved_diag_len);
     p.nodes.len = @intCast(saved_nodes_len);
     p.extra_data.shrinkRetainingCapacity(saved_extra_len);
     return null;
