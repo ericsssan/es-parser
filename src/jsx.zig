@@ -134,6 +134,7 @@ fn parseJsxOpeningElement(p: *Parser) Error!NodeIndex {
 
     // Parse attributes until `>` or `/>`.
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     while (p.peek() != .greater_than and
         p.peek() != .slash and
@@ -379,6 +380,7 @@ fn emitJsxGap(p: *Parser, last_child_was_text: bool) !void {
 
 fn parseJsxChildren(p: *Parser) Error!SubRange {
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
     const starts = p.tok_starts_ptr;
     const lens = p.tok_lens_ptr;
     var last_child_was_text = false;

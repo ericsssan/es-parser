@@ -3279,6 +3279,7 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
 
     // Collect inner expressions into scratch space.
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     var async_has_trailing_comma = false;
     if (p.peek() != .r_paren) {
@@ -3563,6 +3564,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
 
     // Parse first expression (may include spread for arrow params).
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
     // Missing left operand e.g. `(, B)` or `(, )` — push .none placeholder and
     // let the comma loop consume the separator normally.
     if (p.peek() == .comma) {
@@ -4085,6 +4087,7 @@ inline fn parseAssignmentOrSpread(p: *Parser) Error!NodeIndex {
 fn parseArrayLiteral(p: *Parser) Error!NodeIndex {
     const open = p.advance(); // consume `[`
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
     // Array elements allow `in` even in for-loop context (for destructuring defaults)
     const saved_allow_in_arr = p.allow_in;
     p.allow_in = true;
@@ -4149,6 +4152,7 @@ fn parseArrayLiteral(p: *Parser) Error!NodeIndex {
 fn parseObjectLiteral(p: *Parser) Error!NodeIndex {
     const open = p.advance(); // consume `{`
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     // TS1117: track property names to detect duplicates.
     // Getter+setter pair with same name is allowed; all other duplicates are errors.
@@ -4462,6 +4466,7 @@ fn parseGetterSetter(p: *Parser) Error!NodeIndex {
 
     const params_range = if (accessor_tag == .kw_set) blk: {
         const scratch_top = p.scratchLen();
+        errdefer p.scratchPop(scratch_top);
 
         // TS: skip `this` parameter in setter: `set x(this: Type, value)`
         if (p.is_ts and p.peek() == .kw_this) {
@@ -4528,6 +4533,7 @@ fn parseGetterSetter(p: *Parser) Error!NodeIndex {
         // TS: getter can have a `this` parameter: `get x(this: Type)`
         if (p.is_ts and p.peek() == .kw_this) {
             const scratch_top = p.scratchLen();
+            errdefer p.scratchPop(scratch_top);
             const this_tok = p.advance();
             if (p.peek() == .colon) {
                 _ = try p.parseOptionalTypeAnnotation();
@@ -5286,6 +5292,7 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     defer p.class_body_depth -= 1;
 
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     while (true) {
         const tc = p.peek();
@@ -5765,6 +5772,7 @@ fn parseTemplateLiteralInner(p: *Parser, validate_escapes: bool) Error!NodeIndex
 
     // Template with substitutions: `head${expr}middle${expr}tail`
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     // Head text part.
     {
@@ -6354,6 +6362,7 @@ fn parseConditionalTail(p: *Parser, condition: NodeIndex) Error!NodeIndex {
 fn parseSequenceExpression(p: *Parser, first: NodeIndex) Error!NodeIndex {
     const comma_tok: u32 = p.tokIdx();
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
     try p.scratchPush(first);
 
     while (p.peek() == .comma) {
@@ -6411,6 +6420,7 @@ fn parseArgumentList(p: *Parser) Error!SubRange {
     p.allow_in = true;
     defer p.allow_in = saved_allow_in_args;
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     while (true) {
         const cur = p.peek();
@@ -6649,6 +6659,7 @@ fn parseFormalParameters(p: *Parser) Error!SubRange {
     p.in_fn_params = true;
     defer p.in_fn_params = prev_fp_params;
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     while (p.peek() != .r_paren and p.peek() != .eof) {
         const param = try parseBindingElement(p);
@@ -6952,6 +6963,7 @@ fn parseObjectBindingPattern(p: *Parser) Error!NodeIndex {
     p.allow_in = true;
     defer p.allow_in = saved_allow_in;
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     while (p.peek() != .r_brace and p.peek() != .eof) {
         if (p.peek() == .ellipsis) {
@@ -7085,6 +7097,7 @@ fn parseArrayBindingPattern(p: *Parser) Error!NodeIndex {
     p.allow_in = true;
     defer p.allow_in = saved_allow_in;
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     while (p.peek() != .r_bracket and p.peek() != .eof) {
         // Elision
@@ -7826,6 +7839,7 @@ fn looksLikeTsArrowParams(p: *Parser) bool {
 /// Parse formal parameters after `(` was already consumed.
 fn parseFormalParameters_inner(p: *Parser, _: u32) Error!SubRange {
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     while (p.peek() != .r_paren and p.peek() != .eof) {
         const param = try parseBindingElement(p);
