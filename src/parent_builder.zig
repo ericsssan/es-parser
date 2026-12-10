@@ -20,117 +20,138 @@ const SubRange = ast_mod.SubRange;
 pub const NONE: u32 = std.math.maxInt(u32);
 
 pub fn setChildParents(parents: []u32, extra: []const u32, tag: ast_mod.Node.Tag, data: ast_mod.Node.Data, idx: u32) void {
+    const setter: ParentSetter = .{ .parents = parents, .parent = idx };
+    forEachChild(extra, tag, data, &setter);
+}
+
+const ParentSetter = struct {
+    parents: []u32,
+    parent: u32,
+
+    inline fn visit(self: *const ParentSetter, child: NodeIndex) void {
+        sp(self.parents, child, self.parent);
+    }
+};
+
+/// Call `visitor.visit(child)` once for every direct child of a node, given
+/// its `tag`, `data` and the tree's `extra` array. Absent optional children
+/// arrive as `.none`, which the visitor must ignore. This switch is the single description of where each tag keeps its
+/// children (plain node indices in `lhs`/`rhs`, SubRanges into `extra`, or
+/// extra-data structs), so anything walking the tree uses it instead of
+/// guessing that `lhs`/`rhs` are nodes. The switch is exhaustive: a new tag
+/// does not compile until it is listed here.
+pub fn forEachChild(extra: []const u32, tag: ast_mod.Node.Tag, data: ast_mod.Node.Data, visitor: anytype) void {
     const lhs = data.lhs;
     const rhs = data.rhs;
     switch (tag) {
         .root => {
-            spSub(parents, extra, @intFromEnum(lhs), @intFromEnum(rhs), idx);
+            visitSub(extra, @intFromEnum(lhs), @intFromEnum(rhs), visitor);
         },
         .block_stmt, .static_block => {
-            spSub(parents, extra, @intFromEnum(lhs), @intFromEnum(rhs), idx);
+            visitSub(extra, @intFromEnum(lhs), @intFromEnum(rhs), visitor);
         },
         .if_stmt => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .if_else_stmt => {
             const ed = extraData(ast_mod.IfData, extra, @intFromEnum(rhs));
-            sp(parents, lhs,           idx);
-            sp(parents, ed.consequent, idx);
-            sp(parents, ed.alternate,  idx);
+            visitor.visit(lhs);
+            visitor.visit(ed.consequent);
+            visitor.visit(ed.alternate);
         },
         .while_stmt, .do_while_stmt => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .for_stmt => {
             const ed = extraData(ast_mod.ForData, extra, @intFromEnum(lhs));
-            sp(parents, ed.init,      idx);
-            sp(parents, ed.condition, idx);
-            sp(parents, ed.update,    idx);
-            sp(parents, rhs,          idx);
+            visitor.visit(ed.init);
+            visitor.visit(ed.condition);
+            visitor.visit(ed.update);
+            visitor.visit(rhs);
         },
         .for_in_stmt, .for_of_stmt, .for_await_of_stmt => {
             const ed = extraData(ast_mod.ForInOfData, extra, @intFromEnum(lhs));
-            sp(parents, ed.binding, idx);
-            sp(parents, ed.expr,    idx);
-            sp(parents, ed.body,    idx);
+            visitor.visit(ed.binding);
+            visitor.visit(ed.expr);
+            visitor.visit(ed.body);
         },
         .switch_stmt => {
             const sub = extraData(SubRange, extra, @intFromEnum(rhs));
-            sp(parents, lhs, idx);
-            spSub(parents, extra, sub.start, sub.end, idx);
+            visitor.visit(lhs);
+            visitSub(extra, sub.start, sub.end, visitor);
         },
         .switch_case => {
             const sub = extraData(SubRange, extra, @intFromEnum(rhs));
-            sp(parents, lhs, idx);
-            spSub(parents, extra, sub.start, sub.end, idx);
+            visitor.visit(lhs);
+            visitSub(extra, sub.start, sub.end, visitor);
         },
         .switch_default => {
             const sub = extraData(SubRange, extra, @intFromEnum(rhs));
-            spSub(parents, extra, sub.start, sub.end, idx);
+            visitSub(extra, sub.start, sub.end, visitor);
         },
         .try_stmt => {
             const ed = extraData(ast_mod.TryData, extra, @intFromEnum(rhs));
-            sp(parents, lhs,             idx);
-            sp(parents, ed.catch_node,   idx);
-            sp(parents, ed.finally_body, idx);
+            visitor.visit(lhs);
+            visitor.visit(ed.catch_node);
+            visitor.visit(ed.finally_body);
         },
         .catch_clause => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .expression_stmt, .return_stmt, .throw_stmt => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .labeled_stmt => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .break_label, .continue_label => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .with_stmt => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .var_decl, .let_decl, .const_decl => {
-            spSub(parents, extra, @intFromEnum(lhs), @intFromEnum(rhs), idx);
+            visitSub(extra, @intFromEnum(lhs), @intFromEnum(rhs), visitor);
         },
         .declarator => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
         .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
         .ts_declare_function,
         => {
             const ed = extraData(ast_mod.FnData, extra, @intFromEnum(lhs));
-            sp(parents, ed.name, idx);
-            spSub(parents, extra, ed.type_params, ed.type_params_end, idx);
-            spSub(parents, extra, ed.params, ed.params_end, idx);
-            sp(parents, ed.return_type, idx);
-            sp(parents, ed.body, idx);
+            visitor.visit(ed.name);
+            visitSub(extra, ed.type_params, ed.type_params_end, visitor);
+            visitSub(extra, ed.params, ed.params_end, visitor);
+            visitor.visit(ed.return_type);
+            visitor.visit(ed.body);
         },
         .arrow_fn, .async_arrow_fn => {
             const ed = extraData(ast_mod.ArrowData, extra, @intFromEnum(lhs));
             if (ed.type_params_end > ed.type_params) {
-                spSub(parents, extra, ed.type_params, ed.type_params_end, idx);
+                visitSub(extra, ed.type_params, ed.type_params_end, visitor);
             }
-            spSub(parents, extra, ed.params_start, ed.params_end, idx);
-            sp(parents, ed.return_type, idx);
-            sp(parents, ed.body, idx);
+            visitSub(extra, ed.params_start, ed.params_end, visitor);
+            visitor.visit(ed.return_type);
+            visitor.visit(ed.body);
         },
 
         .class_decl, .class_expr => {
             const ed = extraData(ast_mod.ClassData, extra, @intFromEnum(lhs));
-            sp(parents, ed.name,        idx);
-            spSub(parents, extra, ed.type_params, ed.type_params_end, idx);
-            sp(parents, ed.super_class, idx);
-            sp(parents, ed.body,        idx);
+            visitor.visit(ed.name);
+            visitSub(extra, ed.type_params, ed.type_params_end, visitor);
+            visitor.visit(ed.super_class);
+            visitor.visit(ed.body);
         },
         .class_body => {
-            spSub(parents, extra, @intFromEnum(lhs), @intFromEnum(rhs), idx);
+            visitSub(extra, @intFromEnum(lhs), @intFromEnum(rhs), visitor);
         },
         .method_def, .computed_method_def,
         .getter_def, .computed_getter_def,
@@ -138,82 +159,82 @@ pub fn setChildParents(parents: []u32, extra: []const u32, tag: ast_mod.Node.Tag
         .constructor_def,
         => {
             const ed = extraData(ast_mod.MethodData, extra, @intFromEnum(rhs));
-            sp(parents, lhs, idx);
-            spSub(parents, extra, ed.type_params, ed.type_params_end, idx);
-            spSub(parents, extra, ed.params_start, ed.params_end, idx);
-            sp(parents, ed.return_type, idx);
-            sp(parents, ed.body, idx);
+            visitor.visit(lhs);
+            visitSub(extra, ed.type_params, ed.type_params_end, visitor);
+            visitSub(extra, ed.params_start, ed.params_end, visitor);
+            visitor.visit(ed.return_type);
+            visitor.visit(ed.body);
         },
         .property_def, .computed_property_def => {
             const pd = extraData(ast_mod.PropertyData, extra, @intFromEnum(rhs));
-            sp(parents, lhs, idx);
-            sp(parents, pd.value, idx);
-            sp(parents, pd.type_annotation, idx);
+            visitor.visit(lhs);
+            visitor.visit(pd.value);
+            visitor.visit(pd.type_annotation);
         },
         .formal_parameters => {
-            spSub(parents, extra, @intFromEnum(lhs), @intFromEnum(rhs), idx);
+            visitSub(extra, @intFromEnum(lhs), @intFromEnum(rhs), visitor);
         },
         .import_decl => {
             if (lhs != .none) {
                 const ed = extraData(ast_mod.ImportData, extra, @intFromEnum(lhs));
-                spSub(parents, extra, ed.specifiers_start, ed.specifiers_end, idx);
-                sp(parents, ed.source, idx);
+                visitSub(extra, ed.specifiers_start, ed.specifiers_end, visitor);
+                visitor.visit(ed.source);
             } else if (rhs != .none) {
-                sp(parents, rhs, idx);
+                visitor.visit(rhs);
             }
         },
         .import_specifier => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .import_default_specifier, .import_namespace_specifier => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .export_specifier => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .export_named => {
             if (rhs == .none) {
-                sp(parents, lhs, idx);
+                visitor.visit(lhs);
             } else {
-                spSub(parents, extra, @intFromEnum(lhs), @intFromEnum(rhs), idx);
+                visitSub(extra, @intFromEnum(lhs), @intFromEnum(rhs), visitor);
             }
         },
         .export_named_from => {
             const ed = extraData(ast_mod.ImportData, extra, @intFromEnum(lhs));
-            spSub(parents, extra, ed.specifiers_start, ed.specifiers_end, idx);
-            sp(parents, ed.source, idx);
+            visitSub(extra, ed.specifiers_start, ed.specifiers_end, visitor);
+            visitor.visit(ed.source);
         },
         .export_default_expr, .export_default_fn, .export_default_class => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .export_all => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .new_target, .import_meta => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .array_literal, .object_literal, .template_literal,
         .array_pattern, .object_pattern,
         .sequence_expr, .jsx_fragment,
         => {
-            spSub(parents, extra, @intFromEnum(lhs), @intFromEnum(rhs), idx);
+            visitSub(extra, @intFromEnum(lhs), @intFromEnum(rhs), visitor);
         },
         .call_expr, .optional_call_expr, .new_expr => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
             if (rhs != .none) {
                 const sub = extraData(SubRange, extra, @intFromEnum(rhs));
-                spSub(parents, extra, sub.start, sub.end, idx);
+                visitSub(extra, sub.start, sub.end, visitor);
             }
         },
         .member_expr, .optional_member_expr,
         .computed_member_expr, .optional_computed_member_expr,
         => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .property_ident, .property_literal => {},
         .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
@@ -229,8 +250,8 @@ pub fn setChildParents(parents: []u32, extra: []const u32, tag: ast_mod.Node.Tag
         .logical_and_assign, .logical_or_assign, .nullish_assign,
         .assignment_pattern, .tagged_template,
         => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .unary_plus, .unary_minus, .bitwise_not, .logical_not,
         .typeof_expr, .void_expr, .delete_expr, .await_expr,
@@ -239,89 +260,89 @@ pub fn setChildParents(parents: []u32, extra: []const u32, tag: ast_mod.Node.Tag
         .spread_element,
         .grouping_expr, .ts_non_null_expr,
         => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .ts_as_expr, .ts_satisfies_expr => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .import_expr => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .rest_element => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .ts_type_assertion => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .conditional => {
             const ed = extraData(ast_mod.Conditional, extra, @intFromEnum(rhs));
-            sp(parents, lhs,           idx);
-            sp(parents, ed.consequent, idx);
-            sp(parents, ed.alternate,  idx);
+            visitor.visit(lhs);
+            visitor.visit(ed.consequent);
+            visitor.visit(ed.alternate);
         },
         .property, .computed_property => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .shorthand_property => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .ts_interface_decl => {
             const ed = extraData(ast_mod.InterfaceData, extra, @intFromEnum(lhs));
-            spSub(parents, extra, ed.type_params,   ed.type_params_end, idx);
-            spSub(parents, extra, ed.extends_start, ed.extends_end,     idx);
-            spSub(parents, extra, ed.body_start,    ed.body_end,        idx);
-            sp(parents, rhs, idx); // rhs = name Identifier
+            visitSub(extra, ed.type_params, ed.type_params_end, visitor);
+            visitSub(extra, ed.extends_start, ed.extends_end, visitor);
+            visitSub(extra, ed.body_start, ed.body_end, visitor);
+            visitor.visit(rhs); // rhs = name Identifier
         },
         .ts_type_alias_decl => {
             const ed = extraData(ast_mod.TypeAliasData, extra, @intFromEnum(lhs));
-            spSub(parents, extra, ed.type_params, ed.type_params_end, idx);
-            sp(parents, ed.type_node, idx);
-            sp(parents, rhs, idx); // rhs = name Identifier
+            visitSub(extra, ed.type_params, ed.type_params_end, visitor);
+            visitor.visit(ed.type_node);
+            visitor.visit(rhs); // rhs = name Identifier
         },
         .ts_enum_decl => {
             const ed = extraData(ast_mod.EnumData, extra, @intFromEnum(lhs));
-            spSub(parents, extra, ed.members_start, ed.members_end, idx);
+            visitSub(extra, ed.members_start, ed.members_end, visitor);
         },
         .ts_enum_member => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .ts_namespace_decl, .ts_module_decl => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .jsx_element => {
             const ed = extraData(ast_mod.JsxElementData, extra, @intFromEnum(lhs));
-            sp(parents, ed.opening, idx);
-            spSub(parents, extra, ed.children_start, ed.children_end, idx);
-            sp(parents, ed.closing, idx);
+            visitor.visit(ed.opening);
+            visitSub(extra, ed.children_start, ed.children_end, visitor);
+            visitor.visit(ed.closing);
         },
         .jsx_self_closing, .jsx_opening_element => {
             const ed = extraData(ast_mod.JsxOpeningData, extra, @intFromEnum(lhs));
-            sp(parents, ed.name, idx);
-            spSub(parents, extra, ed.attrs_start, ed.attrs_end, idx);
+            visitor.visit(ed.name);
+            visitSub(extra, ed.attrs_start, ed.attrs_end, visitor);
         },
         .jsx_closing_element => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .jsx_attribute => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .jsx_spread_attribute => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .jsx_expression_container, .jsx_spread_child => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .jsx_member_expr, .jsx_namespaced_name => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .empty_stmt, .break_stmt, .continue_stmt,
         .debugger_stmt, .this_expr, .super_expr,
@@ -331,83 +352,83 @@ pub fn setChildParents(parents: []u32, extra: []const u32, tag: ast_mod.Node.Tag
         .ts_infer_type, .ts_type_query,
         => {},
         .ts_parameter_property => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .ts_type_literal, .ts_mapped_type, .ts_template_literal_type => {
-            spSub(parents, extra, @intFromEnum(lhs), @intFromEnum(rhs), idx);
+            visitSub(extra, @intFromEnum(lhs), @intFromEnum(rhs), visitor);
         },
         .ts_function_type, .ts_constructor_type => {
             const ed = extraData(ast_mod.FnData, extra, @intFromEnum(lhs));
-            spSub(parents, extra, ed.params, ed.params_end, idx);
-            sp(parents, ed.body, idx);
+            visitSub(extra, ed.params, ed.params_end, visitor);
+            visitor.visit(ed.body);
             if (ed.type_params_end > ed.type_params) {
-                spSub(parents, extra, ed.type_params, ed.type_params_end, idx);
+                visitSub(extra, ed.type_params, ed.type_params_end, visitor);
             }
         },
         .ts_type_reference => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
             if (rhs != .none) {
                 const sr = extraData(ast_mod.SubRange, extra, @intFromEnum(rhs));
-                spSub(parents, extra, sr.start, sr.end, idx);
+                visitSub(extra, sr.start, sr.end, visitor);
             }
         },
         .identifier => {
-            sp(parents, rhs, idx);
+            visitor.visit(rhs);
         },
         .ts_type_annotation => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .ts_array_type => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .ts_indexed_access_type => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .ts_keyof_type, .ts_typeof_type, .ts_parenthesized_type => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .ts_type_predicate => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .ts_union_type, .ts_intersection_type, .ts_tuple_type, .ts_conditional_type => {
-            spSub(parents, extra, @intFromEnum(lhs), @intFromEnum(rhs), idx);
+            visitSub(extra, @intFromEnum(lhs), @intFromEnum(rhs), visitor);
         },
         .ts_call_signature, .ts_construct_signature, .ts_method_signature => {
             const ed = extraData(ast_mod.InterfaceSigData, extra, @intFromEnum(lhs));
-            if (tag == .ts_method_signature) sp(parents, ed.key, idx);
-            spSub(parents, extra, ed.type_params, ed.type_params_end, idx);
-            spSub(parents, extra, ed.params_start, ed.params_end, idx);
-            sp(parents, ed.return_type, idx);
+            if (tag == .ts_method_signature) visitor.visit(ed.key);
+            visitSub(extra, ed.type_params, ed.type_params_end, visitor);
+            visitSub(extra, ed.params_start, ed.params_end, visitor);
+            visitor.visit(ed.return_type);
         },
         .ts_property_signature => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .ts_named_tuple_member => {
             // lhs = element type; rhs is an optional flag (.root/.none), not a node.
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .ts_index_signature => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .decorator => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
         },
         .ts_instantiation_expr => {
-            sp(parents, lhs, idx);
+            visitor.visit(lhs);
             if (rhs != .none) {
                 const sr = extraData(ast_mod.SubRange, extra, @intFromEnum(rhs));
-                spSub(parents, extra, sr.start, sr.end, idx);
+                visitSub(extra, sr.start, sr.end, visitor);
             }
         },
         .ts_type_parameter => {
-            sp(parents, lhs, idx);
-            sp(parents, rhs, idx);
+            visitor.visit(lhs);
+            visitor.visit(rhs);
         },
         .ts_import_type => {
             // No AST children — argument string and qualifier dot-chain are
@@ -450,10 +471,10 @@ inline fn sp(parents: []u32, child: NodeIndex, parent: u32) void {
     if (ci < parents.len) parents[ci] = parent;
 }
 
-/// Set parents[child] = parent for every NodeIndex in extra[start..end].
-inline fn spSub(parents: []u32, extra: []const u32, start: u32, end: u32, parent: u32) void {
+/// Visit every NodeIndex in extra[start..end].
+inline fn visitSub(extra: []const u32, start: u32, end: u32, visitor: anytype) void {
     if (start >= end or end > extra.len) return;
-    for (extra[start..end]) |ci| sp(parents, @enumFromInt(ci), parent);
+    for (extra[start..end]) |ci| visitor.visit(@enumFromInt(ci));
 }
 
 /// Read an extra-data struct from the flat u32 array without going through Ast.

@@ -31,6 +31,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     without freeing the messages, which leaked whenever a speculation had
     emitted one. The depth guard firing inside `infer X extends …` is one way
     to reach that.
+- **Arrow parameter defaults no longer send the parser into an endless
+  recursion.** The walks that look for `yield` / `await` in arrow parameter
+  defaults (`containsNodeTag`, `containsAwaitIdentifier`) treated `lhs` / `rhs`
+  as node indices for every node tag. For arrays, objects, calls,
+  conditionals, classes and other tags those fields index `extra_data`, so the
+  walk wandered into unrelated nodes. It could then cycle until the stack
+  overflowed, on a few dozen bytes:
+  `function t(){} var f = ({ [t()]: x } = {}) => {};` as a module, or
+  `function* g() { (a = class { [yield]() {} }) => {}; }` in any mode.
+  - Both walks are now iterative. They take each tag's children from
+    `parent_builder.forEachChild`, and a visit budget of the node count bounds
+    them even on a malformed tree. `forEachChild` is the per-tag child layout
+    that `setChildParents` used, extracted so the two can't drift apart. The
+    switch is exhaustive, and `buildParentsOnly` output and speed are
+    unchanged.
+  - Following the real children also fixes a missed early error:
+    `function* g() { (a = b ? yield : c) => {}; }` is now rejected. A class
+    in a default contributes only its heritage and computed keys, per the
+    ClassTail `Contains` rules.
 
 ### Changed
 

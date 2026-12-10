@@ -23,6 +23,7 @@ const TokenTag = Token.Tag;
 // to an opaque-pointer design with function pointers.  For now we
 // import directly.
 const parser_mod = @import("parser.zig");
+const parent_builder = @import("parent_builder.zig");
 pub const Parser = parser_mod.Parser;
 const Error = parser_mod.Error;
 
@@ -2105,119 +2106,163 @@ fn isHexDigit(c: u8) bool {
     return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
 }
 
-/// Walk AST and return true if `node` (or any descendant, stopping at function
-/// boundaries) has the given tag. Used to detect yield_expr/await_expr in
-/// arrow param defaults (ArrowParameters Contains YieldExpression/AwaitExpression).
-fn containsNodeTag(p: *Parser, node: NodeIndex, target: ast.Node.Tag) bool {
-    if (node == .none) return false;
-    const idx = node.toInt();
-    if (idx >= p.nodes.len) return false;
-    const tag = p.node_tags_ptr[idx];
-    if (tag == target) return true;
-    switch (tag) {
-        // Stop at function/arrow boundaries — they have their own Yield/Await context.
-        .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-        .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-        .method_def, .getter_def, .setter_def,
-        .arrow_fn, .async_arrow_fn,
-        => return false,
-        else => {},
+/// Bounded, iterative walk over an already-built expression subtree.
+///
+/// Children come from `parent_builder.forEachChild`, which knows where every
+/// tag keeps its children, so a SubRange bound or extra-data index is never
+/// mistaken for a node index. Following such a value as a node is what made
+/// the previous recursive walks loop without end. Each popped node consumes
+/// one unit of a budget of `nodes.len`, so the walk stops even on a malformed
+/// tree; a real subtree never exhausts it, because it visits each node once.
+const SubtreeWalk = struct {
+    p: *Parser,
+    stack: std.ArrayList(NodeIndex) = .empty,
+    budget: usize,
+    oom: bool = false,
+
+    fn init(p: *Parser, root: NodeIndex) Error!SubtreeWalk {
+        var w: SubtreeWalk = .{ .p = p, .budget = p.nodes.len };
+        try w.push(root);
+        return w;
     }
-    const data = p.node_data_ptr[idx];
-    if (containsNodeTag(p, data.lhs, target)) return true;
-    switch (tag) {
-        .array_literal, .array_pattern, .object_literal, .object_pattern,
-        .var_decl, .let_decl, .const_decl, .sequence_expr,
-        => {
-            var i = data.lhs.toInt();
-            while (i < data.rhs.toInt()) : (i += 1) {
-                const child = NodeIndex.fromInt(p.extra_data.items[i]);
-                if (containsNodeTag(p, child, target)) return true;
-            }
-            return false;
-        },
-        // call_expr and optional_call_expr store args via extra_data SubRange.
-        // data.lhs = callee (already checked above), data.rhs = extra index to SubRange.
-        .call_expr, .optional_call_expr => {
-            const range_idx = data.rhs.toInt();
-            if (range_idx + 1 < p.extra_data.items.len) {
-                const arg_start = p.extra_data.items[range_idx];
-                const arg_end = p.extra_data.items[range_idx + 1];
-                var i = arg_start;
-                while (i < arg_end) : (i += 1) {
-                    const arg = NodeIndex.fromInt(p.extra_data.items[i]);
-                    if (containsNodeTag(p, arg, target)) return true;
-                }
-            }
-            return false;
-        },
-        else => {},
+
+    fn deinit(w: *SubtreeWalk) void {
+        w.stack.deinit(w.p.gpa);
     }
-    if (containsNodeTag(p, data.rhs, target)) return true;
+
+    fn push(w: *SubtreeWalk, node: NodeIndex) Error!void {
+        if (node == .none or node.toInt() >= w.p.nodes.len) return;
+        try w.stack.append(w.p.gpa, node);
+    }
+
+    /// `forEachChild` callback.
+    pub fn visit(w: *SubtreeWalk, child: NodeIndex) void {
+        w.push(child) catch {
+            w.oom = true;
+        };
+    }
+
+    /// Next node to inspect, or null once the subtree (or the budget) is spent.
+    fn next(w: *SubtreeWalk) Error!?NodeIndex {
+        if (w.oom) return error.OutOfMemory;
+        if (w.budget == 0) return null;
+        const node = w.stack.pop() orelse return null;
+        w.budget -= 1;
+        return node;
+    }
+
+    /// Queue every direct child of `node`.
+    fn pushChildren(w: *SubtreeWalk, node: NodeIndex) void {
+        const idx = node.toInt();
+        parent_builder.forEachChild(w.p.extra_data.items, w.p.node_tags_ptr[idx], w.p.node_data_ptr[idx], w);
+    }
+
+    /// Read an extra-data struct, or null if it does not fit in extra_data.
+    fn extraStruct(w: *const SubtreeWalk, comptime T: type, index: u32) ?T {
+        const items = w.p.extra_data.items;
+        const n = @import("meta_compat.zig").fieldCount(T);
+        if (@as(u64, index) + n > items.len) return null;
+        var result: T = undefined;
+        inline for (0..n) |i| {
+            const name = comptime @import("meta_compat.zig").structFieldName(T, i);
+            const raw = items[index + i];
+            @field(result, name) = if (@FieldType(T, name) == NodeIndex) NodeIndex.fromInt(raw) else raw;
+        }
+        return result;
+    }
+
+    /// Queue what a class contributes to `Contains`: its heritage and the
+    /// computed keys of its elements (ClassTail static semantics). Bodies,
+    /// field initializers and static blocks have their own context.
+    fn pushClassParts(w: *SubtreeWalk, node: NodeIndex) Error!void {
+        const p = w.p;
+        const cd = w.extraStruct(ast.ClassData, p.node_data_ptr[node.toInt()].lhs.toInt()) orelse return;
+        try w.push(cd.super_class);
+        if (cd.body == .none or cd.body.toInt() >= p.nodes.len) return;
+        if (p.node_tags_ptr[cd.body.toInt()] != .class_body) return;
+        const body = p.node_data_ptr[cd.body.toInt()];
+        const start = body.lhs.toInt();
+        const end = body.rhs.toInt();
+        if (start >= end or end > p.extra_data.items.len) return;
+        for (p.extra_data.items[start..end]) |raw| {
+            const member = NodeIndex.fromInt(raw);
+            if (member == .none or member.toInt() >= p.nodes.len) continue;
+            switch (p.node_tags_ptr[member.toInt()]) {
+                .computed_method_def, .computed_getter_def, .computed_setter_def,
+                .computed_property_def,
+                => try w.push(p.node_data_ptr[member.toInt()].lhs),
+                else => {},
+            }
+        }
+    }
+};
+
+/// True if `node` or any descendant has tag `target`, without entering nested
+/// functions (they have their own Yield/Await context). Implements
+/// "ArrowParameters Contains YieldExpression/AwaitExpression" for arrow
+/// parameter defaults.
+fn containsNodeTag(p: *Parser, node: NodeIndex, target: ast.Node.Tag) Error!bool {
+    var w = try SubtreeWalk.init(p, node);
+    defer w.deinit();
+    while (try w.next()) |n| {
+        const tag = p.node_tags_ptr[n.toInt()];
+        if (tag == target) return true;
+        switch (tag) {
+            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
+            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
+            .method_def, .getter_def, .setter_def, .constructor_def,
+            .arrow_fn, .async_arrow_fn,
+            => {},
+            // A computed key is evaluated in the enclosing context.
+            .computed_method_def, .computed_getter_def, .computed_setter_def,
+            => try w.push(p.node_data_ptr[n.toInt()].lhs),
+            .class_expr, .class_decl => try w.pushClassParts(n),
+            else => w.pushChildren(n),
+        }
+    }
     return false;
 }
 
-fn containsAwaitIdentifier(p: *Parser, node: NodeIndex, depth: u32) bool {
-    // Depth guard: a defensive bound against following a non-node value as a
-    // NodeIndex (the SubRange tags below are the known case, handled directly,
-    // but the bound also covers any other tag whose lhs/rhs isn't a node).
-    // Real parameter ASTs nest far shallower than this.
-    if (node == .none or depth > 256) return false;
-    const idx = node.toInt();
-    const tag = p.node_tags_ptr[idx];
-    const data = p.node_data_ptr[idx];
-    if (tag == .identifier) {
-        const tok = p.node_main_token_ptr[idx];
-        if (p.tokenTagAt(tok) == .kw_await) return true;
+/// True if an `await` IdentifierReference occurs in `node` (an async arrow
+/// parameter), where `await` is reserved.
+fn containsAwaitIdentifier(p: *Parser, node: NodeIndex) Error!bool {
+    var w = try SubtreeWalk.init(p, node);
+    defer w.deinit();
+    while (try w.next()) |n| {
+        const idx = n.toInt();
+        const tag = p.node_tags_ptr[idx];
+        const data = p.node_data_ptr[idx];
+        switch (tag) {
+            .identifier => {
+                if (p.tokenTagAt(p.node_main_token_ptr[idx]) == .kw_await) return true;
+                w.pushChildren(n);
+            },
+            // Functions and methods have their own [Await] context. Async
+            // arrows stop too: their body has [Await] anyway, so an await
+            // there is an await_expr, not an identifier.
+            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
+            .method_def, .getter_def, .setter_def, .constructor_def,
+            .async_arrow_fn,
+            => {},
+            .computed_method_def, .computed_getter_def, .computed_setter_def,
+            => try w.push(data.lhs),
+            // Arrow functions inherit [Await]: walk the params, not the body
+            // (parsed in its own scope).
+            .arrow_fn => {
+                const ad = w.extraStruct(ast.ArrowData, data.lhs.toInt()) orelse continue;
+                if (ad.params_start < ad.params_end and ad.params_end <= p.extra_data.items.len) {
+                    for (p.extra_data.items[ad.params_start..ad.params_end]) |raw| {
+                        try w.push(NodeIndex.fromInt(raw));
+                    }
+                }
+            },
+            // A property key is just a name (reserved words allowed); only the
+            // value is an expression.
+            .property, .computed_property => try w.push(data.rhs),
+            .class_expr, .class_decl => try w.pushClassParts(n),
+            else => w.pushChildren(n),
+        }
     }
-    // Stop at function boundaries — those have their own [Await] context.
-    // Class member methods stop (own [Await]). Arrow functions inherit
-    // [Await] from parent, so we descend into their params (but NOT body —
-    // body inherits but is parsed in its own scope). Async arrows stop
-    // because their body has [Await]=true regardless and any await there
-    // would be an await_expr, not an identifier.
-    switch (tag) {
-        .fn_expr, .async_fn_expr, .generator_fn_expr,
-        .method_def, .getter_def, .setter_def,
-        .async_arrow_fn,
-        => return false,
-        .arrow_fn => {
-            // data.lhs is an extra-data index to ArrowData; decode it and
-            // walk only params, skipping body.
-            const ed_idx = data.lhs.toInt();
-            if (ed_idx + 2 >= p.extra_data.items.len) return false;
-            const params_start = p.extra_data.items[ed_idx];
-            const params_end = p.extra_data.items[ed_idx + 1];
-            var i: u32 = params_start;
-            while (i < params_end) : (i += 1) {
-                const child = NodeIndex.fromInt(p.extra_data.items[i]);
-                if (containsAwaitIdentifier(p, child, depth + 1)) return true;
-            }
-            return false;
-        },
-        // For property nodes the key (data.lhs) is just a name — reserved
-        // words allowed there. Only the value (data.rhs) is an expression.
-        .property, .computed_property => return containsAwaitIdentifier(p, data.rhs, depth + 1),
-        // SubRange tags: data.{lhs,rhs} are start/end indices into extra_data,
-        // NOT node indices — walk the range. This MUST be handled here (with a
-        // `return`), before the generic lhs/rhs follow below, which would read
-        // the start index as a node and can recurse without bound (e.g. on
-        // `async ([...x]) => {}`).
-        .array_literal, .array_pattern, .object_literal, .object_pattern,
-        .var_decl, .let_decl, .const_decl, .sequence_expr,
-        => {
-            var i = data.lhs.toInt();
-            while (i < data.rhs.toInt()) : (i += 1) {
-                const child = NodeIndex.fromInt(p.extra_data.items[i]);
-                if (containsAwaitIdentifier(p, child, depth + 1)) return true;
-            }
-            return false;
-        },
-        else => {},
-    }
-    // Generic children: for the remaining tags lhs/rhs are node indices.
-    if (data.lhs != .none and containsAwaitIdentifier(p, data.lhs, depth + 1)) return true;
-    if (data.rhs != .none and containsAwaitIdentifier(p, data.rhs, depth + 1)) return true;
     return false;
 }
 
@@ -3321,14 +3366,14 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
                 };
             }
             // Async arrow params cannot reference 'await' anywhere in defaults.
-            if (!p.is_ts and containsAwaitIdentifier(p, param_node, 0)) {
+            if (!p.is_ts and (try containsAwaitIdentifier(p, param_node))) {
                 try p.emitError("'await' is not allowed in async arrow parameter list");
                 return error.ParseError;
             }
             // Async arrow params cannot contain await expressions in defaults.
             if (!p.is_ts and (pt == .assign or pt == .assignment_pattern)) {
                 const d = p.node_data_ptr[param_node.toInt()];
-                if (d.rhs != .none and containsNodeTag(p, d.rhs, .await_expr)) {
+                if (d.rhs != .none and (try containsNodeTag(p, d.rhs, .await_expr))) {
                     try p.emitError("Arrow function parameters cannot contain await expressions");
                     return error.ParseError;
                 }
@@ -3696,13 +3741,13 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
                         const d = p.node_data_ptr[param_node.toInt()];
                         if (d.rhs != .none) {
                             if (p.in_generator and
-                                (containsNodeTag(p, d.rhs, .yield_expr) or
-                                 containsNodeTag(p, d.rhs, .yield_delegate)))
+                                ((try containsNodeTag(p, d.rhs, .yield_expr)) or
+                                 (try containsNodeTag(p, d.rhs, .yield_delegate))))
                             {
                                 try p.emitError("Arrow function parameters cannot contain yield expressions");
                                 return p.makeErrorNode();
                             }
-                            if (p.in_async and containsNodeTag(p, d.rhs, .await_expr)) {
+                            if (p.in_async and (try containsNodeTag(p, d.rhs, .await_expr))) {
                                 try p.emitError("Arrow function parameters cannot contain await expressions");
                                 return p.makeErrorNode();
                             }
