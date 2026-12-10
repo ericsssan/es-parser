@@ -7,13 +7,14 @@ fn tokenizeMaybe(alloc: std.mem.Allocator, source: []const u8, lang: es_parser.t
 }
 const Parser = es_parser.Parser;
 const Io = std.Io;
+const common = @import("runner_common.zig");
 
 /// tc39/test262 conformance runner.
 ///
 /// Reads a file list from a text file (one path per line), parses each,
 /// checks frontmatter for negative.phase:parse, and reports results.
 ///
-/// Usage: test262_runner <filelist.txt>
+/// Usage: test262_runner <dir-or-filelist> [--compact] [--min-files=N]
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -31,8 +32,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const input_path = args[1];
-    var compact = false;
-    if (args.len >= 3 and std.mem.eql(u8, args[2], "--compact")) compact = true;
+    const compact = common.hasFlag(args, "--compact");
+    const min_files = common.minFiles(args);
 
     // Build file list: either read from a file list or walk a directory
     var file_list: std.ArrayList([]const u8) = .empty;
@@ -42,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Check if input is a directory by trying to open it
-    if (Io.Dir.cwd().openDir(io, input_path, .{}) catch null) |base_dir| {
+    if (common.openIterable(io, Io.Dir.cwd(), input_path) catch null) |base_dir| {
         // Walk directory recursively collecting .js files
         try walkDir(io, allocator, base_dir, input_path, &file_list);
     } else {
@@ -61,6 +62,7 @@ pub fn main(init: std.process.Init) !void {
             try file_list.append(allocator, duped);
         }
     }
+    common.requireFiles("test262_runner", input_path, file_list.items.len, min_files);
 
     if (!compact) {
         try stdout.print("tc39/test262 Parser Conformance\n", .{});
@@ -283,18 +285,20 @@ fn walkDir(io: std.Io, allocator: std.mem.Allocator, base_dir: std.Io.Dir, base_
     while (stack.items.len > 0) {
         const item = stack.pop().?;
         defer allocator.free(item.path);
+        defer item.dir.close(io);
 
         var iter = item.dir.iterate();
-        while (iter.next(io) catch null) |entry| {
+        while (common.nextEntry(&iter, io, item.path)) |entry| {
             var path_buf: [4096]u8 = undefined;
-            const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ item.path, entry.name }) catch continue;
+            const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ item.path, entry.name }) catch
+                common.fatal("path too long: {s}/{s}", .{ item.path, entry.name });
 
             if (entry.kind == .directory) {
                 // `tools/` (template generators, linter) and `harness/` (assert.js,
                 // sta.js, …) are test262 infrastructure, not conformance tests —
                 // their `.js` fixtures are not spec cases and must not be scored.
                 if (std.mem.eql(u8, entry.name, "tools") or std.mem.eql(u8, entry.name, "harness")) continue;
-                const sub_dir = item.dir.openDir(io, entry.name, .{}) catch continue;
+                const sub_dir = common.openIterableOrDie(io, item.dir, entry.name, full_path);
                 try stack.append(allocator, .{ .dir = sub_dir, .path = try allocator.dupe(u8, full_path) });
             } else if (std.mem.endsWith(u8, entry.name, ".js")) {
                 try list.append(allocator, try allocator.dupe(u8, full_path));
