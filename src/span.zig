@@ -77,7 +77,7 @@ pub const Location = struct {
 /// Built on demand by the diagnostic/location layer (the lexer no longer
 /// produces it); a clean file that reports no diagnostics never pays for it.
 pub fn computeLineStarts(alloc: std.mem.Allocator, src: []const u8) ![]u32 {
-    var ls: std.ArrayListUnmanaged(u32) = .empty;
+    var ls: std.ArrayList(u32) = .empty;
     errdefer ls.deinit(alloc);
     const n: u32 = @intCast(src.len);
     try ls.ensureTotalCapacity(alloc, n / 24 + 8);

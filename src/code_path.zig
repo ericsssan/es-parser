@@ -115,7 +115,7 @@ const ForkContext = struct {
     sl_inline: [FC_INLINE_CAP][]SegmentId,
     sl_count: u32,
     // Heap spill for entries beyond the inline buffer.
-    sl_heap: std.ArrayListUnmanaged([]SegmentId),
+    sl_heap: std.ArrayList([]SegmentId),
     allocator: Allocator,
 
     fn init(alloc: Allocator, upper: ?*ForkContext, count: u32) ForkContext {
@@ -879,7 +879,7 @@ pub const CodePathBuilder = struct {
 
     /// Pathological path — input produces >32 distinct segments.  Uses HashMap.
     fn flattenLarge(self: *CodePathBuilder, segments: []const SegmentId) ![]SegmentId {
-        var result: std.ArrayListUnmanaged(SegmentId) = .empty;
+        var result: std.ArrayList(SegmentId) = .empty;
         var seen = std.AutoHashMap(SegmentId, void).init(self.allocator);
         defer seen.deinit();
         try seen.ensureTotalCapacity(@intCast(segments.len));

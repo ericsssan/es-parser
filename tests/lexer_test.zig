@@ -159,9 +159,9 @@ test "deeply nested template literals lex correctly past the inline brace cap (#
     // exactly N template_head / identifier / N template_tail at any depth.
     const depth = 17;
     const alloc = testing.allocator;
-    var src: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    var src: std.ArrayList(u8) = .empty;
     defer src.deinit(alloc);
-    var expected: std.ArrayListUnmanaged(Tag) = .{ .items = &.{}, .capacity = 0 };
+    var expected: std.ArrayList(Tag) = .empty;
     defer expected.deinit(alloc);
 
     var i: usize = 0;
@@ -442,7 +442,7 @@ test "JSX text: deep nesting spills the inline frame stack (#61)" {
     // >64 BODY frames forces the heap-grow path (jsx_frame_heap) — the only
     // allocating path in the change; the inner text must still be one token.
     const alloc = testing.allocator;
-    var src: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    var src: std.ArrayList(u8) = .empty;
     defer src.deinit(alloc);
     var i: usize = 0;
     while (i < 70) : (i += 1) try src.appendSlice(alloc, "<a>");
@@ -473,7 +473,7 @@ test "JSX text: expression-container nesting spills the frame stack (#61)" {
     // capacity — exercising the EXPR-container heap-grow site (the all-`<a>` spill
     // test only hits the BODY-frame grow).
     const alloc = testing.allocator;
-    var src: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    var src: std.ArrayList(u8) = .empty;
     defer src.deinit(alloc);
     var i: usize = 0;
     while (i < 64) : (i += 1) try src.appendSlice(alloc, "<a>");
