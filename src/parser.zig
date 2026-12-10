@@ -248,13 +248,13 @@ pub const Parser = struct {
     scratch: std.ArrayList(u32),
     /// List of exported names — used to detect duplicate ExportedBindings
     /// per spec early errors. Tracks bare names like "foo" or "default".
-    exported_names: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
+    exported_names: std.ArrayList([]const u8) = .empty,
     /// Flat stack of declared private names across all open classes.
     /// AllPrivateNamesValid: every #x reference must resolve to a #x decl
     /// in the lexically-enclosing class chain.
-    private_decls: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
+    private_decls: std.ArrayList([]const u8) = .empty,
     /// Flat stack of pending #x references (token of the `#` punctuator).
-    private_refs: std.ArrayListUnmanaged(TokenIndex) = .{ .items = &.{}, .capacity = 0 },
+    private_refs: std.ArrayList(TokenIndex) = .empty,
     /// Depth of currently-open class bodies. When we close the outermost
     /// (depth goes from 1 to 0) any unresolved private refs are SyntaxErrors.
     class_body_depth: u32 = 0,
@@ -269,7 +269,7 @@ pub const Parser = struct {
     in_annexb_fn_position: bool = false,
     /// Local names referenced by named exports without `from` — must resolve
     /// to a declared module-level binding by end of parsing.
-    pending_export_local_toks: std.ArrayListUnmanaged(TokenIndex) = .{ .items = &.{}, .capacity = 0 },
+    pending_export_local_toks: std.ArrayList(TokenIndex) = .empty,
     diagnostics: std.ArrayList(Diagnostic),
     /// Semantic events emitted during parse.  Enabled when `emit_scope_events`
     /// is true — zero-cost otherwise (all `emitScope*` helpers become dead code
@@ -288,9 +288,9 @@ pub const Parser = struct {
     /// Indices of object_literal nodes created during parsing (JS mode only).
     /// The post-parse duplicate-__proto__ scan iterates this list instead of
     /// scanning ALL nodes — reduces an O(total_nodes) pass to O(object_literals).
-    proto_check_nodes: std.ArrayListUnmanaged(u32) = .empty,
+    proto_check_nodes: std.ArrayList(u32) = .empty,
     /// Reusable scratch for checkUniqueParams — avoids a malloc/free per function.
-    param_names_scratch: std.ArrayListUnmanaged([]const u8) = .empty,
+    param_names_scratch: std.ArrayList([]const u8) = .empty,
 
     /// Direct-indexed cache of node-id → event-index for the most recent
     /// reference event for that node. Indexed by NodeIndex value; 0 is the
@@ -320,7 +320,7 @@ pub const Parser = struct {
     /// The parser does NOT build the parent array (semantic does, via
     /// `buildParentsOnly`); it only records the few links that aren't derivable
     /// from the final tree (type annotations on destructured params/bindings).
-    parent_fixups: std.ArrayListUnmanaged(u32) = .empty,
+    parent_fixups: std.ArrayList(u32) = .empty,
     gpa: std.mem.Allocator,
     max_nodes: usize,
 
@@ -331,7 +331,7 @@ pub const Parser = struct {
     /// backtracks it replays this journal in reverse to undo the splits, which
     /// would otherwise corrupt the token stream for later parses (e.g. a
     /// trailing `>>` in a sibling enum member). Zero cost on the committed path.
-    tok_mut_log: std.ArrayListUnmanaged(TokMut) = .{ .items = &.{}, .capacity = 0 },
+    tok_mut_log: std.ArrayList(TokMut) = .empty,
     record_tok_muts: bool = false,
 
     /// Current recursive-descent nesting depth, bumped at each statement /
@@ -2057,7 +2057,7 @@ pub const Parser = struct {
                 const evs_ee = self.ev_ptr[0..self.ev_len][program_scope_ev + 1 ..];
                 // Grow on demand so deep scope nesting can't skew the
                 // function-depth count past a fixed cap (#19; same family as #25).
-                var fn_stack: std.ArrayListUnmanaged(bool) = .{ .items = &.{}, .capacity = 0 };
+                var fn_stack: std.ArrayList(bool) = .empty;
                 defer fn_stack.deinit(self.gpa);
                 var fn_d: i32 = 0;
                 for (evs_ee) |ev| {
@@ -7939,7 +7939,7 @@ pub const Parser = struct {
             var key_storage: KeyBuf = .{};
             // Grow on demand so the duplicate-key check holds for any number of
             // attributes — a fixed cap silently stopped deduping past it (#19).
-            var key_offsets: std.ArrayListUnmanaged(struct { start: u32, len: u32 }) = .{ .items = &.{}, .capacity = 0 };
+            var key_offsets: std.ArrayList(struct { start: u32, len: u32 }) = .empty;
             defer key_offsets.deinit(self.gpa);
             while (self.peek() != .r_brace and !self.isAtEnd()) {
                 const key_tok: u32 = self.tokIdx();
@@ -8643,7 +8643,7 @@ pub const Parser = struct {
     /// Recursively collect binding identifier names from a parameter node
     /// (handles patterns: object_pattern/array_pattern, defaults via assignment_pattern,
     /// rest_element, property/shorthand_property, grouping_expr).
-    fn collectParamNames(self: *Parser, node: NodeIndex, names: *std.ArrayListUnmanaged([]const u8)) !void {
+    fn collectParamNames(self: *Parser, node: NodeIndex, names: *std.ArrayList([]const u8)) !void {
         if (node == .none) return;
         const tag = self.node_tags_ptr[node.toInt()];
         const data = self.node_data_ptr[node.toInt()];
@@ -8793,9 +8793,9 @@ pub const Parser = struct {
         const gpa = self.gpa;
 
         // 1. Collect collapse (text-run) and insert (gap) edits from the final nodes.
-        var collapses: std.ArrayListUnmanaged(JsxTokenEdit) = .empty;
+        var collapses: std.ArrayList(JsxTokenEdit) = .empty;
         defer collapses.deinit(gpa);
-        var inserts: std.ArrayListUnmanaged(JsxTokenEdit) = .empty;
+        var inserts: std.ArrayList(JsxTokenEdit) = .empty;
         defer inserts.deinit(gpa);
         const node_tags = self.nodes.items(.tag);
         const node_main = self.nodes.items(.main_token);

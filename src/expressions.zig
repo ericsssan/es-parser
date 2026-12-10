@@ -2017,7 +2017,7 @@ fn validateRegexBodyUnicode(p: *Parser, body: []const u8, v_mode: bool) Error!vo
                 const num_start = i;
                 i += 1;
                 while (i < body.len and body[i] >= '0' and body[i] <= '9') : (i += 1) {}
-                const ref_n = std.fmt.parseInt(u32, body[num_start..i], 10) catch group_count + 1;
+                const ref_n = std.fmt.parseInt(u32, body[num_start..i], 10) catch (group_count + 1);
                 if (ref_n > group_count) {
                     try p.emitError("Back-reference to non-existent group in regular expression with u/v flag");
                     return error.ParseError;

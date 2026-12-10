@@ -37,7 +37,8 @@ they run under the TypeScript suite instead.
 
 ## Requirements
 
-Zig `0.17.0-dev.607+456b2ec07` or later.
+Zig `0.17.0`. Zig 0.18-dev is not supported yet: it renames `packed struct` to
+`bitpack struct`, which 0.17 rejects.
 
 ## Usage
 
