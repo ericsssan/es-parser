@@ -48,11 +48,8 @@ pub fn main(init: std.process.Init) !void {
         try walkDir(io, allocator, base_dir, input_path, &file_list);
     } else {
         // Read as file list (one path per line)
-        const list_data = Io.Dir.cwd().readFileAlloc(io, input_path, allocator, Io.Limit.limited(10 * 1024 * 1024)) catch {
-            try stdout.print("Cannot read {s}\n", .{input_path});
-            try stdout.flush();
-            std.process.exit(1);
-        };
+        const list_data = Io.Dir.cwd().readFileAlloc(io, input_path, allocator, Io.Limit.limited(10 * 1024 * 1024)) catch |e|
+            common.fatal("cannot read {s} as a directory or file list: {s}", .{ input_path, @errorName(e) });
         defer allocator.free(list_data);
         var lines = std.mem.splitScalar(u8, list_data, '\n');
         while (lines.next()) |line| {
