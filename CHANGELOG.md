@@ -73,9 +73,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A failed speculative parse no longer leaks entries on the shared scratch
   stack. `parseFormalParameters_inner` had no `errdefer` pop, so when
   `parseTsTypeAssertion` backtracked from a generic-arrow attempt, the
-  leftover entries became bogus statements. `x=<A>(a=b+c+d,1)` parsed as three
-  root statements, and deep nesting could leave an out-of-range index in the
-  root list. Every scratch save that lacked one now has an `errdefer` pop, and
+  leftover entries became bogus statements: valid TypeScript such as
+  `x=<A>(a=b+c+d,1)` parsed as three root statements. Every scratch save that lacked one now has an `errdefer` pop, and
   statement-list recovery resets the scratch stack after a failed statement.
 - `debug.dumpAst` stops at `max_dump_depth` (256) levels and prints a marker.
   Left-assoc chains like `a+a+…` build trees as deep as the chain is long, and
