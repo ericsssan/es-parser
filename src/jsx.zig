@@ -126,7 +126,7 @@ fn parseJsxOpeningElement(p: *Parser) Error!NodeIndex {
                     p.peek() != .identifier and !p.peek().isKeyword()))
         {
             p.tok_i = saved_tok;
-            p.diagnostics.shrinkRetainingCapacity(saved_diag);
+            p.truncateDiagnostics(saved_diag);
             p.nodes.len = @intCast(saved_nodes);
             p.extra_data.shrinkRetainingCapacity(saved_extra);
         }

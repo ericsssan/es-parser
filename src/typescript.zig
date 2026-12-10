@@ -269,6 +269,11 @@ pub fn parseIntersectionType(p: *Parser) Error!NodeIndex {
 
 /// Parse a primary (atomic) type and apply postfix operators (`[]`, `[K]`).
 pub fn parsePrimaryType(p: *Parser) Error!NodeIndex {
+    // Depth guard. Type operators (`keyof`, `readonly`, `unique`, `infer X
+    // extends …`) recurse here directly, never re-entering parseType, so
+    // `keyof keyof …` would otherwise overflow the native stack.
+    try p.enterRecursion();
+    defer p.leaveRecursion();
     var result = try parsePrimaryTypeInner(p);
 
     // Apply postfix: `[]` (array type) and `[K]` (indexed access type).
