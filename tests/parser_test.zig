@@ -666,6 +666,99 @@ test "depth cap fits a worker-thread stack" {
     }
 }
 
+// ── Arrow-parameter Contains walks (yield / await early errors) ─────
+//
+// The walks that look for `yield` / `await` inside arrow parameter defaults
+// used to follow `lhs` / `rhs` as node indices for every tag. For SubRange
+// and extra-data tags those fields are extra_data indices, so the walk
+// wandered into unrelated nodes and, once earlier code had grown extra_data,
+// into a cycle that recursed until the stack overflowed (module code such as
+// `function t(){} var f = ({ [t()]: x } = {}) => {};`).
+
+fn parseJs(source: []const u8, is_module: bool) !ast.Ast {
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .js);
+    defer lr.deinit(testing.allocator);
+    return Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .is_module = is_module });
+}
+
+test "arrow default walk does not follow extra_data indices as nodes" {
+    var a = try parseModule("function t(){} var f = ({ [t()]: x } = {}) => {};\n");
+    defer a.deinit(testing.allocator);
+    try expectNoErrors(&a);
+
+    // Shift extra_data by a varying amount before each default shape, so a
+    // stray index would land on many different nodes.
+    const defaults = [_][]const u8{
+        "({ [t()]: x } = {})",
+        "([a, ...b] = [1, 2])",
+        "(a = { b: [c, { d }] })",
+        "(a = f(1, g(2), ...h))",
+        "(a = b ? c : d)",
+        "(a = class extends B { [k]() {} static { } x = 1 })",
+        "(a = function () { return [1]; })",
+        "(a = `${b}${[c]}`)",
+        "(a = (b, [c]))",
+    };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    for (0..48) |k| {
+        for (defaults) |d| {
+            for ([_]bool{ true, false }) |is_module| {
+                buf.clearRetainingCapacity();
+                for (0..k) |_| try buf.appendSlice(testing.allocator, "function t(){ return [1, 2]; }\n");
+                try buf.appendSlice(testing.allocator, "var f = ");
+                try buf.appendSlice(testing.allocator, d);
+                try buf.appendSlice(testing.allocator, " => {};\nvar g = async ");
+                try buf.appendSlice(testing.allocator, d);
+                try buf.appendSlice(testing.allocator, " => {};\n");
+                var tree = try parseJs(buf.items, is_module);
+                defer tree.deinit(testing.allocator);
+                if (tree.errors.len != 0) {
+                    std.debug.print("unexpected error for: {s}\n  {s}\n", .{ buf.items, tree.errors[0].message });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+}
+
+test "arrow default walk still finds yield and await through nested nodes" {
+    const rejected = [_][]const u8{
+        // Overflowed the stack even in a script before the fix.
+        "function* g() { (a = class { [yield]() {} }) => {}; }",
+        "function* g() { (a = [1, yield]) => {}; }",
+        "function* g() { (a = { b: yield }) => {}; }",
+        "function* g() { (a = f(0, yield)) => {}; }",
+        "function* g() { (a = b ? yield : c) => {}; }", // accepted before the fix
+        "async function f() { (a = [await x]) => {}; }",
+        "async function f() { (a = f(1, await x)) => {}; }",
+        "async (a = [await]) => {};",
+        "async (a = { b: await }) => {};",
+    };
+    for (rejected) |src| {
+        var tree = try parseJs(src, false);
+        defer tree.deinit(testing.allocator);
+        if (tree.errors.len == 0) {
+            std.debug.print("expected an error for: {s}\n", .{src});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Nested functions have their own Yield/Await context.
+    const accepted = [_][]const u8{
+        "function* g() { (a = function* () { yield; }) => {}; }",
+        "async function f() { (a = async () => { await x; }) => {}; }",
+        "function* g() { (a = class { m() { var yield_ = 1; } }) => {}; }",
+    };
+    for (accepted) |src| {
+        var tree = try parseJs(src, false);
+        defer tree.deinit(testing.allocator);
+        if (tree.errors.len != 0) {
+            std.debug.print("unexpected error for: {s}\n  {s}\n", .{ src, tree.errors[0].message });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 // ── Annex B: flag-less `\u{…}` in regex (web reality) vs TypeScript TS1538 ──
 
 fn parseTs(source: []const u8) !ast.Ast {
