@@ -1070,6 +1070,10 @@ fn validateRegexVFlagClassExtras(p: *Parser, body: []const u8) Error!void {
 }
 
 fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!void {
+    // Nested classes (`[[[…]]]`) recurse here once per `[`; count them against
+    // the parser's nesting cap so a long regex cannot overflow the stack.
+    try p.enterRecursion();
+    defer p.leaveRecursion();
     var i = i_ptr.*;
     i += 1; // consume '['
     const negated = (i < body.len and body[i] == '^');

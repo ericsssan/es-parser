@@ -478,12 +478,17 @@ inline fn visitSub(extra: []const u32, start: u32, end: u32, visitor: anytype) v
 }
 
 /// Read an extra-data struct from the flat u32 array without going through Ast.
+/// Bounds-checked: fields that fall outside `extra` read as `.none` (node
+/// fields) or 0 (index fields, so ranges come out empty), and a malformed
+/// tree yields no children instead of reading out of bounds.
 inline fn extraData(comptime T: type, extra: []const u32, index: u32) T {
     var result: T = undefined;
     inline for (0..meta_compat.fieldCount(T)) |i| {
         const name = comptime meta_compat.structFieldName(T, i);
         const FieldT = @FieldType(T, name);
-        const raw: u32 = extra[index + i];
+        const pos = @as(u64, index) + i;
+        const in_bounds = pos < extra.len;
+        const raw: u32 = if (in_bounds) extra[@intCast(pos)] else if (FieldT == NodeIndex) @intFromEnum(NodeIndex.none) else 0;
         @field(result, name) = switch (FieldT) {
             NodeIndex => @enumFromInt(raw),
             u32       => raw,
@@ -491,4 +496,32 @@ inline fn extraData(comptime T: type, extra: []const u32, index: u32) T {
         };
     }
     return result;
+}
+
+test "forEachChild reads out-of-range extra data as no children" {
+    const Collect = struct {
+        seen: [8]NodeIndex = undefined,
+        n: usize = 0,
+        fn visit(self: *@This(), child: NodeIndex) void {
+            if (child == .none) return;
+            self.seen[self.n] = child;
+            self.n += 1;
+        }
+    };
+    const extra = [_]u32{ 7, 8 };
+    // if_else_stmt: lhs = condition node, rhs = extra index of IfData. An
+    // index past the end must not read out of bounds.
+    var c: Collect = .{};
+    forEachChild(&extra, .if_else_stmt, .{ .lhs = @enumFromInt(3), .rhs = @enumFromInt(2) }, &c);
+    try std.testing.expectEqual(@as(usize, 1), c.n);
+    try std.testing.expectEqual(@as(NodeIndex, @enumFromInt(3)), c.seen[0]);
+    // Partly in range: the consequent (extra[1]) is read, the alternate is not.
+    c = .{};
+    forEachChild(&extra, .if_else_stmt, .{ .lhs = @enumFromInt(3), .rhs = @enumFromInt(1) }, &c);
+    try std.testing.expectEqual(@as(usize, 2), c.n);
+    try std.testing.expectEqual(@as(NodeIndex, @enumFromInt(8)), c.seen[1]);
+    // Index near maxInt must not overflow either.
+    c = .{};
+    forEachChild(&extra, .for_stmt, .{ .lhs = @enumFromInt(std.math.maxInt(u32) - 1), .rhs = .none }, &c);
+    try std.testing.expectEqual(@as(usize, 0), c.n);
 }

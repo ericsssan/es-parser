@@ -50,6 +50,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `function* g() { (a = b ? yield : c) => {}; }` is now rejected. A class
     in a default contributes only its heritage and computed keys, per the
     ClassTail `Contains` rules.
+- **Nested v-flag regex classes and long dotted JSX names no longer overflow
+  the stack.**
+  - `validateRegexVFlagClass` recursed once per nested `[` with no limit, so
+    `/[[[…a…]]]/v` crashed (~20k levels in Debug, ~200k in release). It now
+    counts against the nesting cap and reports
+    `maximum nesting depth (400) exceeded`.
+  - The JSX closing-tag compare (`jsxNameEql`) recursed once per dot of a
+    member name, so `<a.a.…a></a.a.…a>` crashed at ~50k dots in Debug. It now
+    walks the left-deep chain in a loop. Mismatched names such as
+    `<a.b.c></a.b.d>` are still rejected.
+- `parent_builder`'s extra-data reads (behind `forEachChild` and
+  `buildParentsOnly`) are bounds-checked. Fields past the end of `extra_data`
+  read as "no child", instead of reading out of bounds in unsafe builds.
+- `debug.dumpAst` stops at `max_dump_depth` (256) levels and prints a marker.
+  Left-assoc chains like `a+a+…` build trees as deep as the chain is long, and
+  the recursive dump overflowed on them.
 
 ### Changed
 
