@@ -117,7 +117,7 @@ pub fn build(b: *std.Build) void {
     const zbc_exe = b.addExecutable(.{ .name = "zbc", .root_module = zbc_exe_mod });
     const zbc_run = b.addRunArtifact(zbc_exe);
     zbc_run.addDirectoryArg(b.path("src"));
-    b.default_step.dependOn(&zbc_run.step);
+    b.getInstallStep().dependOn(&zbc_run.step);
 
     // ── Conformance runners ───────────────────────────────
     // Executables that run against fixture directories. Each step runs its

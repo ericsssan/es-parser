@@ -524,7 +524,7 @@ fn fuzzScopeDepth(_: void, smith: *std.testing.Smith) !void {
     // One nested block per input byte, capped above the resolver's 256 growth
     // point and below the parser's max_recursion_depth (400).
     const depth = @min(seed.len, 350);
-    var src: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    var src: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < depth) : (i += 1) src.appendSlice(alloc, "{ let x = 1; x;") catch return;
     i = 0;
@@ -583,7 +583,7 @@ const cfg_corpus: []const []const u8 = &.{
 const CfgGen = struct {
     bytes: []const u8,
     pos: usize = 0,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     a: std.mem.Allocator,
     budget: i32 = 300,
 
@@ -670,7 +670,7 @@ fn fuzzCfgControlFlow(_: void, smith: *std.testing.Smith) !void {
     var za = es.semantic.ZeroingAllocator.init(arena.allocator());
     const alloc = za.allocator();
 
-    var prog: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    var prog: std.ArrayList(u8) = .empty;
     if (seed.len > 0 and seed[0] & 1 == 0) prog.appendSlice(alloc, "function f()") catch return;
     var gen = CfgGen{ .bytes = seed, .out = &prog, .a = alloc };
     gen.block(0) catch return;
