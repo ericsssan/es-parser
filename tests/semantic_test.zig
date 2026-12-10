@@ -78,7 +78,7 @@ test "deeply nested shadowing scopes do not produce spurious redeclare diagnosti
     // 256 while still honoring their scope_close, collapsing distinct block
     // scopes into one and reporting the shadowed `let x`s as duplicate bindings.
     const depth = 300;
-    var buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     var i: usize = 0;
     while (i < depth) : (i += 1) try buf.appendSlice(allocator, "{ let x = 1; x;");

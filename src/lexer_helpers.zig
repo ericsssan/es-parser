@@ -39,9 +39,9 @@ pub const TokenizeResult = struct {
 /// kind 1 = block — matching the bitmap lexer's `comment_*` arrays. Left null
 /// on the parse-only fast path so no trivia work is done.
 pub const CommentSink = struct {
-    starts: std.ArrayListUnmanaged(u32) = .empty,
-    ends: std.ArrayListUnmanaged(u32) = .empty,
-    kinds: std.ArrayListUnmanaged(u8) = .empty,
+    starts: std.ArrayList(u32) = .empty,
+    ends: std.ArrayList(u32) = .empty,
+    kinds: std.ArrayList(u8) = .empty,
 
     pub fn record(self: *CommentSink, alloc: std.mem.Allocator, start: u32, end: u32, kind: u8) void {
         self.starts.append(alloc, start) catch {};

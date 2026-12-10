@@ -220,7 +220,7 @@ fn resolveFullImpl(
     //
     // sym_to_canonical[sym_id] = canonical symbol for that sym_id (defaults
     // to sym_id itself; only set when a sibling is detected at declare time).
-    var sym_to_canonical = std.ArrayListUnmanaged(SymbolId){ .items = &.{}, .capacity = 0 };
+    var sym_to_canonical = std.ArrayList(SymbolId).empty;
     try sym_to_canonical.ensureTotalCapacity(sa, @intCast(est_syms));
 
     // Direct-mapped L1 cache in front of scope_map.  Absorbs repeated lookups
@@ -233,14 +233,14 @@ fn resolveFullImpl(
     // Per-depth undo stacks: on declare we record (name_hash, sym_id, prev) at
     // target_depth so scope_close can restore the previous binding in scope_map.
     const UndoEntry = struct { name_hash: u64, sym_id: SymbolId, prev: ?SymbolId };
-    var undo_stacks: []std.ArrayListUnmanaged(UndoEntry) = try sa.alloc(std.ArrayListUnmanaged(UndoEntry), 256);
-    for (undo_stacks) |*u| u.* = .{ .items = &.{}, .capacity = 0 };
+    var undo_stacks: []std.ArrayList(UndoEntry) = try sa.alloc(std.ArrayList(UndoEntry), 256);
+    for (undo_stacks) |*u| u.* = .empty;
     // (freed by scope_arena.deinit)
 
     // Unresolved ref ids collected during the main pass so the retry pass can
     // iterate only the small set (~5-20K) instead of scanning all refs (245K).
     const UnresolvedRef = struct { ref_id: ReferenceId, name_hash: u64 };
-    var unresolved_refs = std.ArrayListUnmanaged(UnresolvedRef){ .items = &.{}, .capacity = 0 };
+    var unresolved_refs = std.ArrayList(UnresolvedRef).empty;
     // (freed by scope_arena.deinit)
 
     // node_reachable — default all-alive (no CFG in event path yet).
@@ -345,7 +345,7 @@ fn resolveFullImpl(
                 node_stack = try sa.realloc(node_stack, new_cap);
                 const old_cap = undo_stacks.len;
                 undo_stacks = try sa.realloc(undo_stacks, new_cap);
-                for (undo_stacks[old_cap..]) |*u| u.* = .{ .items = &.{}, .capacity = 0 };
+                for (undo_stacks[old_cap..]) |*u| u.* = .empty;
             }
             stack[sp] = sid;
             kind_stack[sp] = kind;
@@ -1092,7 +1092,7 @@ fn checkRedeclarations(
     var map = std.HashMapUnmanaged(RedeclKey, bool, RedeclCtx, std.hash_map.default_max_load_percentage){};
     defer map.deinit(sa);
 
-    var diags: std.ArrayListUnmanaged(Diagnostic) = .empty;
+    var diags: std.ArrayList(Diagnostic) = .empty;
     errdefer diags.deinit(allocator);
 
     const names = symbols.list.items(.name);
@@ -1143,7 +1143,7 @@ fn checkRedeclarations(
     // (it hoists to that nested function, not here) — avoiding false positives.
     {
         const VarEntry = struct { scope: u32, pos: u32 };
-        var var_map = std.HashMapUnmanaged([]const u8, std.ArrayListUnmanaged(VarEntry), std.hash_map.StringContext, std.hash_map.default_max_load_percentage){};
+        var var_map = std.HashMapUnmanaged([]const u8, std.ArrayList(VarEntry), std.hash_map.StringContext, std.hash_map.default_max_load_percentage){};
         defer {
             var it = var_map.valueIterator();
             while (it.next()) |v| v.deinit(sa);

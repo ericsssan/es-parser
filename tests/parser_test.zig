@@ -716,7 +716,7 @@ const TsParse = struct {
     }
 
     /// Collect every ts_named_tuple_member's label + optional flag, in node order.
-    fn collectNamedMembers(self: *const TsParse, out: *std.ArrayListUnmanaged(NamedMember)) !void {
+    fn collectNamedMembers(self: *const TsParse, out: *std.ArrayList(NamedMember)) !void {
         const tags = self.tree.nodes.items(.tag);
         const mains = self.tree.nodes.items(.main_token);
         const datas = self.tree.nodes.items(.data);
@@ -736,7 +736,7 @@ test "#15 labeled tuple members retain name and optional flag" {
     defer p.deinit();
     try expectNoErrors(&p.tree);
 
-    var members: std.ArrayListUnmanaged(NamedMember) = .empty;
+    var members: std.ArrayList(NamedMember) = .empty;
     defer members.deinit(testing.allocator);
     try p.collectNamedMembers(&members);
 
@@ -753,11 +753,11 @@ test "#15 named and unnamed tuples produce different ASTs" {
     var plain = try TsParse.init("type U = [number, string];");
     defer plain.deinit();
 
-    var named_members: std.ArrayListUnmanaged(NamedMember) = .empty;
+    var named_members: std.ArrayList(NamedMember) = .empty;
     defer named_members.deinit(testing.allocator);
     try named.collectNamedMembers(&named_members);
 
-    var plain_members: std.ArrayListUnmanaged(NamedMember) = .empty;
+    var plain_members: std.ArrayList(NamedMember) = .empty;
     defer plain_members.deinit(testing.allocator);
     try plain.collectNamedMembers(&plain_members);
 
@@ -770,7 +770,7 @@ test "#15 labeled rest element retains its name" {
     defer p.deinit();
     try expectNoErrors(&p.tree);
 
-    var members: std.ArrayListUnmanaged(NamedMember) = .empty;
+    var members: std.ArrayList(NamedMember) = .empty;
     defer members.deinit(testing.allocator);
     try p.collectNamedMembers(&members);
 
@@ -843,7 +843,7 @@ test "#19 duplicate label is detected beyond the old 32-entry label stack" {
     // dropped — then a duplicate `l32:`. Pre-fix the dup-check never saw l32, so
     // it was missed; post-fix the grown stack catches it (SyntaxError in JS).
     const alloc = testing.allocator;
-    var buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
     var i: usize = 0;
     while (i <= 32) : (i += 1) try buf.print(alloc, "l{d}: ", .{i});
@@ -858,7 +858,7 @@ test "#19 duplicate import attribute is detected beyond the old 32-key cap" {
     // 33 distinct keys (k0..k32) then a duplicate `k32` — the 33rd key was
     // dropped by the old [32] offsets array, so the dup against it was missed.
     const alloc = testing.allocator;
-    var buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
     try buf.appendSlice(alloc, "import x from \"m\" with { ");
     var i: usize = 0;

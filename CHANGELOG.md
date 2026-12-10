@@ -6,6 +6,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Builds on Zig 0.17.0.** `minimum_zig_version` is now `0.17.0` (was
+  `0.17.0-dev.607`), and CI is pinned to it.
+  - `std.ArrayList` gained a `pointer_stability` field, so lists that were
+    built as `.{ .items = &.{}, .capacity = 0 }` are now initialized with
+    `.empty`.
+  - `std.ArrayListUnmanaged` is replaced by `std.ArrayList`, the same type
+    under its current name. 0.18-dev removes the old alias.
+  - The zbc self-check hangs off `b.getInstallStep()` rather than
+    `b.default_step`. The default step is the install step on 0.17, and 0.18-dev
+    removes the `default_step` field.
+  - A `catch x + 1` fallback in the regex back-reference check now has explicit
+    parentheses. The behaviour is unchanged; 0.18-dev rejects the unparenthesized
+    form.
+  - The zbc dependency moves to v0.1.4, its Zig 0.17 release. v0.1.3 does not
+    compile on 0.17.0.
+
 ## [0.2.13]
 
 A correctness release for TypeScript catch clauses: a typed catch binding now
