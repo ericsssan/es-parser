@@ -48,6 +48,7 @@ test {
     _ = @import("reference.zig");
     _ = @import("semantic.zig");
     _ = @import("layout.zig");
+    _ = @import("parent_builder.zig");
     _ = @import("lexer.zig");
     _ = @import("meta_compat.zig");
 }

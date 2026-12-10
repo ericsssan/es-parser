@@ -523,6 +523,7 @@ const ChainVector = struct {
     open: []const u8,
     mid: []const u8,
     close: []const u8 = "",
+    suffix: []const u8 = "",
     /// False where the parser reaches the cap inside a speculative parse that
     /// backtracks, dropping the diagnostic; the input must still be rejected.
     nest_diag: bool = true,
@@ -530,6 +531,9 @@ const ChainVector = struct {
     /// clean-parse check below).
     valid: bool = true,
 };
+
+/// Nested classes in a v-flag regex: validateRegexVFlagClass recurses per `[`.
+const v_flag_class_nesting = ChainVector{ .lang = .js, .prefix = "x=/", .open = "[", .mid = "a", .close = "]", .suffix = "/v;" };
 
 const right_recursive_chains = [_]ChainVector{
     .{ .lang = .js, .prefix = "x=", .open = "a=", .mid = "1;" },
@@ -548,6 +552,7 @@ const right_recursive_chains = [_]ChainVector{
     .{ .lang = .js, .prefix = "x=", .open = "f(...", .mid = "0", .close = ")" },
     .{ .lang = .js, .prefix = "x=", .open = "a?.(", .mid = "0", .close = ")" },
     .{ .lang = .js, .prefix = "x=", .open = "a[", .mid = "0", .close = "]" },
+    v_flag_class_nesting,
     .{ .lang = .ts, .prefix = "type T = ", .open = "keyof ", .mid = "A;" },
     .{ .lang = .ts, .prefix = "type T = ", .open = "readonly ", .mid = "A[];", .valid = false }, // TS1354 when nested
     .{ .lang = .ts, .prefix = "type T = A extends ", .open = "infer X extends ", .mid = "B ? 1 : 2;", .nest_diag = false, .valid = false },
@@ -570,11 +575,12 @@ const heavy_nesting = [_]ChainVector{
 fn buildChain(allocator: std.mem.Allocator, v: ChainVector, reps: usize) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.ensureTotalCapacity(allocator, v.prefix.len + reps * (v.open.len + v.close.len) + v.mid.len);
+    try buf.ensureTotalCapacity(allocator, v.prefix.len + reps * (v.open.len + v.close.len) + v.mid.len + v.suffix.len);
     buf.appendSliceAssumeCapacity(v.prefix);
     for (0..reps) |_| buf.appendSliceAssumeCapacity(v.open);
     buf.appendSliceAssumeCapacity(v.mid);
     for (0..reps) |_| buf.appendSliceAssumeCapacity(v.close);
+    buf.appendSliceAssumeCapacity(v.suffix);
     return buf.toOwnedSlice(allocator);
 }
 
@@ -664,6 +670,85 @@ test "depth cap fits a worker-thread stack" {
         std.debug.print("not rejected on a worker thread: {s}…\n", .{open});
         return error.TestUnexpectedResult;
     }
+}
+
+test "v-flag regex class nesting is rejected at the depth cap, not a stack overflow" {
+    // One recursion per `[`; this crashed at ~20k levels in Debug.
+    const out = try parseChain(testing.allocator, v_flag_class_nesting, 1_000_000);
+    try testing.expect(out.nest_diag);
+}
+
+// ── Dotted JSX names (closing-tag compare) ──────────────────────────
+
+fn parseJsx(source: []const u8) !ast.Ast {
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .jsx);
+    defer lr.deinit(testing.allocator);
+    return Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = .jsx, .is_module = true });
+}
+
+fn expectJsxCloseError(source: []const u8, want_error: bool) !void {
+    var tree = try parseJsx(source);
+    defer tree.deinit(testing.allocator);
+    var found = false;
+    for (tree.errors) |d| {
+        if (std.mem.indexOf(u8, d.message, "Expected corresponding JSX closing tag") != null) found = true;
+    }
+    if (found != want_error) {
+        std.debug.print("closing-tag check wrong for: {s}\n", .{source});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "deeply dotted JSX element names compare without recursion" {
+    // `<a.a.…a></a.a.…a>` builds a left-deep member chain that the
+    // closing-tag compare used to recurse down (crashed at ~50k dots in Debug).
+    const n = 1_000_000;
+    const allocator = testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try buf.appendSlice(allocator, "x=<a");
+    for (0..n) |_| try buf.appendSlice(allocator, ".a");
+    try buf.appendSlice(allocator, "></a");
+    for (0..n) |_| try buf.appendSlice(allocator, ".a");
+    try buf.appendSlice(allocator, ">;\n");
+    var lr = try Lexer.tokenizeWithLanguage(allocator, buf.items, .jsx);
+    defer lr.deinit(allocator);
+    var tree = try Parser.parseWithLanguage(allocator, buf.items, lr.tokens.slice(), .jsx, true);
+    defer tree.deinit(allocator);
+    try expectNoErrors(&tree);
+    // The rest of the pipeline must cope with the deep chain too.
+    var result = try es_parser.semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
+    result.deinit(allocator);
+
+    try expectJsxCloseError("x=<a.b.c></a.b.d>;", true);
+    try expectJsxCloseError("x=<a.b.c></a.x.c>;", true);
+    try expectJsxCloseError("x=<a.b.c></a.b>;", true);
+    try expectJsxCloseError("x=<a.b></a.b.c>;", true);
+    try expectJsxCloseError("x=<a:b></a:c>;", true);
+    try expectJsxCloseError("x=<a:b></a.b>;", true);
+    try expectJsxCloseError("x=<a.b.c></a.b.c>;", false);
+    try expectJsxCloseError("x=<a:b></a:b>;", false);
+}
+
+test "dumpAst stops at max_dump_depth on a deep left-assoc chain" {
+    // `a+a+…` is parsed iteratively but yields a left-deep tree as deep as the
+    // chain is long; the recursive dump must cap its depth.
+    const allocator = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(allocator);
+    try src.appendSlice(allocator, "x=a");
+    for (0..200_000) |_| try src.appendSlice(allocator, "+a");
+    try src.appendSlice(allocator, ";\n");
+    // Keep the tokens alive: the dump reads token text from the tree.
+    var lr = try Lexer.tokenizeWithLanguage(allocator, src.items, .js);
+    defer lr.deinit(allocator);
+    var tree = try Parser.parseWithOptions(allocator, src.items, lr.tokens.slice(), .{ .is_module = true });
+    defer tree.deinit(allocator);
+    try expectNoErrors(&tree);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try es_parser.debug.dumpAst(&tree, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "deeper levels omitted") != null);
 }
 
 // ── Arrow-parameter Contains walks (yield / await early errors) ─────
