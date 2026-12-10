@@ -177,19 +177,22 @@ pub fn main(init: std.process.Init) !void {
     // baselines = .../typescript/tests/baselines/reference
     var baselines_buf: [4096]u8 = undefined;
     const baselines_dir = blk: {
-        // Walk up from cases dir to find tests/baselines/reference.
-        // Support both .../tests/cases/... (with trailing subdir) and .../tests/cases (terminal).
-        const needle_slash = "/tests/cases/";
-        const needle_end   = "/tests/cases";
-        if (std.mem.indexOf(u8, cases_dir, needle_slash)) |idx| {
-            const prefix = cases_dir[0..idx];
-            break :blk std.fmt.bufPrint(&baselines_buf, "{s}/tests/baselines/reference", .{prefix}) catch "";
+        // Find a `tests/cases` path component: `.../tests/cases`,
+        // `.../tests/cases/<subdir>`, or a relative `tests/cases[/...]`, and
+        // swap it for `tests/baselines/reference`.
+        const needle = "tests/cases";
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, cases_dir, from, needle)) |idx| : (from = idx + 1) {
+            const end = idx + needle.len;
+            const starts_component = idx == 0 or cases_dir[idx - 1] == '/';
+            const ends_component = end == cases_dir.len or cases_dir[end] == '/';
+            if (!starts_component or !ends_component) continue;
+            const prefix = cases_dir[0..idx]; // empty, or ends with '/'
+            break :blk std.fmt.bufPrint(&baselines_buf, "{s}tests/baselines/reference", .{prefix}) catch
+                common.fatal("path too long: {s}", .{cases_dir});
         }
-        if (std.mem.endsWith(u8, cases_dir, needle_end)) {
-            const prefix = cases_dir[0 .. cases_dir.len - needle_end.len];
-            break :blk std.fmt.bufPrint(&baselines_buf, "{s}/tests/baselines/reference", .{prefix}) catch "";
-        }
-        break :blk "";
+        // Without baselines every test would be scored as must-parse.
+        common.fatal("cannot derive baselines dir from {s}", .{cases_dir});
     };
 
     var must_parse_pass: u32 = 0;
