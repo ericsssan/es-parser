@@ -2025,8 +2025,12 @@ pub const Parser = struct {
         var consecutive_errors: u32 = 0;
         while (!self.isAtEnd()) {
             const before = self.tok_i;
+            const scratch_before = self.scratch.items.len;
             const stmt = self.parseStatement() catch |err| switch (err) {
                 error.ParseError => {
+                    // Drop anything the failed statement left on the scratch
+                    // stack, so it cannot turn into bogus sibling statements.
+                    self.scratch.shrinkRetainingCapacity(scratch_before);
                     consecutive_errors += 1;
                     // Bail out after too many consecutive errors to avoid OOM
                     if (consecutive_errors > 100) {
@@ -2508,8 +2512,11 @@ pub const Parser = struct {
             const cur = self.peek();
             if (cur == end_tag or cur == .eof) break;
             const before = self.tok_i;
+            const scratch_before = self.scratch.items.len;
             const stmt = self.parseStatement() catch |err| switch (err) {
                 error.ParseError => {
+                    // See parseProgram: drop scratch left by the failed statement.
+                    self.scratch.shrinkRetainingCapacity(scratch_before);
                     consecutive_errors += 1;
                     if (consecutive_errors > 100) {
                         // Skip remaining tokens in this block to avoid OOM
@@ -4887,6 +4894,7 @@ pub const Parser = struct {
         if (self.is_ts and self.peek() == .kw_implements) {
             _ = self.advance(); // eat 'implements'
             const scratch_top = self.scratch.items.len;
+            errdefer self.scratchPop(scratch_top);
             const first_impl = try typescript.parseType(self);
             try self.scratchPush(self.node_main_token_ptr[@intFromEnum(first_impl)]);
             while (self.peek() == .comma) {

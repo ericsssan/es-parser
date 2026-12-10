@@ -730,6 +730,53 @@ test "deeply dotted JSX element names compare without recursion" {
     try expectJsxCloseError("x=<a:b></a:b>;", false);
 }
 
+// ── Scratch stack after a failed speculative parse ──────────────────
+//
+// parseFormalParameters_inner pushed params on the shared scratch stack with
+// no errdefer pop. parseTsTypeAssertion catches the error from its
+// speculative generic-arrow parse and restores nodes, but the leftover
+// scratch entries leaked into the enclosing statement list.
+
+fn expectRootStatementsInRange(tree: *const ast.Ast, want: ?usize) !void {
+    const root = tree.nodeData(.root);
+    const start = @intFromEnum(root.lhs);
+    const end = @intFromEnum(root.rhs);
+    if (want) |n| try testing.expectEqual(n, end - start);
+    for (tree.extra_data[start..end]) |raw| try testing.expect(raw < tree.nodes.len);
+}
+
+test "failed TS generic-arrow speculation does not leak scratch into the root" {
+    const allocator = testing.allocator;
+    {
+        // Valid TS: one statement. Main produced three.
+        const src = "x=<A>(a=b+c+d,1)";
+        var lr = try Lexer.tokenizeWithLanguage(allocator, src, .ts);
+        defer lr.deinit(allocator);
+        var tree = try Parser.parseWithOptions(allocator, src, lr.tokens.slice(), .{ .language = .ts, .is_module = true });
+        defer tree.deinit(allocator);
+        try expectNoErrors(&tree);
+        try expectRootStatementsInRange(&tree, 1);
+    }
+    {
+        // Nested past the depth cap: the root list used to hold an
+        // out-of-range index, and dumpAst panicked on it in ReleaseSafe.
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(allocator);
+        try src.appendSlice(allocator, "x=");
+        for (0..200) |_| try src.appendSlice(allocator, "<A>(");
+        try src.appendSlice(allocator, "a");
+        for (0..200) |_| try src.appendSlice(allocator, ")");
+        var lr = try Lexer.tokenizeWithLanguage(allocator, src.items, .ts);
+        defer lr.deinit(allocator);
+        var tree = try Parser.parseWithOptions(allocator, src.items, lr.tokens.slice(), .{ .language = .ts, .is_module = true });
+        defer tree.deinit(allocator);
+        try expectRootStatementsInRange(&tree, null);
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try es_parser.debug.dumpAst(&tree, &out.writer);
+    }
+}
+
 test "dumpAst stops at max_dump_depth on a deep left-assoc chain" {
     // `a+a+…` is parsed iteratively but yields a left-deep tree as deep as the
     // chain is long; the recursive dump must cap its depth.
@@ -803,6 +850,27 @@ test "arrow default walk does not follow extra_data indices as nodes" {
                     return error.TestUnexpectedResult;
                 }
             }
+        }
+    }
+}
+
+test "arrow default walk: inputs that crashed, hung or were wrongly rejected" {
+    const accepted = [_][]const u8{
+        // Out-of-bounds read (Bus error at a wild address) on main.
+        "async (a = class{[x](){}}) => {};",
+        // CPU hang (minutes) on main.
+        "async (a = 0, b = class{[x](){}}) => {};",
+        // Valid, but main reported "Arrow function parameters cannot
+        // contain await expressions" after reading unrelated nodes.
+        "async function f() { await y; var g = (a = `${b}`) => {}; }",
+        "async function f() { f(await y); var g = (a = {b: [1]}) => {}; }",
+    };
+    for (accepted) |src| {
+        var tree = try parseJs(src, false);
+        defer tree.deinit(testing.allocator);
+        if (tree.errors.len != 0) {
+            std.debug.print("unexpected error for: {s}\n  {s}\n", .{ src, tree.errors[0].message });
+            return error.TestUnexpectedResult;
         }
     }
 }
