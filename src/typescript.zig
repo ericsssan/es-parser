@@ -1669,9 +1669,24 @@ fn parseTypeParameterListImpl(p: *Parser, allow_const: bool) Error!SubRange {
 // 6. parseTypeArguments — <Type, Type>
 // =====================================================================
 
+/// A failed type-argument list is memoized only when the speculation it is
+/// nested in got at least this many tokens past its own `<` before failing.
+/// Retrying a shorter failure costs about as little, and those short
+/// speculations (e.g. `a << 1` running into the next enum member) are the ones
+/// real code makes, so they keep re-running exactly as before the memo.
+const type_args_memo_min_tokens = 128;
+
 /// Parse type arguments in type argument position: `<Type, Type>`.
 /// Returns a SubRange of type nodes.
 pub fn parseTypeArguments(p: *Parser) Error!SubRange {
+    // A list that fails inside a speculation started at an earlier `<` is
+    // remembered, so expression-position speculation (`tryParseTsTypeArguments`)
+    // does not retry it from this `<`. That keeps `a < a < …` from re-parsing
+    // the rest of the chain at every `<`.
+    const memo_key = if (p.spec_depth > 0 and p.tok_i != p.spec_start_tok) p.speculationKey(p.tok_i) else null;
+    errdefer if (p.tok_i >= p.spec_start_tok +| type_args_memo_min_tokens)
+        p.noteSpeculationFailed(&p.ts_failed_type_args, memo_key);
+
     // Handle '<<' — e.g. foo<<T>() => R> where '<T>() => R' is a generic function type arg.
     // Split the first '<' as the opening bracket; leave the second '<' for the inner type.
     if (p.peek() == .less_less) {
