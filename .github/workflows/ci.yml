@@ -41,6 +41,19 @@ jobs:
       - name: Unit tests + conformance (test262-parser-tests)
         run: zig build test --summary all
 
+      # Report the other parser suites on both OSes so their counts can be
+      # compared with each other and the README. These runners exit non-zero
+      # only when they find fewer input files than their `--min-files` floor
+      # (build.zig), not on individual test failures.
+      - name: Conformance (tc39/test262)
+        run: zig build conformance-test262
+
+      - name: Conformance (Babel)
+        run: zig build conformance-babel
+
+      - name: Conformance (TypeScript)
+        run: zig build conformance-typescript
+
       # Robustness gate: run the full parse + scope/symbol/reference/CFG +
       # redeclare pipeline over the ~19k-file TypeScript corpus. Fails the build
       # if any file crashes/OOMs the pipeline (a hard crash aborts; a caught
