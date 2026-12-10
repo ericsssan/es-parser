@@ -694,6 +694,39 @@ fn isYieldTerminator(tag: TokenTag) bool {
     };
 }
 
+/// Arrow parameter lists longer than this check for duplicate names with a
+/// hash set instead of `hasDuplicateParam`'s scan of every earlier parameter,
+/// which is quadratic in the list length. Short lists (nearly all real code)
+/// keep the allocation-free scan.
+const arrow_dup_scan_max_params = 16;
+
+/// The text `hasDuplicateParam` compares for a parameter name token: its
+/// leading run of ASCII identifier characters, or null when that run is empty
+/// or reaches the end of the source (such a name never matches anything).
+/// Two names are duplicates under `hasDuplicateParam` exactly when both keys
+/// are non-null and equal, so the hash-set path gives the same answers.
+fn arrowParamNameKey(p: *Parser, tok: TokenIndex) ?[]const u8 {
+    const name = p.source[p.tok_starts_ptr[tok]..];
+    var len: usize = 0;
+    while (len < name.len and isIdentChar(name[len])) : (len += 1) {}
+    if (len == 0 or len == name.len) return null;
+    return name[0..len];
+}
+
+/// The name token `hasDuplicateParam` compares an earlier parameter by: a plain
+/// identifier, or the identifier target of a rest/spread element.
+fn arrowParamNameTok(p: *Parser, node: NodeIndex) ?TokenIndex {
+    const tag = p.node_tags_ptr[node.toInt()];
+    if (tag == .identifier) return p.node_main_token_ptr[node.toInt()];
+    if (tag == .rest_element or tag == .spread_element) {
+        const d = p.node_data_ptr[node.toInt()];
+        if (d.lhs != .none and p.node_tags_ptr[d.lhs.toInt()] == .identifier) {
+            return p.node_main_token_ptr[d.lhs.toInt()];
+        }
+    }
+    return null;
+}
+
 /// Check if a token index appears as an identifier param earlier in the list.
 fn hasDuplicateParam(p: *Parser, params: []const u32, current_idx: usize, tok: TokenIndex) bool {
     const name = p.source[p.tok_starts_ptr[tok]..];
@@ -3657,6 +3690,14 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
     if (p.peek() == .arrow and !p.isOnNewLine() and p.allow_arrow) {
         const params = p.scratchSlice(scratch_top);
 
+        // Names of the parameters validated so far, for long lists only (see
+        // `arrow_dup_scan_max_params`). Filled at the end of each iteration so
+        // a parameter is checked against the earlier ones only, as the scan does.
+        const use_name_set = !p.is_ts and params.len > arrow_dup_scan_max_params;
+        var seen_names: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen_names.deinit(p.gpa);
+        if (use_name_set) try seen_names.ensureTotalCapacity(p.gpa, @intCast(params.len));
+
         // Validate arrow parameters
         for (params, 0..) |node_raw, idx| {
             const param_node = NodeIndex.fromInt(node_raw);
@@ -3669,7 +3710,11 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
                 .identifier => {
                     if (!p.is_ts) {
                         const tok = p.node_main_token_ptr[param_node.toInt()];
-                        if (hasDuplicateParam(p, params, idx, tok)) {
+                        const dup = if (use_name_set)
+                            (if (arrowParamNameKey(p, tok)) |key| seen_names.contains(key) else false)
+                        else
+                            hasDuplicateParam(p, params, idx, tok);
+                        if (dup) {
                             try p.emitError("Duplicate parameter name in arrow function");
                             return p.makeErrorNode();
                         }
@@ -3734,7 +3779,11 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
                             }
                             if (rest_tag == .identifier) {
                                 const rest_tok = p.node_main_token_ptr[rest_data.lhs.toInt()];
-                                if (hasDuplicateParam(p, params, idx, rest_tok)) {
+                                const dup = if (use_name_set)
+                                    (if (arrowParamNameKey(p, rest_tok)) |key| seen_names.contains(key) else false)
+                                else
+                                    hasDuplicateParam(p, params, idx, rest_tok);
+                                if (dup) {
                                     try p.emitError("Duplicate parameter name in arrow function");
                                     return p.makeErrorNode();
                                 }
@@ -3767,6 +3816,13 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
                     return p.makeErrorNode();
                 },
                 else => {},
+            }
+            // Record this parameter's name (with its tag as validated, e.g. a
+            // bare `yield` now an identifier) for the checks of later ones.
+            if (use_name_set) {
+                if (arrowParamNameTok(p, param_node)) |name_tok| {
+                    if (arrowParamNameKey(p, name_tok)) |key| seen_names.putAssumeCapacity(key, {});
+                }
             }
         }
 
@@ -7333,11 +7389,28 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
     // Try to detect generic arrow function: <T extends X>(params) => body
     // vs type assertion: <Type>expr
     // Heuristic: speculatively parse as type parameters; if followed by `(`, it's a generic arrow.
-    {
+    // Skipped when this `<` already failed as a generic arrow: nested
+    // `<A>(a = <A>(…))` would otherwise re-run the attempt for every level
+    // both inside the outer attempt's parameters and in the type-assertion
+    // re-parse below, doubling the work per level.
+    if (!p.speculationKnownToFail(&p.ts_failed_generic_arrows, p.tok_i)) {
         const saved_tok: u32 = p.tokIdx();
+        // Record a failure only when nested in another speculation (see
+        // `Parser.ts_failed_type_args`).
+        const memo_key = if (p.spec_depth > 0) p.speculationKey(saved_tok) else null;
+        const outer_spec_start = p.spec_start_tok;
+        p.spec_start_tok = saved_tok;
+        p.spec_depth += 1;
         const saved_diag = p.diagnostics.items.len;
         const saved_nodes = p.nodes.len;
         const saved_extra = p.extra_data.items.len;
+        // Journal in-place `>>` splits made while speculating, as
+        // `tryParseTsTypeArguments` does, so a failed attempt hands the
+        // type-assertion re-parse below the tokens it started from.
+        const saved_mut_top = p.tok_mut_log.items.len;
+        const saved_mut_end = p.tok_mut_end;
+        const prev_record = p.record_tok_muts;
+        p.record_tok_muts = true;
 
         var generic_arrow_type_params = ast.SubRange{ .start = 0, .end = 0 };
         const type_params_ok = blk: {
@@ -7371,6 +7444,11 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
                 break :blk false;
             };
             if (arrow_ok) {
+                // Committed: the splits stick (journal kept for an outer recorder).
+                p.spec_depth -= 1;
+                p.spec_start_tok = outer_spec_start;
+                p.record_tok_muts = prev_record;
+                if (!prev_record) p.tok_mut_log.shrinkRetainingCapacity(saved_mut_top);
                 _ = p.advance(); // consume `=>`
                 const saved_fn = p.in_function;
                 const saved_async_ts2 = p.in_async;
@@ -7408,6 +7486,12 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
             // Not a generic arrow — backtrack
         }
 
+        p.spec_depth -= 1;
+        p.spec_start_tok = outer_spec_start;
+        p.undoTokMuts(saved_mut_top);
+        p.tok_mut_end = saved_mut_end;
+        p.record_tok_muts = prev_record;
+        p.noteSpeculationFailed(&p.ts_failed_generic_arrows, memo_key);
         p.tok_i = saved_tok;
         p.diagnostics.shrinkRetainingCapacity(saved_diag);
         p.nodes.len = @intCast(saved_nodes);
@@ -7554,7 +7638,18 @@ test "isYieldTerminator" {
 /// Returns the SubRange of type args on success, null if it's actually a comparison.
 /// Uses token position save/restore for backtracking.
 fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
+    // Already failed from this `<` (directly, or nested inside an earlier
+    // attempt): the parse below would fail again and backtrack to here.
+    if (p.speculationKnownToFail(&p.ts_failed_type_args, p.tok_i)) return null;
     const saved_tok = p.tok_i;
+    const outer_spec_start = p.spec_start_tok;
+    p.spec_start_tok = saved_tok;
+    p.spec_depth += 1;
+    defer {
+        p.spec_depth -= 1;
+        p.spec_start_tok = outer_spec_start;
+    }
+    const saved_mut_end = p.tok_mut_end;
     const saved_diag_len = p.diagnostics.items.len;
     const saved_nodes_len = p.nodes.len;
     const saved_extra_len = p.extra_data.items.len;
@@ -7576,6 +7671,7 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
         // before shrinking the list; shrinkRetainingCapacity does not free them.
         for (p.diagnostics.items[saved_diag_len..]) |d| p.gpa.free(d.message);
         p.undoTokMuts(saved_mut_top);
+        p.tok_mut_end = saved_mut_end;
         p.record_tok_muts = prev_record;
         p.tok_i = saved_tok;
         p.diagnostics.shrinkRetainingCapacity(saved_diag_len);
@@ -7608,6 +7704,7 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
 
     // Not a valid type argument context — backtrack
     p.undoTokMuts(saved_mut_top);
+    p.tok_mut_end = saved_mut_end;
     p.record_tok_muts = prev_record;
     p.tok_i = saved_tok;
     p.diagnostics.shrinkRetainingCapacity(saved_diag_len);
