@@ -333,6 +333,57 @@ pub const Parser = struct {
     /// trailing `>>` in a sibling enum member). Zero cost on the committed path.
     tok_mut_log: std.ArrayList(TokMut) = .empty,
     record_tok_muts: bool = false,
+    /// One past the highest token index rewritten in place (`recordTokMut`)
+    /// and not since undone: tokens from this index on are exactly as lexed.
+    /// An upper bound: a speculation that undoes its rewrites restores it.
+    tok_mut_end: u32 = 0,
+    /// A rewrite could not be journaled (OOM), so an undo may have left it in
+    /// place and `tok_mut_end` can under-report. Disables the failure memos.
+    tok_mut_untracked: bool = false,
+
+    // Failure memos for TS speculative parses that start at a `<`. A key is
+    // `(byte offset of the '<') << 32 | speculationContext()`. A parse that
+    // starts at a given `<` over unrewritten tokens (`tok_mut_end` at or
+    // before it) in the same context gets the same result, so a recorded
+    // failure lets a later attempt from that `<` skip the work. Without them
+    // `a < a < … b` re-parses up to the nesting cap at every `<`, and nested
+    // `<A>(a = <A>(…))` re-parses every level twice (exponential).
+    //
+    // Only failures inside an enclosing speculation that started at another
+    // `<` are recorded (`spec_depth`, `spec_start_tok`); that is where the
+    // repeated work comes from. An attempt the parser simply makes twice at
+    // the same `<` runs both times, as it did before the memos.
+    //
+    // The value is the nesting budget (`max_recursion_depth - recursion_depth`)
+    // the failed attempt started with if it ran into the nesting cap, or
+    // `spec_budget_any` if it did not. Type-argument lists reuse a
+    // cap-limited failure only at a similar budget (`typeArgsKnownToFail`).
+    // Generic-arrow heads reuse any failure: their attempt and the
+    // type-assertion re-parse after it reach each nested level of
+    // `<A>(a = <A>(…))` at different depths, so a budget-matched memo would
+    // re-run a level once for every depth it is reached at.
+
+    /// Type-argument lists (`parseTypeArguments`) that failed.
+    ts_failed_type_args: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    /// Type-argument lists that failed without parsing an `infer` type. Only
+    /// the `infer` branch of the type parser reads `in_conditional_extends`
+    /// and `infer_allowed`, so these are keyed without those two flags
+    /// (`spec_infer_flags`): a failure inside a conditional type's `extends`
+    /// clause then also covers the same `<` in expression position.
+    ts_failed_type_args_no_infer: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    /// Generic-arrow heads (`<T>(params) =>` in `parseTsTypeAssertion`) that
+    /// failed.
+    ts_failed_generic_arrows: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    /// Number of `<` speculations (`tryParseTsTypeArguments`, the generic-arrow
+    /// attempt in `parseTsTypeAssertion`) in progress, and the token index of
+    /// the innermost one's `<`.
+    spec_depth: u32 = 0,
+    spec_start_tok: usize = std.math.maxInt(usize),
+    /// Count of `infer` types parsed so far (see `ts_failed_type_args_no_infer`).
+    ts_infer_types_parsed: u32 = 0,
+    /// Count of times `enterRecursion` refused at the nesting cap, so a failed
+    /// speculation can tell whether the cap took part in the failure.
+    depth_cap_hits: u32 = 0,
 
     /// Current recursive-descent nesting depth, bumped at each statement /
     /// expression / type / JSX recursion chokepoint via `enterRecursion`.
@@ -630,6 +681,9 @@ pub const Parser = struct {
         defer p.private_decls.deinit(allocator);
         defer p.private_refs.deinit(allocator);
         defer p.tok_mut_log.deinit(allocator);
+        defer p.ts_failed_type_args.deinit(allocator);
+        defer p.ts_failed_type_args_no_infer.deinit(allocator);
+        defer p.ts_failed_generic_arrows.deinit(allocator);
         defer p.exported_names.deinit(allocator);
         defer p.pending_export_local_toks.deinit(allocator);
         defer p.proto_check_nodes.deinit(allocator);
@@ -1917,6 +1971,7 @@ pub const Parser = struct {
     /// never leaves the counter skewed.
     pub fn enterRecursion(self: *Parser) Error!void {
         if (self.recursion_depth >= max_recursion_depth) {
+            self.depth_cap_hits +%= 1;
             try self.emitDiagnosticAtToken(self.tokIdx(), "maximum nesting depth ({d}) exceeded", .{max_recursion_depth});
             return error.ParseError;
         }
@@ -8707,6 +8762,20 @@ pub const Parser = struct {
             const p = NodeIndex.fromInt(self.extra_data.items[i]);
             try self.collectParamNames(p, names);
         }
+        if (names.items.len > unique_params_scan_max) {
+            // Long lists: one hash-set pass instead of comparing every pair,
+            // which is quadratic in the number of parameter names.
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(self.gpa);
+            try seen.ensureTotalCapacity(self.gpa, @intCast(names.items.len));
+            for (names.items) |name| {
+                if (seen.getOrPutAssumeCapacity(name).found_existing) {
+                    try self.emitError("Duplicate parameter name not allowed in this context");
+                    return error.ParseError;
+                }
+            }
+            return;
+        }
         var a: usize = 0;
         while (a < names.items.len) : (a += 1) {
             var b: usize = a + 1;
@@ -8718,6 +8787,10 @@ pub const Parser = struct {
             }
         }
     }
+
+    /// `checkUniqueParams` compares every pair of names up to this many, and
+    /// uses a hash set above it.
+    const unique_params_scan_max = 16;
 
 
     pub fn checkParamsStrictMode(self: *Parser, params: SubRange) !void {
@@ -8767,14 +8840,130 @@ pub const Parser = struct {
 
     /// Record the current (tag, start) of token `idx` before an in-place
     /// rewrite, so a backtracking speculative type-argument parse can undo it.
-    /// No-op unless `record_tok_muts` is set (i.e. inside speculation).
+    /// Journals only while `record_tok_muts` is set (i.e. inside speculation);
+    /// always raises `tok_mut_end`.
     pub fn recordTokMut(self: *Parser, idx: usize) void {
+        if (idx >= self.tok_mut_end) self.tok_mut_end = @intCast(idx + 1);
         if (!self.record_tok_muts) return;
         self.tok_mut_log.append(self.gpa, .{
             .idx = @intCast(idx),
             .tag = self.tags_ptr[idx],
             .start = self.tok_starts_ptr[idx],
-        }) catch {};
+        }) catch {
+            self.tok_mut_untracked = true;
+        };
+    }
+
+    /// The parser flags that can steer a speculative parse, packed into one
+    /// word for the failure-memo keys (`ts_failed_type_args`). Flags that only
+    /// gate what gets emitted (e.g. `suppress_param_declares`) are left out.
+    pub fn speculationContext(self: *const Parser) u32 {
+        const flags = [_]bool{
+            // Bits 0 and 1: `spec_infer_flags`.
+            self.in_conditional_extends,  self.infer_allowed,
+            self.in_function,             self.in_async,
+            self.in_generator,            self.in_class,
+            self.in_static_block,         self.new_target_allowed,
+            self.in_loop,                 self.in_switch,
+            self.allow_in,                self.allow_arrow,
+            self.is_module,               self.in_export_default,
+            self.in_strict,               self.in_block,
+            self.in_class_field,          self.in_constructor,
+            self.class_has_heritage,      self.in_lexical_decl,
+            self.in_fn_params,            self.in_method,
+            self.in_return_type,          self.in_conditional_consequent,
+            self.in_with,                 self.in_ts_ambient,
+            self.in_abstract_class,       self.in_ts_namespace,
+            self.in_try_body,             self.in_case_clause,
+            self.private_in_lhs_allowed,  self.in_annexb_fn_position,
+        };
+        comptime std.debug.assert(flags.len <= 32);
+        var ctx: u32 = 0;
+        for (flags, 0..) |f, i| ctx |= @as(u32, @intFromBool(f)) << @intCast(i);
+        return ctx;
+    }
+
+    /// Memo key for a speculative parse starting at token `idx` (a `<`), or
+    /// null when no memo applies: tokens from `idx` on were rewritten, so the
+    /// parse would not see the tokens a recorded result was computed from.
+    pub fn speculationKey(self: *const Parser, idx: usize) ?u64 {
+        if (self.tok_mut_untracked or self.tok_mut_end > idx) return null;
+        return (@as(u64, self.tok_starts_ptr[idx]) << 32) | self.speculationContext();
+    }
+
+    /// `speculationContext` bits for `in_conditional_extends` and
+    /// `infer_allowed`, which only the `infer` branch of the type parser reads.
+    pub const spec_infer_flags: u64 = 0b11;
+
+    /// Memo value for a failure that did not run into the nesting cap.
+    pub const spec_budget_any: u16 = std.math.maxInt(u16);
+
+    /// Nesting levels left before `enterRecursion` refuses.
+    pub fn nestingBudget(self: *const Parser) u16 {
+        return max_recursion_depth -| self.recursion_depth;
+    }
+
+    /// State captured when a memoized speculative parse starts at a `<`.
+    pub const SpecFrame = struct {
+        /// Memo key, or null when nothing is to be recorded.
+        key: ?u64,
+        budget: u16,
+        cap_hits: u32,
+        infer_types: u32,
+
+        /// True when the attempt parsed an `infer` type.
+        pub fn parsedInfer(f: SpecFrame, p: *const Parser) bool {
+            return p.ts_infer_types_parsed != f.infer_types;
+        }
+    };
+
+    pub fn beginSpecFrame(self: *const Parser, key: ?u64) SpecFrame {
+        return .{
+            .key = key,
+            .budget = self.nestingBudget(),
+            .cap_hits = self.depth_cap_hits,
+            .infer_types = self.ts_infer_types_parsed,
+        };
+    }
+
+    /// Record a failed speculative parse that started at `frame`, under
+    /// `frame.key` with the bits in `drop_flags` cleared. Best effort: on OOM
+    /// nothing is recorded.
+    pub fn noteSpeculationFailed(self: *Parser, memo: *std.AutoHashMapUnmanaged(u64, u16), frame: SpecFrame, drop_flags: u64) void {
+        const key = (frame.key orelse return) & ~drop_flags;
+        const budget = if (self.depth_cap_hits != frame.cap_hits) frame.budget else spec_budget_any;
+        const gop = memo.getOrPut(self.gpa, key) catch return;
+        if (!gop.found_existing or gop.value_ptr.* < budget) gop.value_ptr.* = budget;
+    }
+
+    /// True when a speculative parse starting at token `idx` in the current
+    /// context is already known to fail, whatever its nesting budget.
+    pub fn speculationKnownToFail(self: *const Parser, memo: *const std.AutoHashMapUnmanaged(u64, u16), idx: usize) bool {
+        if (memo.count() == 0) return false;
+        const key = self.speculationKey(idx) orelse return false;
+        return memo.contains(key);
+    }
+
+    /// True when a type-argument list starting at token `idx` in the current
+    /// context is already known to fail (either memo). A failure that ran
+    /// into the nesting cap with a budget of `b` levels counts when this
+    /// attempt's budget is at most `2b`: reparsing could then succeed only on
+    /// valid code nesting more than `b` levels (at least half the budget)
+    /// from this `<`. A larger budget reparses, so a list that failed only
+    /// because it started deep inside an enclosing attempt (`f<B>` at the end
+    /// of a long `a < a < …` chain) still parses in expression position.
+    /// Reusing failures from the first half of an enclosing attempt's budget
+    /// is what keeps a `<` chain that runs into the cap linear.
+    pub fn typeArgsKnownToFail(self: *const Parser, idx: usize) bool {
+        if (self.ts_failed_type_args.count() == 0 and self.ts_failed_type_args_no_infer.count() == 0) return false;
+        const key = self.speculationKey(idx) orelse return false;
+        return self.failedWithBudget(self.ts_failed_type_args.get(key)) or
+            self.failedWithBudget(self.ts_failed_type_args_no_infer.get(key & ~spec_infer_flags));
+    }
+
+    fn failedWithBudget(self: *const Parser, recorded: ?u16) bool {
+        const b: u32 = recorded orelse return false;
+        return 2 * b >= @as(u32, self.nestingBudget());
     }
 
     /// Undo all token rewrites recorded at or after `log_top` (in reverse),
