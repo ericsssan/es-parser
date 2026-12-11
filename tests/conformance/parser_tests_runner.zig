@@ -3,6 +3,7 @@ const es_parser = @import("es_parser");
 const Lexer = es_parser.Lexer;
 const Parser = es_parser.Parser;
 const Io = std.Io;
+const common = @import("runner_common.zig");
 
 fn tokenizeMaybe(alloc: std.mem.Allocator, source: []const u8, lang: es_parser.token.Language, is_module: bool) !es_parser.scalar_lexer.TokenList {
     return es_parser.scalar_lexer.tokenizeScalarWithOptions(alloc, source, lang, .{ .is_module = is_module });
@@ -11,7 +12,7 @@ fn tokenizeMaybe(alloc: std.mem.Allocator, source: []const u8, lang: es_parser.t
 /// Fast runner for tc39/test262-parser-tests (directory-based classification).
 /// Replaces the bash script that spawned a process per file.
 ///
-/// Usage: parser_tests_runner <test262-parser-tests-dir>
+/// Usage: parser_tests_runner <test262-parser-tests-dir> [--compact] [--min-files=N]
 
 // Known-stale tests in the abandoned test262-parser-tests repo (issues #3, #25, #31)
 const known_stale = [_][]const u8{
@@ -48,8 +49,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const base_dir = args[1];
-    var compact_mode = false;
-    if (args.len >= 3 and std.mem.eql(u8, args[2], "--compact")) compact_mode = true;
+    const compact_mode = common.hasFlag(args, "--compact");
+    const min_files = common.minFiles(args);
 
     if (!compact_mode) {
         try stdout.print("test262-parser-tests (in-process)\n", .{});
@@ -81,13 +82,16 @@ pub fn main(init: std.process.Init) !void {
 
         // Build path: base_dir/cat.dir
         var path_buf: [4096]u8 = undefined;
-        const dir_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ base_dir, cat.dir }) catch continue;
+        const dir_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ base_dir, cat.dir }) catch
+            common.fatal("path too long: {s}/{s}", .{ base_dir, cat.dir });
 
-        // Open directory and iterate
-        var dir = Io.Dir.cwd().openDir(io, dir_path, .{}) catch continue;
+        // Open directory and iterate. Every category is part of the corpus
+        // layout, so a missing one is an error, not an empty category.
+        const dir = common.openIterableOrDie(io, Io.Dir.cwd(), dir_path, dir_path);
+        defer dir.close(io);
 
         var iter = dir.iterate();
-        while (iter.next(io) catch null) |entry| {
+        while (common.nextEntry(&iter, io, dir_path)) |entry| {
             const name = entry.name;
             if (!std.mem.endsWith(u8, name, ".js")) continue;
 
@@ -180,4 +184,6 @@ pub fn main(init: std.process.Init) !void {
         try stdout.print("\n  Overall: {d}/{d}\n", .{ overall_pass, overall_total });
     }
     try stdout.flush();
+
+    common.requireFiles("parser_tests_runner", base_dir, overall_total + overall_skip, min_files);
 }

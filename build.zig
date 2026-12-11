@@ -91,6 +91,7 @@ pub fn build(b: *std.Build) void {
     const ptr_cmd = b.addRunArtifact(ptr_exe);
     ptr_cmd.addArg("tests/conformance/test262-parser-tests");
     ptr_cmd.addArg("--compact");
+    ptr_cmd.addArg("--min-files=" ++ parser_tests_min_files);
 
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_unit_tests.step);
@@ -127,17 +128,27 @@ pub fn build(b: *std.Build) void {
     // NOTE: the TypeScript input set is `tests/cases` — the runner derives error
     // baselines from a sibling `tests/baselines/reference`, so it must NOT be
     // pointed at the whole tree.
+    //
+    // Each default run also passes `--min-files=N`, a floor a little under the
+    // corpus size at the pinned submodule commit. A runner that finds fewer
+    // input files exits non-zero, so a walk that silently finds nothing (#74)
+    // or a missing submodule fails the step instead of reporting 0/0.
 
-    addConformanceRunner(b, target, conf_releaseFast, "parser_tests_runner", "tests/conformance/parser_tests_runner.zig", "conformance-parser-tests", "Run tc39/test262-parser-tests conformance suite", "tests/conformance/test262-parser-tests");
-    addConformanceRunner(b, target, conf_releaseFast, "test262_runner", "tests/conformance/test262_runner.zig", "conformance-test262", "Run tc39/test262 conformance suite", "tests/conformance/test262");
-    addConformanceRunner(b, target, conf_releaseFast, "babel_runner", "tests/conformance/babel_runner.zig", "conformance-babel", "Run Babel parser conformance suite", "tests/conformance/babel/packages/babel-parser/test/fixtures");
-    addConformanceRunner(b, target, conf_releaseFast, "typescript_runner", "tests/conformance/typescript_runner.zig", "conformance-typescript", "Run TypeScript parser conformance suite", "tests/conformance/typescript/tests/cases");
+    addConformanceRunner(b, target, conf_releaseFast, "parser_tests_runner", "tests/conformance/parser_tests_runner.zig", "conformance-parser-tests", "Run tc39/test262-parser-tests conformance suite", "tests/conformance/test262-parser-tests", parser_tests_min_files);
+    addConformanceRunner(b, target, conf_releaseFast, "test262_runner", "tests/conformance/test262_runner.zig", "conformance-test262", "Run tc39/test262 conformance suite", "tests/conformance/test262", "50000");
+    addConformanceRunner(b, target, conf_releaseFast, "babel_runner", "tests/conformance/babel_runner.zig", "conformance-babel", "Run Babel parser conformance suite", "tests/conformance/babel/packages/babel-parser/test/fixtures", "5000");
+    addConformanceRunner(b, target, conf_releaseFast, "typescript_runner", "tests/conformance/typescript_runner.zig", "conformance-typescript", "Run TypeScript parser conformance suite", "tests/conformance/typescript/tests/cases", typescript_min_files);
     // Robustness sweep: run the full parse + semantic pipeline over the large
     // real-world TypeScript corpus (≈19k files) to catch analyzer crashes/OOM.
     // It tallies scope/symbol/ref/diagnostic structure — it is NOT a correctness
     // gate (no expected-output comparison). Needs the `typescript` submodule.
-    addConformanceRunner(b, target, conf_releaseFast, "semantic_runner", "tests/conformance/semantic_runner.zig", "conformance-semantic", "Semantic-analysis robustness sweep over the TypeScript corpus", "tests/conformance/typescript/tests/cases");
+    addConformanceRunner(b, target, conf_releaseFast, "semantic_runner", "tests/conformance/semantic_runner.zig", "conformance-semantic", "Semantic-analysis robustness sweep over the TypeScript corpus", "tests/conformance/typescript/tests/cases", typescript_min_files);
 }
+
+/// Input-file floors for the default conformance runs (see `--min-files`).
+/// test262-parser-tests has 5,363 inputs; TypeScript `tests/cases` has ~19.2k.
+const parser_tests_min_files = "5000";
+const typescript_min_files = "18000";
 
 /// Wire up one standalone conformance runner: a ReleaseFast executable built
 /// from `src`, importing the shared parser module `dep`, exposed as build step
@@ -151,6 +162,7 @@ fn addConformanceRunner(
     step_name: []const u8,
     desc: []const u8,
     default_fixture: []const u8,
+    min_files: []const u8,
 ) void {
     const mod = b.createModule(.{
         .root_source_file = b.path(src),
@@ -167,9 +179,13 @@ fn addConformanceRunner(
     // `b.args` only exists on some Zig versions — guard with @hasField so this
     // compiles across the supported range (the field was removed after dev.305).
     if (@hasField(@TypeOf(b.*), "args")) {
-        if (b.args) |args| cmd.addArgs(args) else cmd.addArg(default_fixture);
+        if (b.args) |args| cmd.addArgs(args) else {
+            cmd.addArg(default_fixture);
+            cmd.addArg(b.fmt("--min-files={s}", .{min_files}));
+        }
     } else {
         cmd.addArg(default_fixture);
+        cmd.addArg(b.fmt("--min-files={s}", .{min_files}));
     }
     b.step(step_name, desc).dependOn(&cmd.step);
 }
