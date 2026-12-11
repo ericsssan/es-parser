@@ -57,6 +57,17 @@ pub fn build(b: *std.Build) void {
     const semantic_tests = b.addTest(.{ .root_module = semantic_test_mod });
     const run_semantic_tests = b.addRunArtifact(semantic_tests);
 
+    // ── Parse-time regression tests ──────────────────────
+    const perf_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/perf_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    perf_test_mod.addImport("es_parser", lib_mod);
+    const perf_tests = b.addTest(.{ .root_module = perf_test_mod });
+    const run_perf_tests = b.addRunArtifact(perf_tests);
+
     // ── Fuzz tests ────────────────────────────────────────
     // Run normally: each corpus entry is fed once (regression mode).
     // Run with `zig build test --fuzz` to engage the coverage-directed
@@ -98,6 +109,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_parser_tests.step);
     test_step.dependOn(&run_lexer_tests.step);
     test_step.dependOn(&run_semantic_tests.step);
+    test_step.dependOn(&run_perf_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
     test_step.dependOn(&ptr_cmd.step);
 
