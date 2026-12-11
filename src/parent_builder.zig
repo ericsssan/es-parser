@@ -349,8 +349,13 @@ pub fn forEachChild(extra: []const u32, tag: ast_mod.Node.Tag, data: ast_mod.Nod
         .number_literal, .string_literal, .boolean_literal, .null_literal,
         .regex_literal, .bigint_literal, .template_element,
         .jsx_text_node, .jsx_gap_node, .jsx_empty_expr, .jsx_identifier, .error_node,
-        .ts_infer_type, .ts_type_query,
+        .ts_type_query,
         => {},
+        // lhs = inferred name, rhs = optional `extends` constraint (#108).
+        .ts_infer_type => {
+            visitor.visit(lhs);
+            visitor.visit(rhs);
+        },
         .ts_parameter_property => {
             visitor.visit(lhs);
             visitor.visit(rhs);
