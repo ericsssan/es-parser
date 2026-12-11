@@ -98,7 +98,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
       attempt runs again, up to 64 times per parse; past that the parser
       reports the nesting-depth error. A 32k-long chain still parses in
       under 20 ms with or without a trailing `>`.
-    All 840 inputs now parse as calls or report the nesting-depth error.
+    All sampled inputs (k around 100/200/300 and the endpoints) now parse as
+    calls or report the nesting-depth error.
 - **Nested v-flag regex classes and long dotted JSX names no longer overflow
   the stack.**
   - `validateRegexVFlagClass` recursed once per nested `[` with no limit, so
