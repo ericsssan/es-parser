@@ -117,6 +117,10 @@ pub fn build(b: *std.Build) void {
     const parser_test_step = b.step("test-parser", "Run parser tests only");
     parser_test_step.dependOn(&run_parser_tests.step);
 
+    // Semantic tests alone (consume parent_builder via parent_indices).
+    const semantic_test_step = b.step("test-semantic", "Run semantic tests only");
+    semantic_test_step.dependOn(&run_semantic_tests.step);
+
     // ── Static analysis: zbc ─────────────────────────────
     const zbc_dep = b.dependency("zbc", .{ .target = target, .optimize = optimize });
     const zbc_engine_mod = b.createModule(.{

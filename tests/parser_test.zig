@@ -1684,7 +1684,7 @@ test "TSX token remap keeps construct positions after JSX text edits (#70)" {
 // ── debug.dumpAst over every node tag (#104) ────────────
 
 test "dumpAst prints trees covering every node tag without panicking (#104)" {
-    const Case = struct { lang: es_parser.token.Language, src: []const u8 };
+    const Case = struct { lang: es_parser.token.Language, src: []const u8, module: bool = true };
     const cases = [_]Case{
         .{ .lang = .js, .src = @embedFile("fixtures/control_flow.js") },
         .{ .lang = .js, .src = @embedFile("fixtures/expressions.js") },
@@ -1716,7 +1716,17 @@ test "dumpAst prints trees covering every node tag without panicking (#104)" {
         \\declare function df(a: number): void; abstract class K { constructor(private a: number, public b?: string) { super(); } m(): void {} }
         \\let v = a as T, w = <T>a, s = a satisfies T, nn = a!, inst = f<string>; @dec class Dd { @dec() p!: number; }
         \\function ff(this: Window, ...rest: number[]): asserts x is T {}
+        \\class O { constructor(a: number); constructor(a: any) {} @dec m() {} @dec static accessor q = 1; }
         },
+        .{ .lang = .js, .src = "export default function () {}" },
+        .{ .lang = .js, .src = "export default (1);" },
+        .{ .lang = .js, .src = "import { \"a\" as b } from \"m\"; export { b as \"c\" };" },
+        .{ .lang = .js, .src =
+        \\async function* ag() {} const fe = [function () {}, async function () {}, function* () {}, async function* () {}];
+        \\const ob = { a: 1, "b": 2, 3: c }, ce = class {}, ar = (x) => x, gr = (a);
+        \\a / b; a == b; a != b; a <= b; a &= 1; a |= 1; a ^= 1; a <<= 1; a >>= 1;
+        },
+        .{ .lang = .js, .module = false, .src = "with (o) { x; }" },
         .{ .lang = .tsx, .src =
         \\const el = <><A.B c="d" {...e} f={g}>text {h} {...i}<x:y /></A.B>{/* c */}</>;
         },
@@ -1728,13 +1738,23 @@ test "dumpAst prints trees covering every node tag without panicking (#104)" {
     for (cases) |c| {
         var lr = try Lexer.tokenizeWithLanguage(testing.allocator, c.src, c.lang);
         defer lr.deinit(testing.allocator);
-        var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, c.src, lr.tokens.slice(), .{ .language = c.lang, .is_module = true }));
+        var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, c.src, lr.tokens.slice(), .{ .language = c.lang, .is_module = c.module }));
         defer tree.deinit(testing.allocator);
         for (tree.nodes.items(.tag)) |t| seen.insert(t);
     }
-    // Guard against the sample set quietly shrinking: it must keep covering
-    // the bulk of the tag table.
-    try testing.expect(seen.count() * 10 >= std.enums.values(Node.Tag).len * 8);
+    // Tags these valid samples never produce. formal_parameters, ts_type_query
+    // and decorator are never emitted by the parser but stay for layout.zig's
+    // ESTree names; error_node only appears on error recovery. Any change here
+    // means a sample went missing or a tag became reachable.
+    const never_emitted = [_]Node.Tag{ .formal_parameters, .ts_type_query, .decorator, .error_node };
+    var expected_unseen = std.EnumSet(Node.Tag).empty;
+    for (never_emitted) |t| expected_unseen.insert(t);
+    const unseen = seen.complement();
+    if (!unseen.eql(expected_unseen)) {
+        var it = unseen.iterator();
+        while (it.next()) |t| std.debug.print("unseen tag: {s}\n", .{@tagName(t)});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "dumpAst decodes extra_data-backed children once extra_data outgrows nodes (#104)" {
@@ -1751,4 +1771,45 @@ test "dumpAst decodes extra_data-backed children once extra_data outgrows nodes 
     var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, src.items, lr.tokens.slice(), .{ .language = .ts }));
     defer tree.deinit(testing.allocator);
     try testing.expect(tree.extra_data.len > tree.nodes.len);
+}
+
+test "ts_infer_type links its name and extends constraint as children (#108)" {
+    const src = "type A<T> = T extends infer U extends string ? U : never;";
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, src, .ts);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parseWithOptions(testing.allocator, src, lr.tokens.slice(), .{ .language = .ts });
+    defer tree.deinit(testing.allocator);
+    const parents = try es_parser.parent_builder.buildParentsOnly(&tree, testing.allocator);
+    defer testing.allocator.free(parents);
+    const tags = tree.nodes.items(.tag);
+    const data = tree.nodes.items(.data);
+    var found = false;
+    for (tags, 0..) |t, i| {
+        if (t != .ts_infer_type) continue;
+        found = true;
+        const name = data[i].lhs;
+        const constraint = data[i].rhs;
+        try testing.expect(name != .none and constraint != .none);
+        try testing.expectEqual(@as(u32, @intCast(i)), parents[@intFromEnum(name)]);
+        try testing.expectEqual(@as(u32, @intCast(i)), parents[@intFromEnum(constraint)]);
+    }
+    try testing.expect(found);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try es_parser.debug.dumpAst(&tree, &out.writer);
+    const text = out.written();
+    const at = std.mem.indexOf(u8, text, "ts_infer_type") orelse return error.TestUnexpectedResult;
+    const line_start = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |nl| nl + 1 else 0;
+    const indent = at - line_start;
+    var lines = std.mem.splitScalar(u8, text[at..], '\n');
+    _ = lines.next();
+    var children: usize = 0;
+    while (lines.next()) |line| {
+        const ws = line.len - std.mem.trimStart(u8, line, " ").len;
+        if (ws <= indent) break;
+        if (ws == indent + 2) children += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), children);
+    try testing.expect(std.mem.indexOf(u8, text[at..], "\"U\"") != null);
 }
