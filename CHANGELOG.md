@@ -15,6 +15,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `parent_builder.forEachChild`, the single tag table, so it also prints
   children it used to skip (type annotations, type parameters, return
   types). Every parser test input is now also dumped.
+- **`infer U extends X` children now get parents (#108).** `ts_infer_type`
+  listed no children in `parent_builder`, so the inferred name and its
+  `extends` constraint had no parent index and were missing from
+  `dumpAst`. The tag-coverage test now asserts the exact set of tags the
+  parser never emits.
 
 ## [0.2.15] - 2026-12-12
 
