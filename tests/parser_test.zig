@@ -672,6 +672,50 @@ test "depth cap fits a worker-thread stack" {
     }
 }
 
+/// Issue #101: `c ? 1 : c ? 1 : … : 2` as a bare statement, spaced, as
+/// ez-checker produced it.
+const issue_101_chains = [_]ChainVector{
+    .{ .lang = .js, .prefix = "", .open = "c ? 1 : ", .mid = "2;" },
+    .{ .lang = .ts, .prefix = "", .open = "c ? 1 : ", .mid = "2;" },
+    .{ .lang = .js, .prefix = "let x = ", .open = "c ? 1 : ", .mid = "2;" },
+};
+
+const Issue101Job = struct {
+    reps: usize,
+    failed: bool = false,
+    err: ?anyerror = null,
+
+    fn run(job: *Issue101Job) void {
+        for (issue_101_chains) |v| {
+            const out = parseChain(std.heap.c_allocator, v, job.reps) catch |e| {
+                job.err = e;
+                return;
+            };
+            const want_reject = job.reps > Parser.max_recursion_depth;
+            if (want_reject != out.nest_diag or (!want_reject and out.errors != 0)) {
+                job.failed = true;
+                return;
+            }
+        }
+    }
+};
+
+fn runIssue101(reps: usize) !void {
+    var job: Issue101Job = .{ .reps = reps };
+    const t = try std.Thread.spawn(.{ .stack_size = 8 * 1024 * 1024 }, Issue101Job.run, .{&job});
+    t.join();
+    if (job.err) |e| return e;
+    try testing.expect(!job.failed);
+}
+
+test "issue 101: 20,000-deep conditional chain reports the depth error on an 8 MiB thread" {
+    try runIssue101(20_000);
+}
+
+test "issue 101: conditional chain just under the depth cap still parses" {
+    try runIssue101(Parser.max_recursion_depth - 10);
+}
+
 test "v-flag regex class nesting is rejected at the depth cap, not a stack overflow" {
     // One recursion per `[`; this crashed at ~20k levels in Debug.
     const out = try parseChain(testing.allocator, v_flag_class_nesting, 1_000_000);
