@@ -6,6 +6,80 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **Deeply chained expressions and type operators no longer overflow the
+  stack.** Right-recursive paths skipped the nesting-depth guard: `a=a=…`
+  (and `||=`, `&&=`, `??=`), `a?b:a?b:…`, `a**a**…`, `a=>a=>…`,
+  `yield yield …`, nested call arguments, spreads and computed members, and
+  the TypeScript type operators `keyof`, `readonly`, `unique` and
+  `infer … extends`. Inputs of roughly 20–300 KB crashed the host process
+  with SIGSEGV. The guard now sits on `parseExpressionPrec`, which parses every
+  expression operand, and on `parsePrimaryType`, which parses every
+  type-operator operand. Inputs that reach the cap get the usual
+  `maximum nesting depth (400) exceeded` diagnostic.
+  - The cap stays at 400. `parsePrimaryExpression` no longer counts a level of
+    its own, because every path into it already passes through a guarded
+    function. Parenthesised, array and object nesting keep the same capacity
+    as before. Across ~177k surveyed files (conformance suites and large
+    node_modules trees) the deepest real-world nesting is 146. The worst-case
+    stack at the cap is ~13 MiB in Debug and ~4 MiB in ReleaseSafe/ReleaseFast.
+    That fits Zig's default 16 MiB stacks in every mode, and an 8 MiB host
+    thread in optimized builds.
+  - Backtracking a speculative parse now frees the diagnostics it discards.
+    `restoreSpeculative` and five inline backtrack sites truncated the list
+    without freeing the messages, which leaked whenever a speculation had
+    emitted one. The depth guard firing inside `infer X extends …` is one way
+    to reach that.
+- **Arrow parameter defaults no longer crash, hang or misread the AST.** The
+  walks that look for `yield` / `await` in arrow parameter defaults
+  (`containsNodeTag`, `containsAwaitIdentifier`) treated `lhs` / `rhs` as node
+  indices for every node tag. For arrays, objects, calls, conditionals,
+  classes and other tags those fields index `extra_data`, so the walk read
+  unrelated nodes or memory. Inputs of a few dozen bytes triggered it:
+  - **Endless recursion (stack overflow):**
+    `function t(){} var f = ({ [t()]: x } = {}) => {};` as a module, or
+    `function* g() { (a = class { [yield]() {} }) => {}; }` in any mode.
+  - **Out-of-bounds read:** `async (a = class{[x](){}}) => {};` read through
+    a wild index (Bus error).
+  - **CPU hang:** `async (a = 0, b = class{[x](){}}) => {};` ran for minutes.
+  - **Wrongly rejected valid code:** for example
+    `` async function f() { await y; var g = (a = `${b}`) => {}; } `` was
+    rejected with "Arrow function parameters cannot contain await
+    expressions".
+  - Both walks are now iterative. They take each tag's children from
+    `parent_builder.forEachChild`, and a visit budget of the node count bounds
+    them even on a malformed tree. `forEachChild` is the per-tag child layout
+    that `setChildParents` used, extracted so the two can't drift apart. The
+    switch is exhaustive, and `buildParentsOnly` output and speed are
+    unchanged.
+  - Following the real children also fixes a missed early error:
+    `function* g() { (a = b ? yield : c) => {}; }` is now rejected. A class
+    in a default contributes only its heritage and computed keys, per the
+    ClassTail `Contains` rules.
+- **Nested v-flag regex classes and long dotted JSX names no longer overflow
+  the stack.**
+  - `validateRegexVFlagClass` recursed once per nested `[` with no limit, so
+    `/[[[…a…]]]/v` crashed (~20k levels in Debug, ~200k in release). It now
+    counts against the nesting cap and reports
+    `maximum nesting depth (400) exceeded`.
+  - The JSX closing-tag compare (`jsxNameEql`) recursed once per dot of a
+    member name, so `<a.a.…a></a.a.…a>` crashed at ~50k dots in Debug. It now
+    walks the left-deep chain in a loop. Mismatched names such as
+    `<a.b.c></a.b.d>` are still rejected.
+- `parent_builder`'s extra-data reads (behind `forEachChild` and
+  `buildParentsOnly`) are bounds-checked. Fields past the end of `extra_data`
+  read as "no child", instead of reading out of bounds in unsafe builds.
+- A failed speculative parse no longer leaks entries on the shared scratch
+  stack. `parseFormalParameters_inner` had no `errdefer` pop, so when
+  `parseTsTypeAssertion` backtracked from a generic-arrow attempt, the
+  leftover entries became bogus statements: valid TypeScript such as
+  `x=<A>(a=b+c+d,1)` parsed as three root statements. Every scratch save that lacked one now has an `errdefer` pop, and
+  statement-list recovery resets the scratch stack after a failed statement.
+- `debug.dumpAst` stops at `max_dump_depth` (256) levels and prints a marker.
+  Left-assoc chains like `a+a+…` build trees as deep as the chain is long, and
+  the recursive dump overflowed on them.
+
 ### Changed
 
 - **Builds on Zig 0.17.0.** `minimum_zig_version` is now `0.17.0` (was

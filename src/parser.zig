@@ -1891,10 +1891,23 @@ pub const Parser = struct {
     /// and returns `error.ParseError` instead — recoverable like any other
     /// syntax error.
     ///
-    /// Sized for headroom on a standard ~8 MiB stack even in unoptimized
-    /// builds (~13 KiB/level measured in Debug → 400 levels ≈ 5 MiB; far more
-    /// headroom in optimized builds), while staying well beyond the nesting
-    /// depth of any real source.
+    /// Chokepoints: parseStatement, parseExpressionPrec (every expression
+    /// operand, including right-recursive chains such as `a=a=…`, `a?b:a?b:…`,
+    /// `a**a**…`, `a=>a=>…`, `yield yield …` and nested call arguments),
+    /// parseUnaryOp, parseAwaitExpression, parseNewExpression,
+    /// parseBindingPattern, parseType, parsePrimaryType (type operators such as
+    /// `keyof keyof …`) and parseJsxElement. Any new self-recursive grammar
+    /// path must pass through one of them.
+    ///
+    /// Sizing (macOS arm64, Zig 0.17.1, measured worst case at the cap): the
+    /// costliest level is a nested class body or `for` statement at ~33 KiB in
+    /// Debug (≈13 MiB at 400) and ~10 KiB in ReleaseSafe/ReleaseFast
+    /// (≈4 MiB at 400). That fits Zig's default 16 MiB main-thread and
+    /// `std.Thread` stacks in every mode, and an 8 MiB host thread (e.g.
+    /// Node's main thread) in optimized builds. Real code stays far below it:
+    /// the deepest of ~177k files surveyed (test262, Babel and TypeScript
+    /// conformance suites plus several large node_modules trees) reaches 146,
+    /// a Closure-compiled unrolled MD5 (`a=(r=(i=(s=(t=…` × 64).
     pub const max_recursion_depth: u16 = 400;
 
     /// Enter one level of recursive descent. Every successful call MUST be
@@ -2012,8 +2025,12 @@ pub const Parser = struct {
         var consecutive_errors: u32 = 0;
         while (!self.isAtEnd()) {
             const before = self.tok_i;
+            const scratch_before = self.scratch.items.len;
             const stmt = self.parseStatement() catch |err| switch (err) {
                 error.ParseError => {
+                    // Drop anything the failed statement left on the scratch
+                    // stack, so it cannot turn into bogus sibling statements.
+                    self.scratch.shrinkRetainingCapacity(scratch_before);
                     consecutive_errors += 1;
                     // Bail out after too many consecutive errors to avoid OOM
                     if (consecutive_errors > 100) {
@@ -2495,8 +2512,11 @@ pub const Parser = struct {
             const cur = self.peek();
             if (cur == end_tag or cur == .eof) break;
             const before = self.tok_i;
+            const scratch_before = self.scratch.items.len;
             const stmt = self.parseStatement() catch |err| switch (err) {
                 error.ParseError => {
+                    // See parseProgram: drop scratch left by the failed statement.
+                    self.scratch.shrinkRetainingCapacity(scratch_before);
                     consecutive_errors += 1;
                     if (consecutive_errors > 100) {
                         // Skip remaining tokens in this block to avoid OOM
@@ -4874,6 +4894,7 @@ pub const Parser = struct {
         if (self.is_ts and self.peek() == .kw_implements) {
             _ = self.advance(); // eat 'implements'
             const scratch_top = self.scratch.items.len;
+            errdefer self.scratchPop(scratch_top);
             const first_impl = try typescript.parseType(self);
             try self.scratchPush(self.node_main_token_ptr[@intFromEnum(first_impl)]);
             while (self.peek() == .comma) {
@@ -5273,7 +5294,7 @@ pub const Parser = struct {
                     const saved_extra = self.extra_data.items.len;
                     _ = typescript.parseTypeArguments(self) catch {
                         self.tok_i = saved_tok;
-                        self.diagnostics.shrinkRetainingCapacity(saved_diag);
+                        self.truncateDiagnostics(saved_diag);
                         self.nodes.len = @intCast(saved_nodes);
                         self.extra_data.shrinkRetainingCapacity(saved_extra);
                     };
@@ -9089,7 +9110,7 @@ pub const Parser = struct {
 
     pub fn restoreSpeculative(self: *Parser, s: SpeculativeState) void {
         self.tok_i = s.tok_i;
-        self.diagnostics.shrinkRetainingCapacity(s.diag_len);
+        self.truncateDiagnostics(s.diag_len);
         self.nodes.len = @intCast(s.nodes_len);
         self.extra_data.shrinkRetainingCapacity(s.extra_len);
     }
