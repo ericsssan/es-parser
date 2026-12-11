@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`debug.dumpAst` no longer panics on valid trees (#104).** The dumper
+  decoded each tag's children by hand and read extra_data offsets (for
+  example the type arguments of `Foo<A>`) as node indices, indexing past
+  the node array once extra_data outgrew it. It now walks children through
+  `parent_builder.forEachChild`, the single tag table, so it also prints
+  children it used to skip (type annotations, type parameters, return
+  types). Every parser test input is now also dumped.
+
 ## [0.2.15] - 2026-12-12
 
 ### Security
