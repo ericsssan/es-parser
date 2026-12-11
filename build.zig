@@ -113,6 +113,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_fuzz_tests.step);
     test_step.dependOn(&ptr_cmd.step);
 
+    // Parser tests alone (also exercise debug.dumpAst on every parsed input).
+    const parser_test_step = b.step("test-parser", "Run parser tests only");
+    parser_test_step.dependOn(&run_parser_tests.step);
+
     // ── Static analysis: zbc ─────────────────────────────
     const zbc_dep = b.dependency("zbc", .{ .target = target, .optimize = optimize });
     const zbc_engine_mod = b.createModule(.{
