@@ -388,6 +388,8 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
         // ── infer T ──────────────────────────────────────────────
         .kw_infer => {
             const tok = p.advance(); // consume `infer`
+            // Reads infer_allowed / in_conditional_extends (Parser.ts_failed_type_args_no_infer).
+            p.ts_infer_types_parsed +%= 1;
             // TS1338: 'infer' only allowed in 'extends' clause of a conditional type.
             // Use infer_allowed (not in_conditional_extends) — the latter is reset
             // inside parens for disambiguation purposes, but infer_allowed is not.
@@ -1674,7 +1676,23 @@ fn parseTypeParameterListImpl(p: *Parser, allow_const: bool) Error!SubRange {
 /// Retrying a shorter failure costs about as little, and those short
 /// speculations (e.g. `a << 1` running into the next enum member) are the ones
 /// real code makes, so they keep re-running exactly as before the memo.
+/// (Failures that ran into the nesting cap are memoized regardless; see
+/// `noteTypeArgsFailed`.)
 const type_args_memo_min_tokens = 128;
+
+/// Record a failed type-argument list that started at `frame`, if the
+/// speculation started at token `spec_start` got at least `min_tokens` past
+/// it before failing, or the attempt ran into the nesting cap (only
+/// pathological input does; there every `<` would otherwise re-parse up to
+/// the cap). A list that parsed no `infer` type goes in the memo keyed
+/// without the flags only `infer` reads.
+pub fn noteTypeArgsFailed(p: *Parser, frame: Parser.SpecFrame, spec_start: usize, min_tokens: usize) void {
+    if (p.tok_i < spec_start +| min_tokens and p.depth_cap_hits == frame.cap_hits) return;
+    if (frame.parsedInfer(p))
+        p.noteSpeculationFailed(&p.ts_failed_type_args, frame, 0)
+    else
+        p.noteSpeculationFailed(&p.ts_failed_type_args_no_infer, frame, Parser.spec_infer_flags);
+}
 
 /// Parse type arguments in type argument position: `<Type, Type>`.
 /// Returns a SubRange of type nodes.
@@ -1683,9 +1701,9 @@ pub fn parseTypeArguments(p: *Parser) Error!SubRange {
     // remembered, so expression-position speculation (`tryParseTsTypeArguments`)
     // does not retry it from this `<`. That keeps `a < a < …` from re-parsing
     // the rest of the chain at every `<`.
-    const memo_key = if (p.spec_depth > 0 and p.tok_i != p.spec_start_tok) p.speculationKey(p.tok_i) else null;
-    errdefer if (p.tok_i >= p.spec_start_tok +| type_args_memo_min_tokens)
-        p.noteSpeculationFailed(&p.ts_failed_type_args, memo_key);
+    // (`tryParseTsTypeArguments` records its own `<`.)
+    const frame = p.beginSpecFrame(if (p.spec_depth > 0 and p.tok_i != p.spec_start_tok) p.speculationKey(p.tok_i) else null);
+    errdefer noteTypeArgsFailed(p, frame, p.spec_start_tok, type_args_memo_min_tokens);
 
     // Handle '<<' — e.g. foo<<T>() => R> where '<T>() => R' is a generic function type arg.
     // Split the first '<' as the opening bracket; leave the second '<' for the inner type.

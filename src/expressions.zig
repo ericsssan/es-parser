@@ -7397,7 +7397,7 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
         const saved_tok: u32 = p.tokIdx();
         // Record a failure only when nested in another speculation (see
         // `Parser.ts_failed_type_args`).
-        const memo_key = if (p.spec_depth > 0) p.speculationKey(saved_tok) else null;
+        const frame = p.beginSpecFrame(if (p.spec_depth > 0) p.speculationKey(saved_tok) else null);
         const outer_spec_start = p.spec_start_tok;
         p.spec_start_tok = saved_tok;
         p.spec_depth += 1;
@@ -7491,7 +7491,7 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
         p.undoTokMuts(saved_mut_top);
         p.tok_mut_end = saved_mut_end;
         p.record_tok_muts = prev_record;
-        p.noteSpeculationFailed(&p.ts_failed_generic_arrows, memo_key);
+        p.noteSpeculationFailed(&p.ts_failed_generic_arrows, frame, 0);
         p.tok_i = saved_tok;
         p.diagnostics.shrinkRetainingCapacity(saved_diag);
         p.nodes.len = @intCast(saved_nodes);
@@ -7640,8 +7640,14 @@ test "isYieldTerminator" {
 fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
     // Already failed from this `<` (directly, or nested inside an earlier
     // attempt): the parse below would fail again and backtrack to here.
-    if (p.speculationKnownToFail(&p.ts_failed_type_args, p.tok_i)) return null;
+    if (p.typeArgsKnownToFail(p.tok_i)) return null;
     const saved_tok = p.tok_i;
+    const typescript = @import("typescript.zig");
+    // Inside an attempt from an earlier `<`, a failure here is recorded as
+    // well: in `<A>(a = b < <A>(a = b < …))` each level's `b <` attempt
+    // re-parses every deeper level, once inside the enclosing attempt and
+    // once after it fails.
+    const frame = p.beginSpecFrame(if (p.spec_depth > 0) p.speculationKey(saved_tok) else null);
     const outer_spec_start = p.spec_start_tok;
     p.spec_start_tok = saved_tok;
     p.spec_depth += 1;
@@ -7664,9 +7670,9 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
     p.record_tok_muts = true;
 
     // Try parsing type arguments
-    const typescript = @import("typescript.zig");
     const range = typescript.parseTypeArguments(p) catch {
         // Failed — backtrack.
+        typescript.noteTypeArgsFailed(p, frame, saved_tok, 0);
         // Free any diagnostic messages allocated during the failed attempt
         // before shrinking the list; shrinkRetainingCapacity does not free them.
         for (p.diagnostics.items[saved_diag_len..]) |d| p.gpa.free(d.message);
@@ -7703,6 +7709,7 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
     }
 
     // Not a valid type argument context — backtrack
+    typescript.noteTypeArgsFailed(p, frame, saved_tok, 0);
     p.undoTokMuts(saved_mut_top);
     p.tok_mut_end = saved_mut_end;
     p.record_tok_muts = prev_record;
