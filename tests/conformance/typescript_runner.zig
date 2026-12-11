@@ -3,6 +3,7 @@ const es_parser = @import("es_parser");
 const Lexer = es_parser.Lexer;
 const Parser = es_parser.Parser;
 const Io = std.Io;
+const common = @import("runner_common.zig");
 const Token = es_parser.token;
 
 /// TypeScript parser conformance runner.
@@ -11,7 +12,7 @@ const Token = es_parser.token;
 /// - If a baseline has syntax errors (TS1xxx), the test is must-reject
 /// - Otherwise, the test is must-parse
 ///
-/// Usage: typescript_runner <conformance-dir>
+/// Usage: typescript_runner <conformance-dir> [--compact] [--min-files=N]
 
 /// One segment of a multi-file TS test source.
 const Segment = struct {
@@ -168,26 +169,30 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const cases_dir = args[1];
-    const compact = args.len >= 3 and std.mem.eql(u8, args[2], "--compact");
+    const compact = common.hasFlag(args, "--compact");
+    const min_files = common.minFiles(args);
 
     // Derive baselines path from cases dir:
     // cases_dir = .../typescript/tests/cases/conformance
     // baselines = .../typescript/tests/baselines/reference
     var baselines_buf: [4096]u8 = undefined;
     const baselines_dir = blk: {
-        // Walk up from cases dir to find tests/baselines/reference.
-        // Support both .../tests/cases/... (with trailing subdir) and .../tests/cases (terminal).
-        const needle_slash = "/tests/cases/";
-        const needle_end   = "/tests/cases";
-        if (std.mem.indexOf(u8, cases_dir, needle_slash)) |idx| {
-            const prefix = cases_dir[0..idx];
-            break :blk std.fmt.bufPrint(&baselines_buf, "{s}/tests/baselines/reference", .{prefix}) catch "";
+        // Find a `tests/cases` path component: `.../tests/cases`,
+        // `.../tests/cases/<subdir>`, or a relative `tests/cases[/...]`, and
+        // swap it for `tests/baselines/reference`.
+        const needle = "tests/cases";
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, cases_dir, from, needle)) |idx| : (from = idx + 1) {
+            const end = idx + needle.len;
+            const starts_component = idx == 0 or cases_dir[idx - 1] == '/';
+            const ends_component = end == cases_dir.len or cases_dir[end] == '/';
+            if (!starts_component or !ends_component) continue;
+            const prefix = cases_dir[0..idx]; // empty, or ends with '/'
+            break :blk std.fmt.bufPrint(&baselines_buf, "{s}tests/baselines/reference", .{prefix}) catch
+                common.fatal("path too long: {s}", .{cases_dir});
         }
-        if (std.mem.endsWith(u8, cases_dir, needle_end)) {
-            const prefix = cases_dir[0 .. cases_dir.len - needle_end.len];
-            break :blk std.fmt.bufPrint(&baselines_buf, "{s}/tests/baselines/reference", .{prefix}) catch "";
-        }
-        break :blk "";
+        // Without baselines every test would be scored as must-parse.
+        common.fatal("cannot derive baselines dir from {s}", .{cases_dir});
     };
 
     var must_parse_pass: u32 = 0;
@@ -203,12 +208,9 @@ pub fn main(init: std.process.Init) !void {
         files.deinit(allocator);
     }
 
-    const base_dir = Io.Dir.cwd().openDir(io, cases_dir, .{}) catch {
-        try stdout.print("Cannot open {s}\n", .{cases_dir});
-        try stdout.flush();
-        std.process.exit(1);
-    };
+    const base_dir = common.openIterableOrDie(io, Io.Dir.cwd(), cases_dir, cases_dir);
     try walkTs(io, allocator, base_dir, cases_dir, &files);
+    common.requireFiles("typescript_runner", cases_dir, files.items.len, min_files);
 
     // Pre-load baseline filenames once (avoids re-scanning directory per test)
     var baseline_names: std.ArrayList([]const u8) = .empty;
@@ -217,14 +219,18 @@ pub fn main(init: std.process.Init) !void {
         baseline_names.deinit(allocator);
     }
     if (baselines_dir.len > 0) {
-        if (Io.Dir.cwd().openDir(io, baselines_dir, .{})) |bdir| {
+        if (common.openIterable(io, Io.Dir.cwd(), baselines_dir)) |bdir| {
+            defer bdir.close(io);
             var biter = bdir.iterate();
-            while (biter.next(io) catch null) |entry| {
+            while (common.nextEntry(&biter, io, baselines_dir)) |entry| {
                 if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".errors.txt")) {
                     try baseline_names.append(allocator, try allocator.dupe(u8, entry.name));
                 }
             }
-        } else |_| {}
+        } else |e| {
+            // Without baselines every test would be scored as must-parse.
+            common.fatal("cannot open TypeScript baselines {s}: {s}", .{ baselines_dir, @errorName(e) });
+        }
     }
 
     for (files.items) |path| {
@@ -1013,11 +1019,13 @@ fn walkTs(io: std.Io, allocator: std.mem.Allocator, base_dir: std.Io.Dir, base_p
     while (stack.items.len > 0) {
         const item = stack.pop().?;
         defer allocator.free(item.path);
+        defer item.dir.close(io);
 
         var iter = item.dir.iterate();
-        while (iter.next(io) catch null) |entry| {
+        while (common.nextEntry(&iter, io, item.path)) |entry| {
             var path_buf: [4096]u8 = undefined;
-            const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ item.path, entry.name }) catch continue;
+            const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ item.path, entry.name }) catch
+                common.fatal("path too long: {s}/{s}", .{ item.path, entry.name });
 
             if (entry.kind == .directory) {
                 // `baselines/` holds the compiler's *output* baselines (.js/.d.ts/
@@ -1025,7 +1033,7 @@ fn walkTs(io: std.Io, allocator: std.mem.Allocator, base_dir: std.Io.Dir, base_p
                 // `[||]` range markers) — these are not test inputs. Scanning them
                 // as source produces spurious parse failures, so skip the subtree.
                 if (std.mem.eql(u8, entry.name, "baselines")) continue;
-                const sub_dir = item.dir.openDir(io, entry.name, .{}) catch continue;
+                const sub_dir = common.openIterableOrDie(io, item.dir, entry.name, full_path);
                 try stack.append(allocator, .{ .dir = sub_dir, .path = try allocator.dupe(u8, full_path) });
             } else if (std.mem.endsWith(u8, entry.name, ".ts") or std.mem.endsWith(u8, entry.name, ".tsx")) {
                 try list.append(allocator, try allocator.dupe(u8, full_path));

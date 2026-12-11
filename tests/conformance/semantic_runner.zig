@@ -8,6 +8,7 @@ const ScopeId = es_parser.scope.ScopeId;
 const SymbolId = es_parser.symbol.SymbolId;
 const BindingKind = es_parser.symbol.BindingKind;
 const Io = std.Io;
+const common = @import("runner_common.zig");
 
 /// Semantic analysis fixture runner.
 ///
@@ -17,7 +18,7 @@ const Io = std.Io;
 /// plus aggregate counts.  Useful for regression detection on the
 /// scope/symbol/reference graph rather than just the diagnostic list.
 ///
-/// Usage: semantic_runner <fixtures-dir>
+/// Usage: semantic_runner <fixtures-dir> [--compact] [--min-files=N]
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -35,7 +36,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const fixtures_dir_path = args[1];
-    const compact = args.len >= 3 and std.mem.eql(u8, args[2], "--compact");
+    const compact = common.hasFlag(args, "--compact");
+    const min_files = common.minFiles(args);
 
     var files: std.ArrayList([]const u8) = .empty;
     defer {
@@ -43,13 +45,10 @@ pub fn main(init: std.process.Init) !void {
         files.deinit(allocator);
     }
 
-    const base_dir = Io.Dir.cwd().openDir(io, fixtures_dir_path, .{}) catch {
-        try stdout.print("Cannot open directory: {s}\n", .{fixtures_dir_path});
-        try stdout.flush();
-        std.process.exit(1);
-    };
+    const base_dir = common.openIterableOrDie(io, Io.Dir.cwd(), fixtures_dir_path, fixtures_dir_path);
 
     try collectSourceFiles(io, allocator, base_dir, fixtures_dir_path, &files);
+    common.requireFiles("semantic_runner", fixtures_dir_path, files.items.len, min_files);
     std.mem.sort([]const u8, files.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool { return std.mem.lessThan(u8, a, b); }
     }.lt);
@@ -232,14 +231,16 @@ fn collectSourceFiles(
     while (stack.items.len > 0) {
         const item = stack.pop().?;
         defer allocator.free(item.path);
+        defer item.dir.close(io);
 
         var iter = item.dir.iterate();
-        while (iter.next(io) catch null) |entry| {
+        while (common.nextEntry(&iter, io, item.path)) |entry| {
             var path_buf: [4096]u8 = undefined;
-            const entry_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ item.path, entry.name }) catch continue;
+            const entry_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ item.path, entry.name }) catch
+                common.fatal("path too long: {s}/{s}", .{ item.path, entry.name });
             switch (entry.kind) {
                 .directory => {
-                    const sub = item.dir.openDir(io, entry.name, .{}) catch continue;
+                    const sub = common.openIterableOrDie(io, item.dir, entry.name, entry_path);
                     try stack.append(allocator, .{ .dir = sub, .path = try allocator.dupe(u8, entry_path) });
                 },
                 .file => {
