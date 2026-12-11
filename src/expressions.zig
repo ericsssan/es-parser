@@ -119,6 +119,8 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
     // overflow the native stack.
     try p.enterRecursion();
     defer p.leaveRecursion();
+    // A new operand: a `<` that fails below is not a retry of an earlier one.
+    p.ts_type_args_retry_key = null;
     // `#x` as primary is only valid at relational precedence (LHS of `in`).
     // Set a one-shot flag so parsePrimary's .hash branch can validate.
     const saved_priv_lhs = p.private_in_lhs_allowed;
@@ -226,7 +228,13 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
         // Also handle `<<` — e.g. foo<<T>(x: T) => R> where '<<' is '<' + '<T>...'.
         if (is_ts and (tag == .less_than or tag == .less_less)) {
             const lt_tok: TokenIndex = @intCast(p.tok_i);
-            if (tryParseTsTypeArguments(p)) |type_args_range| {
+            // An inner operator loop that just failed type arguments at this
+            // `<` broke out on precedence, and this enclosing loop would try
+            // them again with a little more nesting budget. Reuse the failure
+            // (`Parser.ts_type_args_retry_key`).
+            const retry_key = if (p.speculationKey(p.tok_i)) |k| k & ~Parser.spec_allow_arrow_flag else null;
+            const retried = retry_key != null and p.ts_type_args_retry_key == retry_key;
+            if (!retried) if (tryParseTsTypeArguments(p)) |type_args_range| {
                 // TS1477: An instantiation expression cannot be followed by a property access.
                 // Only applies to regular member access (.prop), not to optional calls (?.()/?.[]()).
                 if (p.peek() == .dot) {
@@ -252,7 +260,9 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
                     .data = .{ .lhs = left, .rhs = NodeIndex.fromInt(range_extra) },
                 });
                 continue;
-            }
+            } else {
+                p.ts_type_args_retry_key = retry_key;
+            };
         }
 
         // kw_in is suppressed in for-init and similar no-in contexts.
