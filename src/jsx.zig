@@ -126,7 +126,7 @@ fn parseJsxOpeningElement(p: *Parser) Error!NodeIndex {
                     p.peek() != .identifier and !p.peek().isKeyword()))
         {
             p.tok_i = saved_tok;
-            p.diagnostics.shrinkRetainingCapacity(saved_diag);
+            p.truncateDiagnostics(saved_diag);
             p.nodes.len = @intCast(saved_nodes);
             p.extra_data.shrinkRetainingCapacity(saved_extra);
         }
@@ -134,6 +134,7 @@ fn parseJsxOpeningElement(p: *Parser) Error!NodeIndex {
 
     // Parse attributes until `>` or `/>`.
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
 
     while (p.peek() != .greater_than and
         p.peek() != .slash and
@@ -379,6 +380,7 @@ fn emitJsxGap(p: *Parser, last_child_was_text: bool) !void {
 
 fn parseJsxChildren(p: *Parser) Error!SubRange {
     const scratch_top = p.scratchLen();
+    errdefer p.scratchPop(scratch_top);
     const starts = p.tok_starts_ptr;
     const lens = p.tok_lens_ptr;
     var last_child_was_text = false;
@@ -725,24 +727,41 @@ fn jsxNameMatches(p: *Parser, opening: NodeIndex, closing: NodeIndex) bool {
 }
 
 fn jsxNameEql(p: *Parser, a: NodeIndex, b: NodeIndex) bool {
+    // Dotted names are a left-deep chain (`a.b.c` = member(member(a, b), c))
+    // as long as the source has dots, so walk it with a loop, not recursion.
+    // The right side of a member or namespaced name is always a single
+    // jsx_identifier; compare it, then step both sides to `.lhs`.
+    var x = a;
+    var y = b;
+    while (true) {
+        const xi = x.toInt();
+        const yi = y.toInt();
+        const tx = p.nodeTag(xi);
+        if (tx != p.nodeTag(yi)) return false;
+        switch (tx) {
+            .jsx_identifier => return jsxIdentEql(p, x, y),
+            .jsx_member_expr, .jsx_namespaced_name => {
+                const xd = p.nodeData(xi);
+                const yd = p.nodeData(yi);
+                if (!jsxIdentEql(p, xd.rhs, yd.rhs)) return false;
+                x = xd.lhs;
+                y = yd.lhs;
+            },
+            else => return true, // unrecognized — accept (recovery)
+        }
+    }
+}
+
+/// Compare two name parts that should be jsx_identifiers by their text.
+fn jsxIdentEql(p: *Parser, a: NodeIndex, b: NodeIndex) bool {
     const ai = a.toInt();
     const bi = b.toInt();
     const ta = p.nodeTag(ai);
-    const tb = p.nodeTag(bi);
-    if (ta != tb) return false;
-    switch (ta) {
-        .jsx_identifier => {
-            const at = p.tokenText(p.node_main_token_ptr[ai]);
-            const bt = p.tokenText(p.node_main_token_ptr[bi]);
-            return std.mem.eql(u8, at, bt);
-        },
-        .jsx_member_expr, .jsx_namespaced_name => {
-            const ad = p.nodeData(ai);
-            const bd = p.nodeData(bi);
-            return jsxNameEql(p, ad.lhs, bd.lhs) and jsxNameEql(p, ad.rhs, bd.rhs);
-        },
-        else => return true, // unrecognized — accept (recovery)
-    }
+    if (ta != p.nodeTag(bi)) return false;
+    if (ta != .jsx_identifier) return true; // unrecognized — accept (recovery)
+    const at = p.tokenText(p.node_main_token_ptr[ai]);
+    const bt = p.tokenText(p.node_main_token_ptr[bi]);
+    return std.mem.eql(u8, at, bt);
 }
 
 const std = @import("std");

@@ -48,9 +48,19 @@ fn dataToSubRange(data: Node.Data) SubRange {
     return .{ .start = @intFromEnum(data.lhs), .end = @intFromEnum(data.rhs) };
 }
 
-/// Recursively dump a single node and its children.
+/// Deepest level `dumpAst` prints. Left-assoc chains such as `a+a+…` build
+/// arbitrarily deep left-leaning trees without deep parser recursion, so the
+/// recursive dump stops here instead of overflowing the stack.
+pub const max_dump_depth: u32 = 256;
+
+/// Recursively dump a single node and its children, up to `max_dump_depth`.
 fn dumpNode(tree: *const Ast, index: NodeIndex, indent: u32, writer: anytype) anyerror!void {
     if (index == .none) return;
+    if (indent / 2 >= max_dump_depth) {
+        try writeIndent(writer, indent);
+        try writer.writeAll("… (deeper levels omitted)\n");
+        return;
+    }
 
     const tag = tree.nodeTag(index);
     const data = tree.nodeData(index);
