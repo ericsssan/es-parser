@@ -7,16 +7,27 @@ const ast = es_parser.ast;
 const Node = ast.Node;
 const NodeIndex = ast.NodeIndex;
 
+/// Every tree these helpers return is also printed with `debug.dumpAst`, so
+/// each parser test input doubles as a dumper test (#104).
+fn dumpChecked(parsed: anyerror!ast.Ast) !ast.Ast {
+    var tree = try parsed;
+    errdefer tree.deinit(testing.allocator);
+    var buf: [256]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&buf);
+    try es_parser.debug.dumpAst(&tree, &sink.writer);
+    return tree;
+}
+
 fn parseSource(source: []const u8) !ast.Ast {
     var lr = try Lexer.tokenize(testing.allocator, source);
     defer lr.deinit(testing.allocator);
-    return Parser.parse(testing.allocator, source, lr.tokens.slice());
+    return dumpChecked(Parser.parse(testing.allocator, source, lr.tokens.slice()));
 }
 
 fn parseModule(source: []const u8) !ast.Ast {
     var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .js);
     defer lr.deinit(testing.allocator);
-    return Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .is_module = true });
+    return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .is_module = true }));
 }
 
 fn expectNodeTag(tree: *const ast.Ast, index: NodeIndex, expected: Node.Tag) !void {
@@ -727,7 +738,7 @@ test "v-flag regex class nesting is rejected at the depth cap, not a stack overf
 fn parseJsx(source: []const u8) !ast.Ast {
     var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .jsx);
     defer lr.deinit(testing.allocator);
-    return Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = .jsx, .is_module = true });
+    return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = .jsx, .is_module = true }));
 }
 
 fn expectJsxCloseError(source: []const u8, want_error: bool) !void {
@@ -854,7 +865,7 @@ test "dumpAst stops at max_dump_depth on a deep left-assoc chain" {
 fn parseJs(source: []const u8, is_module: bool) !ast.Ast {
     var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .js);
     defer lr.deinit(testing.allocator);
-    return Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .is_module = is_module });
+    return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .is_module = is_module }));
 }
 
 test "arrow default walk does not follow extra_data indices as nodes" {
@@ -961,7 +972,7 @@ test "arrow default walk still finds yield and await through nested nodes" {
 fn parseTs(source: []const u8) !ast.Ast {
     var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
     defer lr.deinit(testing.allocator);
-    return Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = .ts });
+    return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = .ts }));
 }
 
 test "regex: flag-less \\u{...} parses in JS (Annex B identity-escape + quantifier)" {
@@ -1323,7 +1334,7 @@ test "#19 duplicate import attribute is detected beyond the old 32-key cap" {
 fn parseJsTs(source: []const u8) !ast.Ast {
     var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .js_ts);
     defer lr.deinit(testing.allocator);
-    return Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = .js_ts, .emit_events = true });
+    return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = .js_ts, .emit_events = true }));
 }
 
 test "lang:js_ts accepts arrow function with TS return type annotation (#32)" {
@@ -1668,4 +1679,76 @@ test "TSX token remap keeps construct positions after JSX text edits (#70)" {
     try testing.expect(got_iface);
     try testing.expect(got_alias);
     try testing.expect(got_hyphen);
+}
+
+// ── debug.dumpAst over every node tag (#104) ────────────
+
+test "dumpAst prints trees covering every node tag without panicking (#104)" {
+    const Case = struct { lang: es_parser.token.Language, src: []const u8 };
+    const cases = [_]Case{
+        .{ .lang = .js, .src = @embedFile("fixtures/control_flow.js") },
+        .{ .lang = .js, .src = @embedFile("fixtures/expressions.js") },
+        .{ .lang = .js, .src = @embedFile("fixtures/simple_function.js") },
+        .{ .lang = .js, .src = @embedFile("fixtures/variables.js") },
+        .{ .lang = .js, .src = @embedFile("fixtures/deep_branch_nesting_70.js") },
+        .{ .lang = .js, .src = @embedFile("fixtures/deep_fn_nesting_70.js") },
+        .{ .lang = .js, .src =
+        \\import d, * as ns from "m"; import { a as b, c } from "m"; import("x");
+        \\export { b as e }; export * from "m"; export * as q from "m"; export { c } from "m";
+        \\export default class {}; export const k = 1;
+        \\lbl: for (;;) { if (a) break lbl; else continue lbl; }
+        \\for (const x in o) {} for (const x of o) {} async function f() { for await (const x of o) {} await 1; }
+        \\do {} while (0); while (0) {} switch (a) { case 1: break; default: }
+        \\try { throw 1 } catch ({ e = 1, ...r }) {} finally { debugger; }
+        \\var [p, , ...q2] = a, { x: y = 2, [k]: z, w } = b;
+        \\const t = tag`a${b}c`, n = new F(1), m = new.target, r = /x/g, big = 1n;
+        \\a?.b?.[c]?.(d); a.b[c](...d); (a, b); a ??= b ||= c &&= d **= 2; x = a ? b : c;
+        \\function* g() { yield 1; yield* g(); } const af = async (a = 1, { b }) => a;
+        \\class C extends D { #p = 1; static s; static { this.x = 1; } constructor() { super(); }
+        \\  get v() { return import.meta; } set v(x) {} [k]() {} get [k]() {} set [k](v) {} [k] = 1; async *m() {} }
+        \\delete a.b; void 0; typeof a; ~a; !a; -a; +a; ++a; a--; a instanceof B; "k" in o; a >>>= 1;
+        },
+        .{ .lang = .ts, .src =
+        \\interface I<T extends U = V> extends J { (a: T): void; new (a: T): I<T>; m?(x: number): string; p: T; readonly [k: string]: any; }
+        \\type A<T> = T extends infer U ? U[] : keyof T | typeof x & { a: [n: string, b?: number] } | `a${T}` | (() => void) | (new () => C);
+        \\type M = { readonly [K in keyof T]?: T[K] }; type Q = import("m").X; type P = (x: unknown) => x is string;
+        \\enum E { A = 1, B } namespace N { export const x = 1; } declare module "m" { export function f(): void; }
+        \\declare function df(a: number): void; abstract class K { constructor(private a: number, public b?: string) { super(); } m(): void {} }
+        \\let v = a as T, w = <T>a, s = a satisfies T, nn = a!, inst = f<string>; @dec class Dd { @dec() p!: number; }
+        \\function ff(this: Window, ...rest: number[]): asserts x is T {}
+        },
+        .{ .lang = .tsx, .src =
+        \\const el = <><A.B c="d" {...e} f={g}>text {h} {...i}<x:y /></A.B>{/* c */}</>;
+        },
+        .{ .lang = .jsx, .src =
+        \\const el = <div a b="c">{x}<span>t</span></div>;
+        },
+    };
+    var seen = std.EnumSet(Node.Tag).empty;
+    for (cases) |c| {
+        var lr = try Lexer.tokenizeWithLanguage(testing.allocator, c.src, c.lang);
+        defer lr.deinit(testing.allocator);
+        var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, c.src, lr.tokens.slice(), .{ .language = c.lang, .is_module = true }));
+        defer tree.deinit(testing.allocator);
+        for (tree.nodes.items(.tag)) |t| seen.insert(t);
+    }
+    // Guard against the sample set quietly shrinking: it must keep covering
+    // the bulk of the tag table.
+    try testing.expect(seen.count() * 10 >= std.enums.values(Node.Tag).len * 8);
+}
+
+test "dumpAst decodes extra_data-backed children once extra_data outgrows nodes (#104)" {
+    // Each `function f(){}` adds a few nodes but a larger FnData record, so
+    // later extra_data offsets exceed the node count. A dumper that reads the
+    // SubRange offset of `Foo<A>` (ts_type_reference rhs, reached via `as`) as a node index
+    // then indexes past the node array.
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(testing.allocator);
+    for (0..200) |_| try src.appendSlice(testing.allocator, "function f(){}\n");
+    try src.appendSlice(testing.allocator, "let v: Foo<A> = x as Foo<A>; type T<X> = X extends Array<infer U> ? U : never;\n");
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, src.items, .ts);
+    defer lr.deinit(testing.allocator);
+    var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, src.items, lr.tokens.slice(), .{ .language = .ts }));
+    defer tree.deinit(testing.allocator);
+    try testing.expect(tree.extra_data.len > tree.nodes.len);
 }
