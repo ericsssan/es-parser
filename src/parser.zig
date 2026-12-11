@@ -356,12 +356,10 @@ pub const Parser = struct {
     //
     // The value is the nesting budget (`max_recursion_depth - recursion_depth`)
     // the failed attempt started with if it ran into the nesting cap, or
-    // `spec_budget_any` if it did not. Type-argument lists reuse a
-    // cap-limited failure only at a similar budget (`typeArgsKnownToFail`).
-    // Generic-arrow heads reuse any failure: their attempt and the
-    // type-assertion re-parse after it reach each nested level of
-    // `<A>(a = <A>(…))` at different depths, so a budget-matched memo would
-    // re-run a level once for every depth it is reached at.
+    // `spec_budget_any` if it did not. A cap-limited failure is reused only
+    // at a similar budget (`failedWithBudget`), so a `<` that failed only
+    // because an enclosing attempt reached it near the cap is parsed again
+    // when the parser gets to it with room to spare.
 
     /// Type-argument lists (`parseTypeArguments`) that failed.
     ts_failed_type_args: std.AutoHashMapUnmanaged(u64, u16) = .empty,
@@ -374,6 +372,58 @@ pub const Parser = struct {
     /// Generic-arrow heads (`<T>(params) =>` in `parseTsTypeAssertion`) that
     /// failed.
     ts_failed_generic_arrows: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    /// `infer X extends U` constraints (in `parsePrimaryType`) that were
+    /// rejected: `U` failed to parse, or a `?` after it made the `extends` a
+    /// conditional type's. Keyed by the `extends` token, with the same values
+    /// as the memos above. The parser re-reads a rejected constraint as the
+    /// conditional type's `extends` clause, so without this memo nested
+    /// `infer b extends infer b extends …` parses every level twice or more.
+    /// Every rejection is recorded, nested in a `<` speculation or not.
+    ts_failed_infer_constraints: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    /// Conditional types (`T extends U ? …` in `parseType`) whose `extends`
+    /// clause was rejected: `U` failed to parse or no `?` followed. Keyed by
+    /// the `extends` token like `ts_failed_infer_constraints`. In
+    /// `{a: infer b extends {a: infer b extends …` each level's `extends` is
+    /// tried as a constraint, then as a conditional type, and the type
+    /// literal's error recovery then parses the rest of the input again.
+    ts_failed_conditional_extends: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    /// Set while parsing the type after `extends` in an `infer X extends U`
+    /// constraint or a conditional type. Both attempts are thrown away when
+    /// they fail, and the parser then reads the same tokens another way. A
+    /// type literal whose member list hits a token that cannot start a member
+    /// fails at once instead of recovering, which would read every following
+    /// token as more members up to a `}` or the end of the input. In
+    /// `{a: infer b extends {a: infer b extends …` that read reaches the end
+    /// of the input from every level, which is quadratic. The members after
+    /// a mapped type's `[K in T]: V` stop the same way. Turned off again
+    /// where a type contains an expression (`parseExpressionInType`), which
+    /// has speculations of its own that carry on after a failed type.
+    ts_type_literal_bail: bool = false,
+    /// Memo key (`speculationKey`) of the `<` whose type-argument attempt in
+    /// `parseExpressionPrec`'s operator loop last failed, cleared each time
+    /// `parseExpressionPrec` starts an operand; `allow_arrow` is masked out
+    /// (`spec_allow_arrow_flag`). An enclosing operator loop that reaches the
+    /// same `<` before any other operand was parsed is retrying it one level
+    /// shallower. With the same tokens and context only the nesting budget
+    /// differs, so a failure that did not depend on it is reused. (A
+    /// list that runs into the nesting cap one level down and parses one
+    /// level up must not silently turn `a < f<B<…>>(y)` into
+    /// `(a < f)<B<…>>(y)`; see `ts_type_args_retry_capped`.)
+    ts_type_args_retry_key: ?u64 = null,
+    /// The failure under `ts_type_args_retry_key` depended on the nesting
+    /// budget: it ran into the cap or reused a failure that had
+    /// (`depth_cap_hits` moved). The enclosing loop then tries the `<`
+    /// again rather than reuse it, since one more level may be enough. If
+    /// that succeeds, the parse depends on where the cap falls, so it also
+    /// reports `maximum nesting depth exceeded` rather than parse
+    /// `a < f<[[…]]>(y)` as comparisons at one length and as a call at the
+    /// next.
+    ts_type_args_retry_capped: bool = false,
+    /// Exact re-runs left for `reuseFailure` outside any speculation.
+    ts_exact_reruns_left: u16 = 64,
+    /// Running `<`/`>` count per token and its suffix minimum, for
+    /// `angleListCanClose`; empty until first used.
+    angle_balance: []i32 = &.{},
     /// Number of `<` speculations (`tryParseTsTypeArguments`, the generic-arrow
     /// attempt in `parseTsTypeAssertion`) in progress, and the token index of
     /// the innermost one's `<`.
@@ -684,6 +734,9 @@ pub const Parser = struct {
         defer p.ts_failed_type_args.deinit(allocator);
         defer p.ts_failed_type_args_no_infer.deinit(allocator);
         defer p.ts_failed_generic_arrows.deinit(allocator);
+        defer p.ts_failed_infer_constraints.deinit(allocator);
+        defer p.ts_failed_conditional_extends.deinit(allocator);
+        defer if (p.angle_balance.len > 0) allocator.free(p.angle_balance);
         defer p.exported_names.deinit(allocator);
         defer p.pending_export_local_toks.deinit(allocator);
         defer p.proto_check_nodes.deinit(allocator);
@@ -8865,6 +8918,7 @@ pub const Parser = struct {
             self.in_generator,            self.in_class,
             self.in_static_block,         self.new_target_allowed,
             self.in_loop,                 self.in_switch,
+            // Bit 11 (`allow_arrow`): `spec_allow_arrow_flag`.
             self.allow_in,                self.allow_arrow,
             self.is_module,               self.in_export_default,
             self.in_strict,               self.in_block,
@@ -8894,6 +8948,13 @@ pub const Parser = struct {
     /// `speculationContext` bits for `in_conditional_extends` and
     /// `infer_allowed`, which only the `infer` branch of the type parser reads.
     pub const spec_infer_flags: u64 = 0b11;
+
+    /// `speculationContext` bit for `allow_arrow`. The operand of a binary
+    /// operator clears it, so an operator loop and the one enclosing it see
+    /// different values; a type-argument list does not read it (types reach
+    /// expressions only through `parseExpressionInType` and its siblings in
+    /// typescript.zig, which set it), so `ts_type_args_retry_key` leaves it out.
+    pub const spec_allow_arrow_flag: u64 = 1 << 11;
 
     /// Memo value for a failure that did not run into the nesting cap.
     pub const spec_budget_any: u16 = std.math.maxInt(u16);
@@ -8937,31 +8998,133 @@ pub const Parser = struct {
     }
 
     /// True when a speculative parse starting at token `idx` in the current
-    /// context is already known to fail, whatever its nesting budget.
-    pub fn speculationKnownToFail(self: *const Parser, memo: *const std.AutoHashMapUnmanaged(u64, u16), idx: usize) bool {
+    /// context is already known to fail at the current nesting budget (see
+    /// `failedWithBudget`).
+    pub fn speculationKnownToFail(self: *Parser, memo: *const std.AutoHashMapUnmanaged(u64, u16), idx: usize) bool {
         if (memo.count() == 0) return false;
         const key = self.speculationKey(idx) orelse return false;
-        return memo.contains(key);
+        return self.reuseFailure(memo.get(key), idx);
+    }
+
+    /// `failedWithBudget` for the attempt starting at token `idx`, and when
+    /// the entry that applies ran into the nesting cap, count the reuse as a
+    /// cap hit (`depth_cap_hits`): the decision depends on the budget like
+    /// one, so an enclosing speculation that fails records its own budget,
+    /// and an operator loop can tell its type-argument failure was
+    /// cap-limited (`ts_type_args_retry_capped`).
+    ///
+    /// Outside any speculation (`spec_depth == 0`) the decision is final,
+    /// and reusing a cap-limited failure with more budget than it had can
+    /// read valid code that nests deep after a long `a < a < …` chain
+    /// (`f<[[…]]>(y)`) as comparisons without an error. There the failure
+    /// is reused only when that cannot happen silently: an error has
+    /// already been reported, or no closing `>` after `idx` could end the
+    /// list (`angleListCanClose`). Otherwise the attempt runs again, up to
+    /// `ts_exact_reruns_left` times per parse; past that the parser reports
+    /// `maximum nesting depth exceeded` and reuses the failure.
+    pub fn reuseFailure(self: *Parser, recorded: ?u16, idx: usize) bool {
+        if (!self.failedWithBudget(recorded)) return false;
+        const b = recorded.?;
+        if (b == spec_budget_any) return true;
+        if (self.spec_depth == 0 and b < self.nestingBudget() and
+            self.diagnostics.items.len == 0 and self.angleListCanClose(idx))
+        {
+            if (self.ts_exact_reruns_left > 0) {
+                self.ts_exact_reruns_left -= 1;
+                return false;
+            }
+            self.emitDiagnosticAtToken(@intCast(idx), "maximum nesting depth ({d}) exceeded", .{max_recursion_depth}) catch {};
+        }
+        self.depth_cap_hits +%= 1;
+        return true;
+    }
+
+    /// Whether a `<` list opening at token `idx` could be closed by a later
+    /// `>`, `>>`, … token, counting angle brackets only: the running count
+    /// of `<` minus `>` after `idx` must come back to its value before
+    /// `idx`. Computed once per parse, on first use. Token splits made later
+    /// only lower the count of closers it saw, so a stale answer errs
+    /// towards "could close". True when the table cannot be allocated.
+    fn angleListCanClose(self: *Parser, idx: usize) bool {
+        if (self.angle_balance.len == 0) {
+            const n = self.parsed_len;
+            const tab = self.gpa.alloc(i32, 2 * (n + 1)) catch return true;
+            const bal = tab[0 .. n + 1];
+            const sufmin = tab[n + 1 ..];
+            var run: i32 = 0;
+            for (0..n) |t| {
+                bal[t] = run;
+                run += switch (self.tags_ptr[t]) {
+                    .less_than => 1,
+                    .less_less => 2,
+                    .greater_than, .greater_equal => -1,
+                    .greater_greater, .greater_greater_equal => -2,
+                    .greater_greater_greater, .greater_greater_greater_equal => -3,
+                    else => 0,
+                };
+            }
+            bal[n] = run;
+            var m: i32 = run;
+            var t = n + 1;
+            while (t > 0) {
+                t -= 1;
+                m = @min(m, bal[t]);
+                sufmin[t] = m;
+            }
+            self.angle_balance = tab;
+        }
+        const n = self.parsed_len;
+        if (idx >= n) return false;
+        const bal = self.angle_balance[0 .. n + 1];
+        const sufmin = self.angle_balance[n + 1 ..];
+        return sufmin[idx + 1] <= bal[idx];
+    }
+
+    /// True when the `extends` clause at token `idx` is already known to be
+    /// rejected in the current context (`ts_failed_infer_constraints`,
+    /// `ts_failed_conditional_extends`), with the budget window of
+    /// `failedWithBudget`. The parser goes on to read a rejected `extends`
+    /// another way, so reusing a failure that ran into the nesting cap with
+    /// more budget than it had could turn a clause that would now fit into a
+    /// different tree. Such a reuse counts as running into the cap itself:
+    /// it reports `maximum nesting depth exceeded`, so the input errors
+    /// rather than misparses. Only input nested more than half the cap
+    /// below this point gets there.
+    pub fn extendsKnownToFail(self: *Parser, memo: *const std.AutoHashMapUnmanaged(u64, u16), idx: usize) Error!bool {
+        if (memo.count() == 0) return false;
+        const key = self.speculationKey(idx) orelse return false;
+        const recorded = memo.get(key);
+        if (!self.failedWithBudget(recorded)) return false;
+        if (self.nestingBudget() > recorded.?) {
+            self.depth_cap_hits +%= 1;
+            try self.emitDiagnosticAtToken(@intCast(idx), "maximum nesting depth ({d}) exceeded", .{max_recursion_depth});
+        }
+        return true;
     }
 
     /// True when a type-argument list starting at token `idx` in the current
-    /// context is already known to fail (either memo). A failure that ran
-    /// into the nesting cap with a budget of `b` levels counts when this
-    /// attempt's budget is at most `2b`: reparsing could then succeed only on
-    /// valid code nesting more than `b` levels (at least half the budget)
-    /// from this `<`. A larger budget reparses, so a list that failed only
-    /// because it started deep inside an enclosing attempt (`f<B>` at the end
-    /// of a long `a < a < …` chain) still parses in expression position.
-    /// Reusing failures from the first half of an enclosing attempt's budget
-    /// is what keeps a `<` chain that runs into the cap linear.
-    pub fn typeArgsKnownToFail(self: *const Parser, idx: usize) bool {
+    /// context is already known to fail (either memo, see `failedWithBudget`).
+    pub fn typeArgsKnownToFail(self: *Parser, idx: usize) bool {
         if (self.ts_failed_type_args.count() == 0 and self.ts_failed_type_args_no_infer.count() == 0) return false;
         const key = self.speculationKey(idx) orelse return false;
-        return self.failedWithBudget(self.ts_failed_type_args.get(key)) or
-            self.failedWithBudget(self.ts_failed_type_args_no_infer.get(key & ~spec_infer_flags));
+        const a = self.ts_failed_type_args.get(key);
+        const b = self.ts_failed_type_args_no_infer.get(key & ~spec_infer_flags);
+        // The larger budget covers more; `spec_budget_any` is the largest.
+        const best: ?u16 = if (a == null) b else if (b == null) a else @max(a.?, b.?);
+        return self.reuseFailure(best, idx);
     }
 
-    fn failedWithBudget(self: *const Parser, recorded: ?u16) bool {
+    /// True when a memo entry `recorded` covers an attempt at the current
+    /// nesting budget. A failure that ran into the nesting cap with a budget
+    /// of `b` levels counts when this attempt's budget is at most `2b`:
+    /// reparsing could then succeed only on valid code nesting more than `b`
+    /// levels (at least half the budget) from this `<`. A larger budget
+    /// reparses, so a `<` that failed only because it started deep inside an
+    /// enclosing attempt (`f<B>` at the end of a long `a < a < …` chain)
+    /// still parses in expression position. Reusing failures from the first
+    /// half of an enclosing attempt's budget is what keeps a `<` chain that
+    /// runs into the cap linear.
+    pub fn failedWithBudget(self: *const Parser, recorded: ?u16) bool {
         const b: u32 = recorded orelse return false;
         return 2 * b >= @as(u32, self.nestingBudget());
     }

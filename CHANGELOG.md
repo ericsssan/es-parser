@@ -57,6 +57,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `function* g() { (a = b ? yield : c) => {}; }` is now rejected. A class
     in a default contributes only its heritage and computed keys, per the
     ClassTail `Contains` rules.
+- **Nested `infer X extends …` no longer takes exponential time.** A
+  rejected `infer` constraint was parsed again as a conditional type's
+  `extends` clause, which reached every nested level twice or more: 391
+  bytes of `type T = {a: infer b extends {a: infer b extends …` took 64 s,
+  and `a<infer b extends …`, `(`, `[` and the valid
+  `A extends (infer b extends … ? 1 : 2) ? …` doubled per level. Rejected
+  constraints and conditional `extends` clauses are now memoized by token
+  and parser context. Inside such an attempt, a type literal or the members
+  after a mapped type's `[K in T]: V` stop at the first member that fails
+  instead of reading the rest of the input as members, and token splits
+  (`>>` read as `>` `>`) are undone when the attempt is rejected. Left in
+  place, a split turned the memos off for every earlier token, so
+  `{a: infer b extends G<…>>` still doubled per level. 16k levels of each
+  shape parse in under 50 ms (ReleaseFast). Valid input parses as before,
+  except that `A extends (infer X extends G<G<B>> ? 1 : 2) ? 1 : 2`, which
+  re-read a stray split `>`, now parses without errors as tsc does. A
+  memoized rejection reused with more nesting budget than it failed with
+  reports `maximum nesting depth (400) exceeded`.
+- **TypeScript `<` speculation near the nesting cap no longer misparses.**
+  - A failed generic-arrow head was reused at any nesting budget, so after
+    about 197–198, 297–298 or 397–398 chained `a <`,
+    `<T,>(p = <T,>(p = 1) => p) => p` was rejected and
+    `(a = <T>(p: T) => 1)` became the type assertion `<T>((p: T) => 1)`.
+    A failure that ran into the cap is now reused only at a similar budget,
+    as for type arguments.
+  - After a long `a < a < …` chain, `f<B<…>>(y)` or `f<[[…]]>(y)` with 100+
+    levels of nesting could parse as `(a < … < f)<B<…>>(y)` or as plain
+    comparisons, without an error: at 136 of 840 lengths swept (100 and
+    130 levels, 1–420 `a <`). Two causes:
+    - An operator loop retried type arguments that its inner loop had just
+      failed at the cap, with one more level to spare. A failure that did
+      not depend on the budget is now reused; one that did is retried, and
+      if the retry parses, `maximum nesting depth (400) exceeded` is
+      reported.
+    - Outside any speculation, a failure recorded deeper in the chain with
+      a smaller budget was reused. It is now reused there only if an error
+      has already been reported or no later `>` could close the list
+      (counted from the angle brackets, once per parse). Otherwise the
+      attempt runs again, up to 64 times per parse; past that the parser
+      reports the nesting-depth error. A 32k-long chain still parses in
+      under 20 ms with or without a trailing `>`.
+    All sampled inputs (k around 100/200/300 and the endpoints) now parse as
+    calls or report the nesting-depth error.
 - **Nested v-flag regex classes and long dotted JSX names no longer overflow
   the stack.**
   - `validateRegexVFlagClass` recursed once per nested `[` with no limit, so
