@@ -1,6 +1,6 @@
 .{
     .name = .es_parser,
-    .version = "0.2.14",
+    .version = "0.2.15",
     .dependencies = .{
         .zbc = .{
             .url = "https://github.com/ericsssan/zbc/archive/refs/tags/v0.1.4.tar.gz",

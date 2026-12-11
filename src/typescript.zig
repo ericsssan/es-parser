@@ -139,8 +139,12 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
     // Check for conditional type: `T extends U ? X : Y`
     // Only parse as conditional if `?` actually follows the extends clause.
     // `extends` also appears in type parameter constraints where no `?` follows.
-    if (p.peek() == .kw_extends) {
+    // A rejected clause is memoized (`Parser.ts_failed_conditional_extends`).
+    if (p.peek() == .kw_extends and !(try p.extendsKnownToFail(&p.ts_failed_conditional_extends, p.tok_i))) {
+        const frame = p.beginSpecFrame(p.speculationKey(p.tok_i));
         const snap = p.saveSpeculative();
+        const ev_mark = p.eventMark();
+        const mj = beginMutJournal(p);
 
         const extends_tok = p.advance(); // consume `extends`
         const prev_in_cond = p.in_conditional_extends;
@@ -152,19 +156,29 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
         const prev_infer_allowed = p.infer_allowed;
         p.infer_allowed = true;
         defer p.infer_allowed = prev_infer_allowed;
+        const prev_bail = p.ts_type_literal_bail;
+        p.ts_type_literal_bail = true;
         const check_type_result = parseNonConditionalType(p);
+        p.ts_type_literal_bail = prev_bail;
         const check_type = check_type_result catch {
             // Backtrack if extends clause fails to parse
             p.restoreSpeculative(snap);
+            undoMutJournal(p, mj);
+            p.resetEventsTo(ev_mark);
+            p.noteSpeculationFailed(&p.ts_failed_conditional_extends, frame, 0);
             return result;
         };
 
         if (p.peek() != .question) {
             // Not a conditional type — backtrack
             p.restoreSpeculative(snap);
+            undoMutJournal(p, mj);
+            p.resetEventsTo(ev_mark);
+            p.noteSpeculationFailed(&p.ts_failed_conditional_extends, frame, 0);
             return result;
         }
 
+        keepMutJournal(p, mj);
         _ = p.advance(); // consume `?`
         const true_type = try parseType(p);
         _ = try p.expect(.colon);
@@ -355,7 +369,7 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
                 if (p.peek() == .string_literal) _ = p.advance();
                 if (p.peek() == .comma) {
                     _ = p.advance();
-                    _ = p.parseAssignmentExpression() catch {};
+                    _ = parseAssignmentInType(p) catch {};
                 }
                 _ = try p.expect(.r_paren);
                 // Optional `.member` access
@@ -405,20 +419,34 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
             // Optional constraint: `infer T extends U`
             // Disambiguation: if `extends U` is followed by `?`, it's a
             // conditional type, not an infer constraint. Backtrack in that case.
+            // A rejection is memoized (`Parser.ts_failed_infer_constraints`):
+            // the caller re-reads `extends U` as a conditional type, which
+            // reaches any `infer` nested in `U` again, so without the memo
+            // each nesting level doubles the work.
             var constraint: NodeIndex = .none;
-            if (p.peek() == .kw_extends) {
+            if (p.peek() == .kw_extends and !(try p.extendsKnownToFail(&p.ts_failed_infer_constraints, p.tok_i))) {
+                const frame = p.beginSpecFrame(p.speculationKey(p.tok_i));
                 const snap = p.saveSpeculative();
+                const ev_mark = p.eventMark();
+                const mj = beginMutJournal(p);
                 _ = p.advance(); // consume `extends`
+                const prev_bail = p.ts_type_literal_bail;
+                p.ts_type_literal_bail = true;
                 const type_ok = blk: {
                     constraint = parsePrimaryType(p) catch break :blk false;
                     break :blk true;
                 };
+                p.ts_type_literal_bail = prev_bail;
                 if (!type_ok or (p.peek() == .question and !p.in_conditional_extends)) {
                     // Backtrack: either parse failed or `?` follows in a context
                     // where conditional types are allowed (not in extends check type)
                     p.restoreSpeculative(snap);
+                    undoMutJournal(p, mj);
+                    // The re-read emits the scope events again.
+                    p.resetEventsTo(ev_mark);
                     constraint = .none;
-                }
+                    p.noteSpeculationFailed(&p.ts_failed_infer_constraints, frame, 0);
+                } else keepMutJournal(p, mj);
             }
             return p.addNode(.{
                 .tag = .ts_infer_type,
@@ -578,7 +606,7 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
                 if (p.peek() == .comma) {
                     _ = p.advance(); // consume `,`
                     // Consume the attribute-options object as an expression.
-                    _ = p.parseAssignmentExpression() catch {};
+                    _ = parseAssignmentInType(p) catch {};
                 }
                 _ = try p.expect(.r_paren);
                 while (p.peek() == .dot) {
@@ -611,17 +639,20 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
             const prefix_tok = p.advance(); // consume `?` or `!`
             // Speculatively parse inner type; bare `?` or `!` is also valid JSDoc.
             const snap = p.saveSpeculative();
+            const mj = beginMutJournal(p);
             const maybe_inner = parsePrimaryType(p) catch null;
             // If parsing failed OR new diagnostics were added (parse emitted errors without Zig error),
             // restore state and return a dummy node for the `?`/`!` token.
             if (maybe_inner == null or p.diagnostics.items.len > snap.diag_len) {
                 p.restoreSpeculative(snap);
+                undoMutJournal(p, mj);
                 return p.addNode(.{
                     .tag = .ts_type_reference,
                     .main_token = prefix_tok,
                     .data = .{ .lhs = .none, .rhs = .none },
                 });
             }
+            keepMutJournal(p, mj);
             return maybe_inner.?;
         },
 
@@ -1060,7 +1091,7 @@ fn parseFunctionTypeParam(p: *Parser) Error!NodeIndex {
 
     // Destructuring parameter: `[a, b]: Type` or `{p, m}: Type`
     if (p.peek() == .l_bracket or p.peek() == .l_brace) {
-        const binding = try p.parseBindingPattern();
+        const binding = try parseBindingPatternInType(p);
         _ = p.eat(.question);
         var type_ann: NodeIndex = .none;
         if (p.peek() == .colon) {
@@ -1069,7 +1100,7 @@ fn parseFunctionTypeParam(p: *Parser) Error!NodeIndex {
             const type_node = try parseType(p);
             if (p.peek() == .equal) {
                 _ = p.advance();
-                _ = try p.parseAssignmentExpression();
+                _ = try parseAssignmentInType(p);
             }
             type_ann = try p.addNode(.{
                 .tag = .ts_type_annotation,
@@ -1113,7 +1144,7 @@ fn parseFunctionTypeParam(p: *Parser) Error!NodeIndex {
             // Skip default value: `param: Type = value` (semantic error in TS, but parseable)
             if (p.peek() == .equal) {
                 _ = p.advance();
-                _ = try p.parseAssignmentExpression();
+                _ = try parseAssignmentInType(p);
             }
             const type_ann = try p.addNode(.{
                 .tag = .ts_type_annotation,
@@ -1143,7 +1174,7 @@ fn parseFunctionTypeParam(p: *Parser) Error!NodeIndex {
         // Skip default value without type: `param = value` (semantic error in TS, but parseable)
         if (p.peek() == .equal) {
             _ = p.advance();
-            _ = try p.parseAssignmentExpression();
+            _ = try parseAssignmentInType(p);
         }
 
         // No colon — bare identifier parameter (possibly rest)
@@ -1344,6 +1375,9 @@ fn parseTypeLiteral(p: *Parser) Error!NodeIndex {
 
     while (p.peek() != .r_brace and !p.isAtEnd()) {
         const member = try parseInterfaceMember(p);
+        // Inside an `extends` attempt that is thrown away on failure, stop at
+        // the first member that could not be parsed (`Parser.ts_type_literal_bail`).
+        if (p.ts_type_literal_bail and member != .none and p.node_tags_ptr[member.toInt()] == .error_node) return error.ParseError;
         try p.scratchPush(member);
     }
 
@@ -1422,10 +1456,17 @@ fn parseMappedType(p: *Parser, brace_tok: TokenIndex) Error!NodeIndex {
     _ = p.eat(.semicolon);
 
     // TypeScript permits (with TS7061) additional members after the mapped-type member.
-    // Skip them so we don't produce spurious parse errors.
+    // Skip them so we don't produce spurious parse errors. Inside an `extends`
+    // attempt that is thrown away on failure (`Parser.ts_type_literal_bail`),
+    // stop at the first member that fails or could not be parsed instead, as
+    // a type literal does; otherwise the loop reads the rest of the input.
     while (p.peek() != .r_brace and !p.isAtEnd()) {
         const before = p.tok_i;
-        _ = parseInterfaceMember(p) catch .none;
+        const member = parseInterfaceMember(p) catch |err| blk: {
+            if (p.ts_type_literal_bail) return err;
+            break :blk .none;
+        };
+        if (p.ts_type_literal_bail and member != .none and p.node_tags_ptr[member.toInt()] == .error_node) return error.ParseError;
         if (p.tok_i == before) _ = p.advance(); // safety: no infinite loop
     }
 
@@ -1670,6 +1711,63 @@ fn parseTypeParameterListImpl(p: *Parser, allow_const: bool) Error!SubRange {
     const range = try p.addSlice(params);
 
     return range;
+}
+
+/// Journal of in-place token splits (`>>` → `>` `>`, `<<` → `<` `<`) made
+/// by a type speculation, as `tryParseTsTypeArguments` keeps one. A rejected
+/// attempt undoes its splits and restores `tok_mut_end`: left in place they
+/// change the tokens the parser re-reads, and `tok_mut_end` past earlier
+/// tokens turns the failure memos off for them (`Parser.speculationKey`).
+/// An accepted attempt keeps the splits; the entries stay in the journal
+/// only for an enclosing recorder.
+const MutJournal = struct { top: usize, end: u32, prev: bool };
+
+fn beginMutJournal(p: *Parser) MutJournal {
+    const j: MutJournal = .{ .top = p.tok_mut_log.items.len, .end = p.tok_mut_end, .prev = p.record_tok_muts };
+    p.record_tok_muts = true;
+    return j;
+}
+
+fn undoMutJournal(p: *Parser, j: MutJournal) void {
+    p.undoTokMuts(j.top);
+    p.tok_mut_end = j.end;
+    p.record_tok_muts = j.prev;
+}
+
+fn keepMutJournal(p: *Parser, j: MutJournal) void {
+    p.record_tok_muts = j.prev;
+    if (!j.prev) p.tok_mut_log.shrinkRetainingCapacity(j.top);
+}
+
+/// Expression parsers for the expressions a type can contain (computed
+/// member names, parameter defaults, `import()` options). They turn
+/// `Parser.ts_type_literal_bail` off: expression parsing has speculations
+/// of its own that recover from a failed type literal. They also allow
+/// arrow functions, as an expression starting a new production does, so a
+/// type parses the same whatever `allow_arrow` was where it started
+/// (`Parser.spec_allow_arrow_flag`).
+fn parseExpressionInType(p: *Parser) Error!NodeIndex {
+    const prev = p.ts_type_literal_bail;
+    p.ts_type_literal_bail = false;
+    defer p.ts_type_literal_bail = prev;
+    const prev_arrow = p.allow_arrow;
+    p.allow_arrow = true;
+    defer p.allow_arrow = prev_arrow;
+    return p.parseExpression();
+}
+
+fn parseAssignmentInType(p: *Parser) Error!NodeIndex {
+    const prev = p.ts_type_literal_bail;
+    p.ts_type_literal_bail = false;
+    defer p.ts_type_literal_bail = prev;
+    return p.parseAssignmentExpression();
+}
+
+fn parseBindingPatternInType(p: *Parser) Error!NodeIndex {
+    const prev = p.ts_type_literal_bail;
+    p.ts_type_literal_bail = false;
+    defer p.ts_type_literal_bail = prev;
+    return p.parseBindingPattern();
 }
 
 // =====================================================================
@@ -2027,7 +2125,7 @@ pub fn parseEnumDeclaration(p: *Parser) Error!NodeIndex {
             if (!is_literal_computed) {
                 try p.emitDiagnostic(p.currentSpan(), "Computed property names are not allowed in enums", .{});
             }
-            member_name = try p.parseExpression();
+            member_name = try parseExpressionInType(p);
             _ = try p.expect(.r_bracket);
         } else if (p.peek() == .number_literal or p.peek() == .bigint_literal) {
             // Numeric/BigInt member name (semantic error TS2452, but parseable)
@@ -2067,7 +2165,7 @@ pub fn parseEnumDeclaration(p: *Parser) Error!NodeIndex {
                 p.in_generator = prev_in_gen_em;
                 p.syncYieldLex();
             }
-            init_value = try p.parseAssignmentExpression();
+            init_value = try parseAssignmentInType(p);
         }
 
         const member_node = try p.addNode(.{
@@ -2396,7 +2494,7 @@ pub fn parseInterfaceMember(p: *Parser) Error!NodeIndex {
     } else if (p.peek() == .l_bracket) {
         // Computed property name in interface: `[Symbol.iterator]: ...`
         _ = p.advance(); // consume `[`
-        name_node = try p.parseExpression();
+        name_node = try parseExpressionInType(p);
         _ = try p.expect(.r_bracket);
     } else if (p.peek() == .hash) {
         // Private identifiers in interface/type-literal members are TS18016 — a
