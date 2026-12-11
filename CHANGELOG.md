@@ -57,6 +57,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `function* g() { (a = b ? yield : c) => {}; }` is now rejected. A class
     in a default contributes only its heritage and computed keys, per the
     ClassTail `Contains` rules.
+- **Nested `infer X extends …` no longer takes exponential time.** A
+  rejected `infer` constraint was parsed again as a conditional type's
+  `extends` clause, which reached every nested level twice or more: 391
+  bytes of `type T = {a: infer b extends {a: infer b extends …` took 64 s,
+  and `a<infer b extends …`, `(`, `[` and the valid
+  `A extends (infer b extends … ? 1 : 2) ? …` doubled per level. Rejected
+  constraints and conditional `extends` clauses are now memoized by token
+  and parser context, and inside such an attempt a type literal stops at
+  its first unparseable member instead of reading the rest of the input as
+  members. 32k levels of each shape parse in under 50 ms (ReleaseFast).
+  Valid input parses as before; a memoized rejection reused with more
+  nesting budget than it failed with reports
+  `maximum nesting depth (400) exceeded`.
+- **TypeScript `<` speculation near the nesting cap no longer misparses.**
+  - A failed generic-arrow head was reused at any nesting budget, so after
+    about 197–198, 297–298 or 397–398 chained `a <`,
+    `<T,>(p = <T,>(p = 1) => p) => p` was rejected and
+    `(a = <T>(p: T) => 1)` became the type assertion `<T>((p: T) => 1)`.
+    A failure that ran into the cap is now reused only at a similar budget,
+    as for type arguments.
+  - After exactly 100, 200 or 300 chained `a <`, `f<B<…>>(y)` with 100+
+    nested type arguments parsed as `(a < … < f)<B<…>>(y)`: the operator
+    loop one level up retried the type arguments that had just failed at
+    the cap, with one more level to spare. The retry now reuses the
+    failure, so these inputs report errors.
 - **Nested v-flag regex classes and long dotted JSX names no longer overflow
   the stack.**
   - `validateRegexVFlagClass` recursed once per nested `[` with no limit, so
