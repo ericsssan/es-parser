@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.15] - 2026-12-12
+
 ### Security
 
 - **Deeply chained expressions and type operators no longer overflow the
@@ -57,6 +59,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `function* g() { (a = b ? yield : c) => {}; }` is now rejected. A class
     in a default contributes only its heritage and computed keys, per the
     ClassTail `Contains` rules.
+- **Long parameter lists and TypeScript `<` speculation parse in linear
+  time.** Duplicate-parameter checks for arrows, strict functions, methods
+  and non-simple parameter lists compared every pair of names. They now use
+  a hash set above 16 names, with the same verdicts. A failed type-argument
+  list or generic-arrow attempt is memoized by `<` offset and parser
+  context, and the generic-arrow attempt undoes `>>` splits on backtrack.
+  Before, 32k chained `a < a < … b` took ~2.1 s, a 32k-parameter arrow ~4.6 s,
+  and nested `<A>(a = <A>(a = …))` was exponential (187 bytes took 8.4 s).
+  The splits fix also corrects `<A>(a = f<B<C>>(x))`, which read the inner
+  call as `f < B<C>(x)`.
 - **Nested `infer X extends …` no longer takes exponential time.** A
   rejected `infer` constraint was parsed again as a conditional type's
   `extends` clause, which reached every nested level twice or more: 391
@@ -140,6 +152,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     form.
   - The zbc dependency moves to v0.1.4, its Zig 0.17 release. v0.1.3 does not
     compile on 0.17.0.
+
+### Tests
+
+- Conformance runners now find files on Linux. Zig 0.17 opened their
+  directories non-iterable, so on `ubuntu-latest` every runner found 0 files
+  and passed. Directory read errors are now fatal, and a runner fails when it
+  finds fewer files than `--min-files` (default 1).
+- Regression tests for 20,000-deep `c ? 1 : c ? 1 : …` chains (#101): they
+  report the nesting-depth error instead of overflowing the stack, and a
+  390-level chain parses without errors.
 
 ## [0.2.13]
 
