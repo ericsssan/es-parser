@@ -144,6 +144,7 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
         const frame = p.beginSpecFrame(p.speculationKey(p.tok_i));
         const snap = p.saveSpeculative();
         const ev_mark = p.eventMark();
+        const mj = beginMutJournal(p);
 
         const extends_tok = p.advance(); // consume `extends`
         const prev_in_cond = p.in_conditional_extends;
@@ -162,6 +163,7 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
         const check_type = check_type_result catch {
             // Backtrack if extends clause fails to parse
             p.restoreSpeculative(snap);
+            undoMutJournal(p, mj);
             p.resetEventsTo(ev_mark);
             p.noteSpeculationFailed(&p.ts_failed_conditional_extends, frame, 0);
             return result;
@@ -170,11 +172,13 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
         if (p.peek() != .question) {
             // Not a conditional type — backtrack
             p.restoreSpeculative(snap);
+            undoMutJournal(p, mj);
             p.resetEventsTo(ev_mark);
             p.noteSpeculationFailed(&p.ts_failed_conditional_extends, frame, 0);
             return result;
         }
 
+        keepMutJournal(p, mj);
         _ = p.advance(); // consume `?`
         const true_type = try parseType(p);
         _ = try p.expect(.colon);
@@ -424,6 +428,7 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
                 const frame = p.beginSpecFrame(p.speculationKey(p.tok_i));
                 const snap = p.saveSpeculative();
                 const ev_mark = p.eventMark();
+                const mj = beginMutJournal(p);
                 _ = p.advance(); // consume `extends`
                 const prev_bail = p.ts_type_literal_bail;
                 p.ts_type_literal_bail = true;
@@ -436,11 +441,12 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
                     // Backtrack: either parse failed or `?` follows in a context
                     // where conditional types are allowed (not in extends check type)
                     p.restoreSpeculative(snap);
+                    undoMutJournal(p, mj);
                     // The re-read emits the scope events again.
                     p.resetEventsTo(ev_mark);
                     constraint = .none;
                     p.noteSpeculationFailed(&p.ts_failed_infer_constraints, frame, 0);
-                }
+                } else keepMutJournal(p, mj);
             }
             return p.addNode(.{
                 .tag = .ts_infer_type,
@@ -633,17 +639,20 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
             const prefix_tok = p.advance(); // consume `?` or `!`
             // Speculatively parse inner type; bare `?` or `!` is also valid JSDoc.
             const snap = p.saveSpeculative();
+            const mj = beginMutJournal(p);
             const maybe_inner = parsePrimaryType(p) catch null;
             // If parsing failed OR new diagnostics were added (parse emitted errors without Zig error),
             // restore state and return a dummy node for the `?`/`!` token.
             if (maybe_inner == null or p.diagnostics.items.len > snap.diag_len) {
                 p.restoreSpeculative(snap);
+                undoMutJournal(p, mj);
                 return p.addNode(.{
                     .tag = .ts_type_reference,
                     .main_token = prefix_tok,
                     .data = .{ .lhs = .none, .rhs = .none },
                 });
             }
+            keepMutJournal(p, mj);
             return maybe_inner.?;
         },
 
@@ -1447,15 +1456,17 @@ fn parseMappedType(p: *Parser, brace_tok: TokenIndex) Error!NodeIndex {
     _ = p.eat(.semicolon);
 
     // TypeScript permits (with TS7061) additional members after the mapped-type member.
-    // Skip them so we don't produce spurious parse errors. This loop carries on
-    // past a member that fails, so a type literal inside one must recover as
-    // usual rather than fail (`Parser.ts_type_literal_bail`).
-    const prev_bail = p.ts_type_literal_bail;
-    p.ts_type_literal_bail = false;
-    defer p.ts_type_literal_bail = prev_bail;
+    // Skip them so we don't produce spurious parse errors. Inside an `extends`
+    // attempt that is thrown away on failure (`Parser.ts_type_literal_bail`),
+    // stop at the first member that fails or could not be parsed instead, as
+    // a type literal does; otherwise the loop reads the rest of the input.
     while (p.peek() != .r_brace and !p.isAtEnd()) {
         const before = p.tok_i;
-        _ = parseInterfaceMember(p) catch .none;
+        const member = parseInterfaceMember(p) catch |err| blk: {
+            if (p.ts_type_literal_bail) return err;
+            break :blk .none;
+        };
+        if (p.ts_type_literal_bail and member != .none and p.node_tags_ptr[member.toInt()] == .error_node) return error.ParseError;
         if (p.tok_i == before) _ = p.advance(); // safety: no infinite loop
     }
 
@@ -1700,6 +1711,32 @@ fn parseTypeParameterListImpl(p: *Parser, allow_const: bool) Error!SubRange {
     const range = try p.addSlice(params);
 
     return range;
+}
+
+/// Journal of in-place token splits (`>>` → `>` `>`, `<<` → `<` `<`) made
+/// by a type speculation, as `tryParseTsTypeArguments` keeps one. A rejected
+/// attempt undoes its splits and restores `tok_mut_end`: left in place they
+/// change the tokens the parser re-reads, and `tok_mut_end` past earlier
+/// tokens turns the failure memos off for them (`Parser.speculationKey`).
+/// An accepted attempt keeps the splits; the entries stay in the journal
+/// only for an enclosing recorder.
+const MutJournal = struct { top: usize, end: u32, prev: bool };
+
+fn beginMutJournal(p: *Parser) MutJournal {
+    const j: MutJournal = .{ .top = p.tok_mut_log.items.len, .end = p.tok_mut_end, .prev = p.record_tok_muts };
+    p.record_tok_muts = true;
+    return j;
+}
+
+fn undoMutJournal(p: *Parser, j: MutJournal) void {
+    p.undoTokMuts(j.top);
+    p.tok_mut_end = j.end;
+    p.record_tok_muts = j.prev;
+}
+
+fn keepMutJournal(p: *Parser, j: MutJournal) void {
+    p.record_tok_muts = j.prev;
+    if (!j.prev) p.tok_mut_log.shrinkRetainingCapacity(j.top);
 }
 
 /// Expression parsers for the expressions a type can contain (computed

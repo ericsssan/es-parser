@@ -231,10 +231,16 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
             // An inner operator loop that just failed type arguments at this
             // `<` broke out on precedence, and this enclosing loop would try
             // them again with a little more nesting budget. Reuse the failure
-            // (`Parser.ts_type_args_retry_key`).
+            // unless it depended on the budget (`Parser.ts_type_args_retry_key`,
+            // `Parser.ts_type_args_retry_capped`).
             const retry_key = if (p.speculationKey(p.tok_i)) |k| k & ~Parser.spec_allow_arrow_flag else null;
-            const retried = retry_key != null and p.ts_type_args_retry_key == retry_key;
-            if (!retried) if (tryParseTsTypeArguments(p)) |type_args_range| {
+            const is_retry = retry_key != null and p.ts_type_args_retry_key == retry_key;
+            const retry_capped = is_retry and p.ts_type_args_retry_capped;
+            const cap_hits_before = p.depth_cap_hits;
+            if (!is_retry or retry_capped) if (tryParseTsTypeArguments(p)) |type_args_range| {
+                if (retry_capped) {
+                    try p.emitDiagnosticAtToken(lt_tok, "maximum nesting depth ({d}) exceeded", .{Parser.max_recursion_depth});
+                }
                 // TS1477: An instantiation expression cannot be followed by a property access.
                 // Only applies to regular member access (.prop), not to optional calls (?.()/?.[]()).
                 if (p.peek() == .dot) {
@@ -262,6 +268,7 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
                 continue;
             } else {
                 p.ts_type_args_retry_key = retry_key;
+                p.ts_type_args_retry_capped = retry_capped or p.depth_cap_hits != cap_hits_before;
             };
         }
 
