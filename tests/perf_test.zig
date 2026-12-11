@@ -157,17 +157,22 @@ test "perf: class method with 100k parameters, last two duplicates" {
 // ── TypeScript `<` speculation ──────────────────────────────────────
 
 test "perf: TS comparison chain a < a < … with 32k operators" {
-    var b: Built = .{};
-    defer b.deinit();
-    try b.add("x = ");
-    try b.repeat("a < ", 32_000);
-    try b.add("b;");
-    for ([_]Language{ .ts, .tsx }) |lang| {
-        var t = try parseTimed(b.buf.items, lang);
-        defer t.deinit();
-        try testing.expectEqual(@as(usize, 0), t.tree.errors.len);
-        try testing.expectEqual(@as(usize, 32_000), countTag(&t.tree, .less_than));
-        try expectWithinBudget(&t);
+    // With and without a `>` at the end: a `>` after the chain could close a
+    // type-argument list, so the parser cannot settle every `<` from the
+    // angle-bracket count alone (`Parser.angleListCanClose`).
+    for ([_][]const u8{ "b;", "b > c;" }) |tail| {
+        var b: Built = .{};
+        defer b.deinit();
+        try b.add("x = ");
+        try b.repeat("a < ", 32_000);
+        try b.add(tail);
+        for ([_]Language{ .ts, .tsx }) |lang| {
+            var t = try parseTimed(b.buf.items, lang);
+            defer t.deinit();
+            try testing.expectEqual(@as(usize, 0), t.tree.errors.len);
+            try testing.expectEqual(@as(usize, 32_000), countTag(&t.tree, .less_than));
+            try expectWithinBudget(&t);
+        }
     }
 }
 
@@ -247,25 +252,32 @@ test "perf: TS a<b extends a<b extends … with 32k repeats (module)" {
 
 // ── TypeScript `infer X extends …` ──────────────────────────────────
 
-/// `prefix` + `infer b extends ` repeated `n` times after `opener` + `c;`,
-/// parsed with an arena (these inputs produce one or more diagnostics per
-/// repeat; see the `a<b extends` test above).
+/// `prefix` + `unit` repeated `n` times + `c` + `closer` repeated `n / 2`
+/// times + `;`, parsed with an arena (these inputs produce one or more
+/// diagnostics per repeat; see the `a<b extends` test above).
 const InferShape = struct {
     name: []const u8,
     prefix: []const u8,
-    opener: []const u8,
+    unit: []const u8,
+    closer: []const u8 = "",
 };
 
 const infer_shapes = [_]InferShape{
     // Every level's `extends` is tried as a constraint, then as a conditional
     // type, and the type literal's error recovery then reads the rest of the
     // input as more members. It grew about 3x per level.
-    .{ .name = "type literal", .prefix = "type T = ", .opener = "{a: " },
+    .{ .name = "type literal", .prefix = "type T = ", .unit = "{a: infer b extends " },
     // Type arguments in expression position, about 2x per level.
-    .{ .name = "expression type arguments", .prefix = "x = ", .opener = "a<" },
-    .{ .name = "type arguments", .prefix = "type T = ", .opener = "a<" },
-    .{ .name = "parenthesized type", .prefix = "type T = ", .opener = "(" },
-    .{ .name = "tuple", .prefix = "type T = ", .opener = "[" },
+    .{ .name = "expression type arguments", .prefix = "x = ", .unit = "a<infer b extends " },
+    .{ .name = "type arguments", .prefix = "type T = ", .unit = "a<infer b extends " },
+    .{ .name = "parenthesized type", .prefix = "type T = ", .unit = "(infer b extends " },
+    .{ .name = "tuple", .prefix = "type T = ", .unit = "[infer b extends " },
+    // The members after a mapped type's `[K in X]: V` used to recover past a
+    // failed member and read the rest of the input (3.7 s at 2048 levels).
+    .{ .name = "mapped type", .prefix = "type T = ", .unit = "{[K in X]: infer b extends " },
+    // A rejected attempt split the `>>` and left it split, which turned the
+    // failure memos off for every earlier token: 2x per level, 15 s at 26.
+    .{ .name = "type arguments closed by >>", .prefix = "type T = ", .unit = "{a: infer b extends G<", .closer = ">>" },
 };
 
 /// Nesting depth for the `infer` shapes: the old parse grew exponentially, and
@@ -282,11 +294,10 @@ test "perf: TS infer b extends … nested 8k/16k deep, each shape" {
         var b: Built = .{};
         defer b.deinit();
         try b.add(shape.prefix);
-        for (0..infer_levels) |_| {
-            try b.add(shape.opener);
-            try b.add("infer b extends ");
-        }
-        try b.add("c;");
+        try b.repeat(shape.unit, infer_levels);
+        try b.add("c");
+        try b.repeat(shape.closer, infer_levels / 2);
+        try b.add(";");
         var t = try parseTimedWith(arena.allocator(), b.buf.items, .ts, false);
         defer t.deinit();
         if (t.tree.errors.len == 0 or t.ms > budget_ms) {
@@ -295,6 +306,24 @@ test "perf: TS infer b extends … nested 8k/16k deep, each shape" {
         try testing.expect(t.tree.errors.len > 0);
         try expectWithinBudget(&t);
     }
+}
+
+test "perf: TS valid infer b extends G<…> nested 130 deep" {
+    // A rejected attempt splits the closing `>>`; it must undo the split, or
+    // the failure memos are off for every token before it (this hung).
+    var b: Built = .{};
+    defer b.deinit();
+    try b.add("type T = A extends ");
+    try b.repeat("G<infer b extends ", 130);
+    try b.add("c");
+    try b.repeat(">", 130);
+    try b.add(" ? 1 : 2;");
+    var t = try parseTimed(b.buf.items, .ts);
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 0), t.tree.errors.len);
+    try testing.expectEqual(@as(usize, 130), countTag(&t.tree, .ts_infer_type));
+    try testing.expectEqual(@as(usize, 130), countConstrainedInfers(&t.tree));
+    try expectWithinBudget(&t);
 }
 
 test "perf: TS valid infer b extends (… ? 1 : 2) nested 90 deep" {
@@ -336,6 +365,9 @@ test "TS infer constraints parse as before the failure memos" {
         .{ .src = "type T<X> = X extends infer U extends string ? U : never;", .infer = 1, .constrained = 1, .cond = 1 },
         .{ .src = "type T<X> = X extends (infer U extends string ? 1 : 2) ? U : never;", .infer = 1, .constrained = 0, .cond = 2 },
         .{ .src = "type T<X> = X extends { a: infer U extends string } ? U : never;", .infer = 1, .constrained = 1, .cond = 1 },
+        // The rejected constraint `G<G<B>>` split its `>>` and left it split,
+        // so the conditional type re-read a stray `>` (tsc accepts this).
+        .{ .src = "type T = A extends (infer X extends G<G<B>> ? 1 : 2) ? 1 : 2;", .infer = 1, .constrained = 0, .cond = 2 },
     };
     for (cases) |c| {
         var t = try parseTimed(c.src, .ts);
@@ -443,29 +475,41 @@ test "TS generic arrow after a comparison chain near the nesting cap" {
 }
 
 test "TS deeply nested type arguments after a comparison chain never misparse" {
-    // `f<B<B<…>>>(y)` with 100+ levels needs nearly the whole nesting budget.
-    // An operator loop one level down fails the type arguments at the cap and
-    // the loop enclosing it, with one more level to spare, used to parse them
-    // and build `(a < … < f)<B<…>>(y)` without an error at 100, 200 and 300
-    // `a <`. Either the call parses as the right operand or there are errors.
-    for ([_]usize{ 100, 130 }) |m| {
-        for ([_]usize{ 99, 100, 101, 199, 200, 201, 299, 300, 301 }) |n| {
-            var b: Built = .{};
-            defer b.deinit();
-            try b.add("x = ");
-            try b.repeat("a < ", n);
-            try b.add("f");
-            try b.repeat("<B", m);
-            try b.repeat(">", m);
-            try b.add("(y);");
-            var t = try parseTimed(b.buf.items, .ts);
-            defer t.deinit();
-            if (t.tree.errors.len > 0) continue;
-            const tags = t.tree.nodes.items(.tag);
-            for (tags, t.tree.nodes.items(.data)) |tag, d| {
-                if (tag == .assign) {
-                    errdefer std.debug.print("n = {d}, m = {d}\n", .{ n, m });
-                    try testing.expectEqual(ast.Node.Tag.less_than, tags[@intFromEnum(d.rhs)]);
+    // `f<B<B<…>>>(y)` or `f<[[…]]>(y)` with 100+ levels needs nearly the
+    // whole nesting budget. An operator loop one level down fails the type
+    // arguments at the cap (or reuses a failure that did) and the loop
+    // enclosing it, with one more level to spare, parses them. That used to
+    // build `(a < … < f)<B<…>>(y)` without an error at 100, 200 and 300
+    // `a <`, or (once the retry reused the inner failure) read the tuple
+    // form as plain comparisons. Either the call parses as the right
+    // operand, or the parse reports that it ran into the nesting cap. (On
+    // main, 136 of 840 such inputs for k = 1–420 and m = 100, 130 read as
+    // comparisons without an error.)
+    const tails = [_][2][]const u8{ .{ "<B", ">" }, .{ "[", "]" } };
+    for (tails, 0..) |tail, ti| {
+        for ([_]usize{ 100, 130 }) |m| {
+            for ([_]usize{ 99, 100, 101, 170, 199, 200, 201, 299, 300, 301, 399 }) |n| {
+                var b: Built = .{};
+                defer b.deinit();
+                try b.add("x = ");
+                try b.repeat("a < ", n);
+                try b.add("f");
+                if (ti == 1) try b.add("<");
+                try b.repeat(tail[0], m);
+                if (ti == 1) try b.add("c");
+                try b.repeat(tail[1], m);
+                if (ti == 1) try b.add(">");
+                try b.add("(y);");
+                var t = try parseTimed(b.buf.items, .ts);
+                defer t.deinit();
+                errdefer std.debug.print("{s} n = {d}, m = {d}\n", .{ tail[0], n, m });
+                if (t.tree.errors.len > 0) {
+                    try testing.expect(hasErrorContaining(&t.tree, "maximum nesting depth"));
+                    continue;
+                }
+                const tags = t.tree.nodes.items(.tag);
+                for (tags, t.tree.nodes.items(.data)) |tag, d| {
+                    if (tag == .assign) try testing.expectEqual(ast.Node.Tag.less_than, tags[@intFromEnum(d.rhs)]);
                 }
             }
         }
