@@ -186,6 +186,66 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   report the nesting-depth error instead of overflowing the stack, and a
   390-level chain parses without errors.
 
+## [0.2.14] - 2026-06-26
+
+Written after the fact from the git history between v0.2.13 and v0.2.14.
+Numbers are the issues each change fixes; PR numbers are given where the
+change landed through a pull request.
+
+### Security
+
+- **Use-after-free in CFG construction (#17, PR #26, commit 24ba156).**
+  After the CFG's pool was reallocated, the builder kept a pointer into the freed
+  buffer, so crafted input could cause a use-after-free read and an
+  out-of-bounds write.
+
+### Added
+
+- `Language.js_ts` mode for JS files with TypeScript annotations (#32, PR #46).
+- One `jsx_text` token per JSX text child in `.jsx` (#61, PR #69) and in
+  `.tsx` (#70, PR #71).
+
+### Fixed
+
+- Parser: grow the label, import-attribute and export-scope tracking buffers
+  (#19).
+- Lexer: grow the template brace-depth buffer instead of desyncing past 16
+  levels (#19, PR #27).
+- Semantic: scope, function and branch stacks past depth 256 (scopes, #18, PR #24)
+  or 64 (functions and branches, #25) dropped pushes while still popping.
+  The pops were guarded, so there was no out-of-bounds access; the result was
+  silent analysis errors, such as spurious redeclaration diagnostics.
+- CFG: catch and post-labeled-break segments were wrongly unreachable (#57,
+  PR #67).
+- `export type { X }` local specifiers emit a `type_read` reference (#33).
+- JSX emits a read reference for the factory with intrinsic elements (#34,
+  PR #39), fragments (#40, PR #42), and component and member-expression
+  elements (#41, PR #43).
+- Enum members are declared as symbols in a `ts_enum` scope (#31, PR #44).
+- Interface, call-signature and constructor-type parameters are declared as
+  symbols (#30, PR #45).
+- `class_expr_name` participates in TDZ (#47, PR #50).
+- A namespace body opens a `ts_namespace` scope, not a block (#52, PR #54).
+- A parameter type annotation resolves in the enclosing scope (#53, PR #55).
+- Arrow parameter defaults resolve in the parameter scope (#56, PR #58).
+- A concise arrow with a typed return opens a scope and declares its
+  parameters (#60, PR #63).
+- A parenthesized type parses as an arrow return type (#62, PR #65).
+- An import-equals declaration declares an `import_binding` symbol (#64,
+  PR #66).
+- `let` followed by a binding list on the next line is one declaration
+  (#59, PR #68).
+
+### Removed
+
+- The dead, unwired streaming and parallel-resolver subsystem (#20), and
+  zero-caller functions and orphaned constants (#22).
+
+### Other
+
+- Fixed 19 stale or incorrect comments (#21).
+- A test pins `namespace_decl` symbol emission (#48, PR #51).
+
 ## [0.2.13]
 
 A correctness release for TypeScript catch clauses: a typed catch binding now

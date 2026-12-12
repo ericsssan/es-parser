@@ -12,9 +12,12 @@ const NodeIndex = ast.NodeIndex;
 fn dumpChecked(parsed: anyerror!ast.Ast) !ast.Ast {
     var tree = try parsed;
     errdefer tree.deinit(testing.allocator);
-    var buf: [256]u8 = undefined;
-    var sink: std.Io.Writer.Discarding = .init(&buf);
-    try es_parser.debug.dumpAst(&tree, &sink.writer);
+    // A node reached twice means the parser shared it between parents; the
+    // dumper prints that quietly as `<repeated node N>`, so fail on it (#112).
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try es_parser.debug.dumpAst(&tree, &out.writer);
+    if (std.mem.indexOf(u8, out.written(), "<repeated node") != null) return error.RepeatedNode;
     return tree;
 }
 
@@ -366,8 +369,7 @@ fn expectRedeclErrors(source: []const u8) !void {
     defer lr.deinit(testing.allocator);
     var tree = try Parser.parse(testing.allocator, source, lr.tokens.slice());
     defer tree.deinit(testing.allocator);
-    var sem = try es_parser.semantic.SemanticAnalyzer.analyzeWithOptions(
-        testing.allocator, &tree, .{ .diagnose_redeclare = true });
+    var sem = try es_parser.semantic.SemanticAnalyzer.analyzeWithOptions(testing.allocator, &tree, .{ .diagnose_redeclare = true });
     defer sem.deinit(testing.allocator);
     try testing.expect(tree.errors.len > 0 or sem.diagnostics.len > 0);
 }
@@ -453,7 +455,6 @@ test "mongolian vowel separator between var and name is SyntaxError" {
     defer tree.deinit(testing.allocator);
     try testing.expect(tree.errors.len > 0);
 }
-
 
 // ── Deep-nesting recursion guard (stack-overflow protection) ────────
 //
@@ -794,8 +795,8 @@ test "deeply dotted JSX element names compare without recursion" {
 
 fn expectRootStatementsInRange(tree: *const ast.Ast, want: ?usize) !void {
     const root = tree.nodeData(.root);
-    const start = @intFromEnum(root.lhs);
-    const end = @intFromEnum(root.rhs);
+    const start = @backingInt(root.lhs);
+    const end = @backingInt(root.rhs);
     if (want) |n| try testing.expectEqual(n, end - start);
     for (tree.extra_data[start..end]) |raw| try testing.expect(raw < tree.nodes.len);
 }
@@ -1057,7 +1058,9 @@ test "parser: conflict markers in a class body recover without OOM" {
 // ── Index signature error recovery ──────────────────────────────────────────
 
 fn hasErrorNode(tree: *const ast.Ast) bool {
-    for (tree.nodes.items(.tag)) |t| { if (t == .error_node) return true; }
+    for (tree.nodes.items(.tag)) |t| {
+        if (t == .error_node) return true;
+    }
     return false;
 }
 
@@ -1112,7 +1115,9 @@ test "#8b shorthand property with initializer in object literal" {
 // ── Issue #14: invalid regex pattern body recovers to a regex_literal node ────
 
 fn hasRegexLiteral(tree: *const ast.Ast) bool {
-    for (tree.nodes.items(.tag)) |t| { if (t == .regex_literal) return true; }
+    for (tree.nodes.items(.tag)) |t| {
+        if (t == .regex_literal) return true;
+    }
     return false;
 }
 
@@ -1184,7 +1189,7 @@ const TsParse = struct {
             try out.append(testing.allocator, .{
                 .label = self.tree.tokenText(mains[i]),
                 // rhs encodes the optional flag: .root (ordinal 0) = optional.
-                .optional = @intFromEnum(datas[i].rhs) == 0,
+                .optional = @backingInt(datas[i].rhs) == 0,
             });
         }
     }
@@ -1474,7 +1479,7 @@ test "arrow's actual return_type node is the parenthesized type (#62)" {
     try expectNoErrors(&tree);
     const datas = tree.nodes.items(.data);
     const arrow = firstNodeOfTag(&tree, .arrow_fn) orelse return error.NoArrow;
-    const ad = tree.extraData(ast.ArrowData, @intFromEnum(datas[arrow.toInt()].lhs));
+    const ad = tree.extraData(ast.ArrowData, @backingInt(datas[arrow.toInt()].lhs));
     try testing.expect(ad.return_type != .none);
     try expectNodeTag(&tree, ad.return_type, .ts_type_annotation);
     // The annotation's inner node (data.lhs) is the parenthesized type.
@@ -1498,7 +1503,7 @@ test "import-equals binding identifier is created and anchored to the declaratio
     var binding_children: u32 = 0;
     var i: u32 = 0;
     while (i < tree.nodes.len) : (i += 1) {
-        if (tags[i] == .identifier and parents[i] == @intFromEnum(decl)) binding_children += 1;
+        if (tags[i] == .identifier and parents[i] == @backingInt(decl)) binding_children += 1;
     }
     try testing.expectEqual(@as(u32, 1), binding_children);
 }
@@ -1639,7 +1644,7 @@ test "TSX token remap keeps construct positions after JSX text edits (#70)" {
     var got_alias = false;
     var got_hyphen = false;
     for (tags, 0..) |tag, i| {
-        const lhsi = @intFromEnum(datas[i].lhs);
+        const lhsi = @backingInt(datas[i].lhs);
         switch (tag) {
             .import_specifier => {
                 const n = tree.tokenText(mains[i]); // main_token = imported name token
@@ -1832,9 +1837,11 @@ test "dumpAst expands a shared or self-referencing child once (#100)" {
     try testing.expect(countLines(text) <= 2 * tree.nodes.len);
 }
 
-test "dumpAst walks a 20k-deep chain on an 8 MiB thread (#110)" {
+test "dumpAst walks a 20k-deep chain on a 1 MiB thread (#110, #112)" {
     // The walk keeps its stack on the heap, so a deep tree needs no
-    // recursion; it used to recurse up to max_dump_depth frames.
+    // recursion; it used to recurse up to max_dump_depth frames, which fit
+    // in 8 MiB but not in 1 MiB, so the small stack is what catches it (256
+    // KiB is rejected by thread spawn on Linux CI).
     const allocator = testing.allocator;
     var src: std.ArrayList(u8) = .empty;
     defer src.deinit(allocator);
@@ -1854,9 +1861,33 @@ test "dumpAst walks a 20k-deep chain on an 8 MiB thread (#110)" {
         }
     };
     var ok = false;
-    const th = try std.Thread.spawn(.{ .stack_size = 8 * 1024 * 1024 }, Ctx.run, .{ &tree, &ok });
+    const th = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Ctx.run, .{ &tree, &ok });
     th.join();
     try testing.expect(ok);
+}
+
+test "dumpChecked rejects a tree that shares a child node (#112)" {
+    // Make `a + b` point both operands at `a`; the dump then reaches `a`
+    // twice and dumpChecked must fail instead of passing quietly.
+    const src = "a + b;";
+    var lr = try Lexer.tokenize(testing.allocator, src);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parse(testing.allocator, src, lr.tokens.slice());
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    var found = false;
+    for (tags, 0..) |t, i| {
+        if (t == .add) {
+            datas[i].rhs = datas[i].lhs;
+            found = true;
+        }
+    }
+    if (!found) {
+        tree.deinit(testing.allocator);
+        return error.TestExpectedAddNode;
+    }
+    // dumpChecked frees the tree on error.
+    try testing.expectError(error.RepeatedNode, dumpChecked(tree));
 }
 
 test "ts_infer_type links its name and extends constraint as children (#108)" {
@@ -1876,8 +1907,8 @@ test "ts_infer_type links its name and extends constraint as children (#108)" {
         const name = data[i].lhs;
         const constraint = data[i].rhs;
         try testing.expect(name != .none and constraint != .none);
-        try testing.expectEqual(@as(u32, @intCast(i)), parents[@intFromEnum(name)]);
-        try testing.expectEqual(@as(u32, @intCast(i)), parents[@intFromEnum(constraint)]);
+        try testing.expectEqual(@as(u32, @intCast(i)), parents[@backingInt(name)]);
+        try testing.expectEqual(@as(u32, @intCast(i)), parents[@backingInt(constraint)]);
     }
     try testing.expect(found);
 
