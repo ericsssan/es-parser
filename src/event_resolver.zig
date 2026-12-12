@@ -114,6 +114,8 @@ fn loopingTargetNode(ast: *const ast_mod.Ast, n: NodeIndex, loop_type: code_path
             if (fd.condition != .none) break :blk fd.condition;
             break :blk data.rhs; // body (for (;;) { ... })
         },
+        // `for await` arrives as .for_of_stmt: the parser emits LoopKind.for_of
+        // for it and the node's extra data is the same ForInOfData (#112).
         .for_in_stmt, .for_of_stmt => blk: {
             const fd = ast.extraData(ast_mod.ForInOfData, @intFromEnum(data.lhs));
             break :blk fd.binding; // left (binding)

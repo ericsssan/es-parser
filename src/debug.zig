@@ -29,6 +29,9 @@ const parent_builder = @import("parent_builder.zig");
 /// tree never has, prints as `<repeated node N>` with no children. Output is
 /// therefore bounded by the AST size: at most one line per node plus one per
 /// child edge, each indented at most `max_dump_depth` levels (#100, #110).
+///
+/// On error (from the writer or an allocation) the writer holds partial
+/// output; callers must discard it rather than treat it as a dump.
 pub fn dumpAst(tree: *const Ast, writer: anytype) !void {
     return dumpAstAlloc(std.heap.smp_allocator, tree, writer);
 }
