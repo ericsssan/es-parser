@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`debug.dumpAst` output is bounded by the AST size (#100, #110).** Before
+  #107 the dumper read `ts_type_reference`'s type-argument offset as a node
+  index; in contextualTypingOfTooShortOverloads.ts that offset named the
+  enclosing `ts_intersection_type`, so the dump cycled and doubled per level
+  up to the depth cap and used tens of GB. The walk is now iterative (heap
+  stack, no recursion) and expands each node once, printing a repeat as
+  `<repeated node N>`, so output stays linear in the node count and deep
+  trees no longer need 256 stack frames.
 - **`debug.dumpAst` no longer panics on valid trees (#104).** The dumper
   decoded each tag's children by hand and read extra_data offsets (for
   example the type arguments of `Foo<A>`) as node indices, indexing past
