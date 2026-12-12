@@ -1594,26 +1594,19 @@ fn cfgSegReachable(src: []const u8, name: []const u8) !u8 {
 test "catch block is reachable when the try body has a throwable expression (#57)" {
     // The try body can throw before its `return`, so the catch is reachable. The
     // throwable expression is a call / yield / member write respectively.
-    try testing.expectEqual(@as(u8, 1), try cfgSegReachable(
-        "function f(){ try { bar(); return; } catch (err) { return err; } }", "err"));
-    try testing.expectEqual(@as(u8, 1), try cfgSegReachable(
-        "function* f(){ try { yield 1; return; } catch (err) { return err; } }", "err"));
-    try testing.expectEqual(@as(u8, 1), try cfgSegReachable(
-        "function f(){ try { a.b.c = 1; return; } catch (err) { return err; } }", "err"));
+    try testing.expectEqual(@as(u8, 1), try cfgSegReachable("function f(){ try { bar(); return; } catch (err) { return err; } }", "err"));
+    try testing.expectEqual(@as(u8, 1), try cfgSegReachable("function* f(){ try { yield 1; return; } catch (err) { return err; } }", "err"));
+    try testing.expectEqual(@as(u8, 1), try cfgSegReachable("function f(){ try { a.b.c = 1; return; } catch (err) { return err; } }", "err"));
     // Member READ and `new` are throwable too (distinct node tags from the call/write above).
-    try testing.expectEqual(@as(u8, 1), try cfgSegReachable(
-        "function f(){ try { a.b.c; return; } catch (err) { return err; } }", "err"));
-    try testing.expectEqual(@as(u8, 1), try cfgSegReachable(
-        "function f(){ try { new Foo(); return; } catch (err) { return err; } }", "err"));
+    try testing.expectEqual(@as(u8, 1), try cfgSegReachable("function f(){ try { a.b.c; return; } catch (err) { return err; } }", "err"));
+    try testing.expectEqual(@as(u8, 1), try cfgSegReachable("function f(){ try { new Foo(); return; } catch (err) { return err; } }", "err"));
 }
 
 test "catch stays unreachable when the try body cannot throw (#57)" {
     // No throwable expression + the try body always exits → catch is dead (ESLint).
-    try testing.expectEqual(@as(u8, 0), try cfgSegReachable(
-        "function f(){ try { return; } catch (err) { return err; } }", "err"));
+    try testing.expectEqual(@as(u8, 0), try cfgSegReachable("function f(){ try { return; } catch (err) { return err; } }", "err"));
     // A throwable inside a NESTED function does not make the outer catch reachable.
-    try testing.expectEqual(@as(u8, 0), try cfgSegReachable(
-        "function f(){ try { (function(){ q(); }); return; } catch (err) { return err; } }", "err"));
+    try testing.expectEqual(@as(u8, 0), try cfgSegReachable("function f(){ try { (function(){ q(); }); return; } catch (err) { return err; } }", "err"));
 }
 
 test "break to a labeled block makes the following statement reachable (#57)" {
@@ -1630,6 +1623,15 @@ test "break to a labeled block makes the following statement reachable (#57)" {
     try testing.expectEqual(@as(u8, 1), try cfgSegReachable("A: for(;;) { break A; } q();", "q"));
     // No break, body always returns → the following statement is unreachable.
     try testing.expectEqual(@as(u8, 0), try cfgSegReachable("function f(){ A: { return; } baz(); }", "baz"));
+}
+
+test "for await loop gets a CFG loop context like for-of (#112)" {
+    // The parser emits LoopKind.for_of for `for await`, so the resolver
+    // takes the loop target from the binding just as for `for of`.
+    try testing.expectEqual(@as(u8, 1), try cfgSegReachable("async function f(){ for await (const x of xs) { body(x); } after(); }", "body"));
+    try testing.expectEqual(@as(u8, 1), try cfgSegReachable("async function f(){ for await (const x of xs) { body(x); } after(); }", "after"));
+    try testing.expectEqual(@as(u8, 1), try cfgSegReachable("async function f(){ for await (const x of xs) { continue; } after(); }", "after"));
+    try testing.expectEqual(@as(u8, 0), try cfgSegReachable("async function f(){ for await (const x of xs) { break; dead(); } }", "dead"));
 }
 
 test "let with binding on next line declares a let binding, not a global (#59)" {
