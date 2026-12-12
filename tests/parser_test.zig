@@ -1837,10 +1837,11 @@ test "dumpAst expands a shared or self-referencing child once (#100)" {
     try testing.expect(countLines(text) <= 2 * tree.nodes.len);
 }
 
-test "dumpAst walks a 20k-deep chain on a 256 KiB thread (#110, #112)" {
+test "dumpAst walks a 20k-deep chain on a 1 MiB thread (#110, #112)" {
     // The walk keeps its stack on the heap, so a deep tree needs no
     // recursion; it used to recurse up to max_dump_depth frames, which fit
-    // in 8 MiB but not in 256 KiB, so the small stack is what catches it.
+    // in 8 MiB but not in 1 MiB, so the small stack is what catches it (256
+    // KiB is rejected by thread spawn on Linux CI).
     const allocator = testing.allocator;
     var src: std.ArrayList(u8) = .empty;
     defer src.deinit(allocator);
@@ -1860,7 +1861,7 @@ test "dumpAst walks a 20k-deep chain on a 256 KiB thread (#110, #112)" {
         }
     };
     var ok = false;
-    const th = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Ctx.run, .{ &tree, &ok });
+    const th = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Ctx.run, .{ &tree, &ok });
     th.join();
     try testing.expect(ok);
 }
