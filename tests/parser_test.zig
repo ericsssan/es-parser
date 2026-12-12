@@ -1773,6 +1773,92 @@ test "dumpAst decodes extra_data-backed children once extra_data outgrows nodes 
     try testing.expect(tree.extra_data.len > tree.nodes.len);
 }
 
+fn countLines(text: []const u8) usize {
+    return std.mem.count(u8, text, "\n");
+}
+
+test "dumpAst output stays linear in the node count on #100's repro" {
+    // Reduced from contextualTypingOfTooShortOverloads.ts. The dumper before
+    // #107 read ts_type_reference's type-argument SubRange offset as a node
+    // index; here that offset named the enclosing ts_intersection_type, so the
+    // dump cycled and doubled at each level up to the depth cap (tens of GB).
+    const src =
+        \\var use: Overload;
+        \\use((req, res) => {});
+        \\interface Overload {
+        \\    (handler1: (req1: string) => void): void;
+        \\    (handler2: (req2: number, res2: number) => void): void;
+        \\}
+        \\let app: MyApp;
+        \\interface MyApp {
+        \\    use: IRouterHandler<this> & IRouterMatcher<this>;
+        \\}
+        \\
+    ;
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, src, .ts);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parseWithOptions(testing.allocator, src, lr.tokens.slice(), .{ .language = .ts });
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try es_parser.debug.dumpAst(&tree, &out.writer);
+    const text = out.written();
+    try testing.expect(countLines(text) <= tree.nodes.len);
+    try testing.expect(text.len <= 64 * tree.nodes.len);
+    try testing.expect(std.mem.indexOf(u8, text, "IRouterMatcher") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "<repeated node") == null);
+}
+
+test "dumpAst expands a shared or self-referencing child once (#100)" {
+    // A corrupted tree whose `add` node lists itself and the root as
+    // children: the dump must print each repeat as one line instead of
+    // walking the cycle until the depth cap.
+    const src = "x = a + b;";
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, src, .js);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parse(testing.allocator, src, lr.tokens.slice());
+    defer tree.deinit(testing.allocator);
+    const tags = tree.nodes.items(.tag);
+    const data = tree.nodes.items(.data);
+    const add = std.mem.indexOfScalar(Node.Tag, tags, .add) orelse return error.TestUnexpectedResult;
+    data[add].lhs = NodeIndex.fromInt(@intCast(add));
+    data[add].rhs = NodeIndex.root;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try es_parser.debug.dumpAst(&tree, &out.writer);
+    const text = out.written();
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "<repeated node"));
+    try testing.expect(countLines(text) <= 2 * tree.nodes.len);
+}
+
+test "dumpAst walks a 20k-deep chain on an 8 MiB thread (#110)" {
+    // The walk keeps its stack on the heap, so a deep tree needs no
+    // recursion; it used to recurse up to max_dump_depth frames.
+    const allocator = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(allocator);
+    try src.appendSlice(allocator, "x=a");
+    for (0..20_000) |_| try src.appendSlice(allocator, "+a");
+    try src.appendSlice(allocator, ";\n");
+    var lr = try Lexer.tokenizeWithLanguage(allocator, src.items, .js);
+    defer lr.deinit(allocator);
+    var tree = try Parser.parseWithOptions(allocator, src.items, lr.tokens.slice(), .{ .is_module = true });
+    defer tree.deinit(allocator);
+    const Ctx = struct {
+        fn run(t: *const ast.Ast, ok: *bool) void {
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            es_parser.debug.dumpAst(t, &out.writer) catch return;
+            ok.* = countLines(out.written()) <= t.nodes.len;
+        }
+    };
+    var ok = false;
+    const th = try std.Thread.spawn(.{ .stack_size = 8 * 1024 * 1024 }, Ctx.run, .{ &tree, &ok });
+    th.join();
+    try testing.expect(ok);
+}
+
 test "ts_infer_type links its name and extends constraint as children (#108)" {
     const src = "type A<T> = T extends infer U extends string ? U : never;";
     var lr = try Lexer.tokenizeWithLanguage(testing.allocator, src, .ts);
