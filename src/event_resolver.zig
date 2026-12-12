@@ -104,20 +104,21 @@ pub const Options = struct {
 ///   ForStatement    → update || test || body
 ///   ForIn/ForOf     → left (binding)
 fn loopingTargetNode(ast: *const ast_mod.Ast, n: NodeIndex, loop_type: code_path_mod.LoopType) NodeIndex {
-    const data = ast.nodes.items(.data)[@intFromEnum(n)];
+    const data = ast.nodes.items(.data)[@backingInt(n)];
     return switch (loop_type) {
         .while_stmt => data.lhs, // condition
         .do_while_stmt => data.lhs, // body
         .for_stmt => blk: {
-            const fd = ast.extraData(ast_mod.ForData, @intFromEnum(data.lhs));
+            const fd = ast.extraData(ast_mod.ForData, @backingInt(data.lhs));
             if (fd.update != .none) break :blk fd.update;
             if (fd.condition != .none) break :blk fd.condition;
             break :blk data.rhs; // body (for (;;) { ... })
         },
-        // `for await` arrives as .for_of_stmt: the parser emits LoopKind.for_of
-        // for it and the node's extra data is the same ForInOfData (#112).
+        // For `for await` the loop_type is .for_of_stmt (the parser emits
+        // LoopKind.for_of; the node tag stays .for_await_of_stmt) and the
+        // node's extra data is the same ForInOfData (#112).
         .for_in_stmt, .for_of_stmt => blk: {
-            const fd = ast.extraData(ast_mod.ForInOfData, @intFromEnum(data.lhs));
+            const fd = ast.extraData(ast_mod.ForInOfData, @backingInt(data.lhs));
             break :blk fd.binding; // left (binding)
         },
     };
@@ -170,7 +171,7 @@ fn resolveFullImpl(
     // Pre-sized tables (same heuristics as semantic.zig).
     const node_n: u32 = @intCast(ast.nodes.len);
     const est_scopes = @max(16, node_n / 20);
-    const est_syms   = @max(64, node_n / 6);
+    const est_syms = @max(64, node_n / 6);
 
     var scopes = ScopeTree.init(allocator);
     errdefer scopes.deinit();
@@ -198,8 +199,12 @@ fn resolveFullImpl(
     // Identity hash context: our keys are already Wyhash-derived u64s — skip the
     // redundant re-hash that AutoHashMapUnmanaged would apply.
     const NameHashCtx = struct {
-        pub fn hash(_: @This(), key: u64) u64 { return key; }
-        pub fn eql(_: @This(), a: u64, b: u64) bool { return a == b; }
+        pub fn hash(_: @This(), key: u64) u64 {
+            return key;
+        }
+        pub fn eql(_: @This(), a: u64, b: u64) bool {
+            return a == b;
+        }
     };
     var scope_map = std.HashMapUnmanaged(u64, SymbolId, NameHashCtx, 80){};
     try scope_map.ensureTotalCapacity(sa, @intCast(est_syms));
@@ -318,496 +323,496 @@ fn resolveFullImpl(
         const e = events_view[ev_i];
         ev_i += 1;
         switch (e.kind) {
-        .scope_open => {
-            const kind: ScopeKind = @enumFromInt(e.aux);
-            // Elided scopes (parser-emitted block scopes that turned out empty
-            // — no let/const/class) have no matching scope_close, so skip them.
-            if (kind == .elided) continue;
-            const parent: ScopeId = if (sp == 0) ScopeId.fromInt(std.math.maxInt(u32)) else stack[sp - 1];
-            const node: NodeIndex = @enumFromInt(e.node);
-            const sid: ScopeId = try scopes.addScope(kind, parent, node);
-            // Directive-based strictness: scope_open carries the parser's
-            // in_strict (bit 0 of the event pad). Records `"use strict"` that
-            // addScope's kind/parent inheritance can't see (e.g. a block in a
-            // sloppy script after a "use strict" prologue).
-            if ((e._pad & 1) != 0) {
-                var sf = scopes.getFlags(sid);
-                if (!sf.strict_mode) {
-                    sf.strict_mode = true;
-                    scopes.setFlags(sid, sf);
+            .scope_open => {
+                const kind: ScopeKind = @fromBackingInt(@intCast(e.aux));
+                // Elided scopes (parser-emitted block scopes that turned out empty
+                // — no let/const/class) have no matching scope_close, so skip them.
+                if (kind == .elided) continue;
+                const parent: ScopeId = if (sp == 0) ScopeId.fromInt(std.math.maxInt(u32)) else stack[sp - 1];
+                const node: NodeIndex = @fromBackingInt(@intCast(e.node));
+                const sid: ScopeId = try scopes.addScope(kind, parent, node);
+                // Directive-based strictness: scope_open carries the parser's
+                // in_strict (bit 0 of the event pad). Records `"use strict"` that
+                // addScope's kind/parent inheritance can't see (e.g. a block in a
+                // sloppy script after a "use strict" prologue).
+                if ((e._pad & 1) != 0) {
+                    var sf = scopes.getFlags(sid);
+                    if (!sf.strict_mode) {
+                        sf.strict_mode = true;
+                        scopes.setFlags(sid, sf);
+                    }
                 }
-            }
-            if (sp == stack.len) {
-                // Grow all depth-indexed scope stacks in lockstep; never drop a
-                // scope_open. undo_stacks is indexed by target_depth (always < sp),
-                // so it must stay the same length as stack.
-                const new_cap = stack.len * 2;
-                stack = try sa.realloc(stack, new_cap);
-                kind_stack = try sa.realloc(kind_stack, new_cap);
-                node_stack = try sa.realloc(node_stack, new_cap);
-                const old_cap = undo_stacks.len;
-                undo_stacks = try sa.realloc(undo_stacks, new_cap);
-                for (undo_stacks[old_cap..]) |*u| u.* = .empty;
-            }
-            stack[sp] = sid;
-            kind_stack[sp] = kind;
-            node_stack[sp] = node;
-            sp += 1;
-            // A function body starts with a live control-flow path; save the
-            // outer alive state so exit from the function restores it.
-            if (kind == .function or kind == .arrow_function or kind == .global or
-                kind == .module or kind == .static_block or kind == .class_field_initializer)
-            {
-                if (fsp == fn_alive_stack.len) fn_alive_stack = try sa.realloc(fn_alive_stack, fn_alive_stack.len * 2);
-                fn_alive_stack[fsp] = cfg_alive;
-                fsp += 1;
-                cfg_alive = true;
-
-                // CodePath entry.  For module/global the owner node is root(0);
-                // for functions/static-blocks/class-field-inits it's the owning
-                // construct (fn_decl, fn_expr, arrow_fn, static_block_def, property, …).
-                const origin: Origin = switch (kind) {
-                    .global, .module => .program,
-                    .function, .arrow_function => .function,
-                    .static_block => .class_static_block,
-                    .class_field_initializer => .class_field_initializer,
-                    else => unreachable,
-                };
-                if (do_cfg) try cpb.enterCodePath(node, origin, node);
-            }
-        },
-        .scope_close => {
-            if (sp > 0) {
-                _ = stack[sp - 1];
-                sp -= 1;
+                if (sp == stack.len) {
+                    // Grow all depth-indexed scope stacks in lockstep; never drop a
+                    // scope_open. undo_stacks is indexed by target_depth (always < sp),
+                    // so it must stay the same length as stack.
+                    const new_cap = stack.len * 2;
+                    stack = try sa.realloc(stack, new_cap);
+                    kind_stack = try sa.realloc(kind_stack, new_cap);
+                    node_stack = try sa.realloc(node_stack, new_cap);
+                    const old_cap = undo_stacks.len;
+                    undo_stacks = try sa.realloc(undo_stacks, new_cap);
+                    for (undo_stacks[old_cap..]) |*u| u.* = .empty;
+                }
+                stack[sp] = sid;
+                kind_stack[sp] = kind;
+                node_stack[sp] = node;
+                sp += 1;
+                // A function body starts with a live control-flow path; save the
+                // outer alive state so exit from the function restores it.
+                if (kind == .function or kind == .arrow_function or kind == .global or
+                    kind == .module or kind == .static_block or kind == .class_field_initializer)
                 {
-                    const closed_undos = undo_stacks[sp].items;
-                    if (closed_undos.len > 0) {
-                        // Restore scope_map and ref_cache to pre-scope state (LIFO).
-                        var j: usize = closed_undos.len;
-                        while (j > 0) {
-                            j -= 1;
-                            const undo = closed_undos[j];
-                            const cur_ptr = scope_map.getPtr(undo.name_hash);
-                            // Skip if a shallower-target (hoisted) declaration has
-                            // already overwritten this scope's entry. That declaration's
-                            // own undo (at a shallower depth) will handle restoration.
-                            if (cur_ptr == null or cur_ptr.?.* != undo.sym_id) continue;
-                            if (undo.prev) |prev| {
-                                cur_ptr.?.* = prev;
-                                ref_cache[undo.name_hash & 511] = .{ .hash = undo.name_hash, .sym = prev };
-                            } else {
-                                _ = scope_map.remove(undo.name_hash);
-                                ref_cache[undo.name_hash & 511] = .{ .hash = undo.name_hash, .sym = .none };
+                    if (fsp == fn_alive_stack.len) fn_alive_stack = try sa.realloc(fn_alive_stack, fn_alive_stack.len * 2);
+                    fn_alive_stack[fsp] = cfg_alive;
+                    fsp += 1;
+                    cfg_alive = true;
+
+                    // CodePath entry.  For module/global the owner node is root(0);
+                    // for functions/static-blocks/class-field-inits it's the owning
+                    // construct (fn_decl, fn_expr, arrow_fn, static_block_def, property, …).
+                    const origin: Origin = switch (kind) {
+                        .global, .module => .program,
+                        .function, .arrow_function => .function,
+                        .static_block => .class_static_block,
+                        .class_field_initializer => .class_field_initializer,
+                        else => unreachable,
+                    };
+                    if (do_cfg) try cpb.enterCodePath(node, origin, node);
+                }
+            },
+            .scope_close => {
+                if (sp > 0) {
+                    _ = stack[sp - 1];
+                    sp -= 1;
+                    {
+                        const closed_undos = undo_stacks[sp].items;
+                        if (closed_undos.len > 0) {
+                            // Restore scope_map and ref_cache to pre-scope state (LIFO).
+                            var j: usize = closed_undos.len;
+                            while (j > 0) {
+                                j -= 1;
+                                const undo = closed_undos[j];
+                                const cur_ptr = scope_map.getPtr(undo.name_hash);
+                                // Skip if a shallower-target (hoisted) declaration has
+                                // already overwritten this scope's entry. That declaration's
+                                // own undo (at a shallower depth) will handle restoration.
+                                if (cur_ptr == null or cur_ptr.?.* != undo.sym_id) continue;
+                                if (undo.prev) |prev| {
+                                    cur_ptr.?.* = prev;
+                                    ref_cache[undo.name_hash & 511] = .{ .hash = undo.name_hash, .sym = prev };
+                                } else {
+                                    _ = scope_map.remove(undo.name_hash);
+                                    ref_cache[undo.name_hash & 511] = .{ .hash = undo.name_hash, .sym = .none };
+                                }
+                            }
+                            undo_stacks[sp].clearRetainingCapacity();
+                        }
+                    }
+                    const closed_kind = kind_stack[sp];
+                    if (closed_kind == .function or closed_kind == .arrow_function or
+                        closed_kind == .global or closed_kind == .module or
+                        closed_kind == .static_block or closed_kind == .class_field_initializer)
+                    {
+                        if (fsp > 0) {
+                            fsp -= 1;
+                            cfg_alive = fn_alive_stack[fsp];
+                        } else {
+                            cfg_alive = true;
+                        }
+                        const closed_node = node_stack[sp];
+                        if (do_cfg) try cpb.exitCodePath(closed_node);
+                    }
+                }
+            },
+            .terminator => {
+                // Mark this node as alive (the return/throw itself is reachable
+                // if cfg_alive was true coming in), then set cfg_alive = false
+                // for everything that follows in this basic block.
+                const ni = e.node;
+                if (ni < node_reachable.len and !cfg_alive) node_reachable[ni] = 0;
+                cfg_alive = false;
+
+                // Drive CodePathBuilder state.  aux: 0=return, 1=throw, 2=break, 3=continue.
+                const term_node: NodeIndex = @fromBackingInt(@intCast(e.node));
+                const term_i = @backingInt(term_node);
+                switch (e.aux) {
+                    0 => if (do_cfg) {
+                        const has_arg = term_i < node_tags.len and node_datas[term_i].lhs != .none;
+                        try cpb.makeReturn(term_node, has_arg);
+                    },
+                    1 => if (do_cfg) try cpb.makeThrow(term_node),
+                    2 => if (term_i < node_tags.len and node_tags[term_i] == .break_label) blk: {
+                        const lbl_n = node_datas[term_i].lhs;
+                        const lbl = ast.nodeName(lbl_n);
+                        if (do_cfg) try cpb.makeBreakLabeled(lbl, term_node);
+                        break :blk;
+                    } else if (do_cfg) try cpb.makeBreak(term_node),
+                    3 => if (term_i < node_tags.len and node_tags[term_i] == .continue_label) blk: {
+                        const lbl_n = node_datas[term_i].lhs;
+                        const lbl = ast.nodeName(lbl_n);
+                        if (do_cfg) try cpb.makeContinueLabeled(lbl, term_node);
+                        break :blk;
+                    } else if (do_cfg) try cpb.makeContinue(term_node),
+                    else => if (do_cfg) try cpb.makeUnreachable(term_node),
+                }
+            },
+            .branch_open => {
+                // Save the pre-branch alive state.
+                if (bsp == branch_save.len) {
+                    const new_cap = branch_save.len * 2;
+                    branch_save = try sa.realloc(branch_save, new_cap);
+                    branch_cons = try sa.realloc(branch_cons, new_cap);
+                }
+                branch_save[bsp] = cfg_alive;
+                branch_cons[bsp] = cfg_alive; // placeholder; updated on branch_else/close
+                bsp += 1;
+                // Entering the consequent: alive state carries in.
+            },
+            .branch_else => {
+                // End of consequent: snapshot its alive state, reset to pre-branch
+                // alive to process the alternate.
+                if (bsp > 0) {
+                    branch_cons[bsp - 1] = cfg_alive;
+                    cfg_alive = branch_save[bsp - 1];
+                }
+            },
+            .branch_close => {
+                // Merge: alive = consequent_alive OR alternate_alive.  If there
+                // was no branch_else (no alternate), the outer path is still
+                // alive because the branch might not have been taken.
+                if (bsp > 0) {
+                    bsp -= 1;
+                    const save = branch_save[bsp];
+                    const cons = branch_cons[bsp];
+                    const alt = cfg_alive;
+                    // If cons was never updated (no branch_else seen), cons == save.
+                    // In that case the "no alternate" path means alive = save.
+                    if (cons == save and alt == save) {
+                        cfg_alive = save;
+                    } else {
+                        cfg_alive = cons or alt;
+                    }
+                }
+            },
+            .declare => {
+                if (sp == 0) continue;
+                // CFG-side concern: dead-path declare marks node unreachable.
+                if (do_cfg and !cfg_alive and e.node < node_reachable.len) node_reachable[e.node] = 0;
+                // Defensive: an error-recovered parse can emit a declare whose node
+                // index was never created (out of range) — skip symbol creation
+                // rather than indexing past the node array in nodeName below. The
+                // linter's parallel path runs sem even when tree.errors.len > 0, so
+                // sem must be robust to broken ASTs (mirrors the .loop_open guard).
+                if (e.node >= ast.nodes.len) continue;
+                const kind: BindingKind = @fromBackingInt(@intCast(e.aux));
+                // var hoists to the nearest enclosing var-scope (function /
+                // global / module / static_block / class_field_init).  let /
+                // const / class / params stay in the current lexical scope.
+                //
+                // function_decl is more subtle: per ES6 in strict mode,
+                // function-in-block is block-scoped (not hoisted out).  In
+                // sloppy mode, Annex B B.3.2.1 hoists for if/labeled positions
+                // (which the parser flags as `function_decl_annex_b`) but ALSO
+                // applies to plain blocks via the legacy "FunctionDeclaration
+                // in Block" semantics — that case isn't covered here today.
+                // For the strict cases that matter (modules, class static
+                // blocks, "use strict" functions), treat function_decl as
+                // staying in its current scope; only function_decl_annex_b
+                // hoists.
+                const target_depth: u32 = blk: {
+                    if (kind == .@"var" or kind == .function_decl_annex_b) {
+                        var j: i32 = @as(i32, @intCast(sp)) - 1;
+                        while (j >= 0) : (j -= 1) {
+                            const sk = kind_stack[@intCast(j)];
+                            switch (sk) {
+                                .global, .module, .function, .static_block, .class_field_initializer, .arrow_function, .ts_namespace => break :blk @intCast(j),
+                                else => {},
                             }
                         }
-                        undo_stacks[sp].clearRetainingCapacity();
                     }
-                }
-                const closed_kind = kind_stack[sp];
-                if (closed_kind == .function or closed_kind == .arrow_function or
-                    closed_kind == .global or closed_kind == .module or
-                    closed_kind == .static_block or closed_kind == .class_field_initializer)
-                {
-                    if (fsp > 0) {
-                        fsp -= 1;
-                        cfg_alive = fn_alive_stack[fsp];
+                    // function_decl placed DIRECTLY in a var-scope (function
+                    // body, static block, etc.) still belongs to that scope —
+                    // current scope IS the var-scope.  Function in a block
+                    // stays in the block.
+                    break :blk sp - 1;
+                };
+                const scope_id = stack[target_depth];
+                // Name byte-range is precomputed per node (handles the `ts_enum_decl`
+                // case where the name lives in EnumData, not main_token).
+                const name = ast.nodeName(@fromBackingInt(@intCast(e.node)));
+                const name_hash = std.hash.Wyhash.hash(0, name);
+                const flags = symbol_mod.flagsFromBindingKind(kind);
+                const decl_node: NodeIndex = @fromBackingInt(@intCast(e.node));
+                const sym_id = try symbols.addSymbol(name, flags, kind, scope_id, decl_node);
+                // Default canonical = self.  Below we overwrite to the first sibling
+                // for var/function_decl redeclarations.
+                try sym_to_canonical.append(sa, sym_id);
+                // hoist_map is consulted by the retry pass at end-of-resolve to
+                // patch up forward-references (refs that fired before their
+                // binding was visible in the live scope_map).  Two flavours:
+                //
+                //   • var / function_decl: keyed by (name_hash, var-scope id) —
+                //     the retry walks var-scope ancestors. Sibling redeclarations
+                //     route to the first sym (canonical-by-source-order).
+                //   • let / const / class / etc.: keyed by (name_hash, lexical
+                //     scope id) — the retry's lexical walk handles the
+                //     "closure captures a let declared later in source" case.
+                //     E.g. `let x; const cb = () => { x = 1; };` where the
+                //     callback's body fires its `.reference` event before the
+                //     `let x` declare event in the parent scope.
+                const hk = name_hash ^ (@as(u64, scope_id.toInt()) *% 0x9e3779b97f4a7c15);
+                if (kind == .@"var" or kind == .function_decl) {
+                    const ghop = try hoist_map.getOrPut(sa, hk);
+                    if (!ghop.found_existing) {
+                        ghop.value_ptr.* = sym_id;
                     } else {
-                        cfg_alive = true;
+                        // Sibling redeclaration — route refs to the first one.
+                        sym_to_canonical.items[sym_id.toInt()] = ghop.value_ptr.*;
                     }
-                    const closed_node = node_stack[sp];
-                    if (do_cfg) try cpb.exitCodePath(closed_node);
-                }
-            }
-        },
-        .terminator => {
-            // Mark this node as alive (the return/throw itself is reachable
-            // if cfg_alive was true coming in), then set cfg_alive = false
-            // for everything that follows in this basic block.
-            const ni = e.node;
-            if (ni < node_reachable.len and !cfg_alive) node_reachable[ni] = 0;
-            cfg_alive = false;
-
-            // Drive CodePathBuilder state.  aux: 0=return, 1=throw, 2=break, 3=continue.
-            const term_node: NodeIndex = @enumFromInt(e.node);
-            const term_i = @intFromEnum(term_node);
-            switch (e.aux) {
-                0 => if (do_cfg) {
-                    const has_arg = term_i < node_tags.len and node_datas[term_i].lhs != .none;
-                    try cpb.makeReturn(term_node, has_arg);
-                },
-                1 => if (do_cfg) try cpb.makeThrow(term_node),
-                2 => if (term_i < node_tags.len and node_tags[term_i] == .break_label) blk: {
-                    const lbl_n = node_datas[term_i].lhs;
-                    const lbl = ast.nodeName(lbl_n);
-                    if (do_cfg) try cpb.makeBreakLabeled(lbl, term_node);
-                    break :blk;
-                } else if (do_cfg) try cpb.makeBreak(term_node),
-                3 => if (term_i < node_tags.len and node_tags[term_i] == .continue_label) blk: {
-                    const lbl_n = node_datas[term_i].lhs;
-                    const lbl = ast.nodeName(lbl_n);
-                    if (do_cfg) try cpb.makeContinueLabeled(lbl, term_node);
-                    break :blk;
-                } else if (do_cfg) try cpb.makeContinue(term_node),
-                else => if (do_cfg) try cpb.makeUnreachable(term_node),
-            }
-        },
-        .branch_open => {
-            // Save the pre-branch alive state.
-            if (bsp == branch_save.len) {
-                const new_cap = branch_save.len * 2;
-                branch_save = try sa.realloc(branch_save, new_cap);
-                branch_cons = try sa.realloc(branch_cons, new_cap);
-            }
-            branch_save[bsp] = cfg_alive;
-            branch_cons[bsp] = cfg_alive; // placeholder; updated on branch_else/close
-            bsp += 1;
-            // Entering the consequent: alive state carries in.
-        },
-        .branch_else => {
-            // End of consequent: snapshot its alive state, reset to pre-branch
-            // alive to process the alternate.
-            if (bsp > 0) {
-                branch_cons[bsp - 1] = cfg_alive;
-                cfg_alive = branch_save[bsp - 1];
-            }
-        },
-        .branch_close => {
-            // Merge: alive = consequent_alive OR alternate_alive.  If there
-            // was no branch_else (no alternate), the outer path is still
-            // alive because the branch might not have been taken.
-            if (bsp > 0) {
-                bsp -= 1;
-                const save = branch_save[bsp];
-                const cons = branch_cons[bsp];
-                const alt = cfg_alive;
-                // If cons was never updated (no branch_else seen), cons == save.
-                // In that case the "no alternate" path means alive = save.
-                if (cons == save and alt == save) {
-                    cfg_alive = save;
                 } else {
-                    cfg_alive = cons or alt;
+                    // First-write wins for non-redeclarable decls — preserves
+                    // the canonical-by-source-order property for downstream
+                    // resolution. Subsequent same-name decls in the same scope
+                    // are duplicate-decl errors (the parser handles those
+                    // separately) and shouldn't shadow the original entry.
+                    const ghop = try hoist_map.getOrPut(sa, hk);
+                    if (!ghop.found_existing) ghop.value_ptr.* = sym_id;
                 }
-            }
-        },
-        .declare => {
-            if (sp == 0) continue;
-            // CFG-side concern: dead-path declare marks node unreachable.
-            if (do_cfg and !cfg_alive and e.node < node_reachable.len) node_reachable[e.node] = 0;
-            // Defensive: an error-recovered parse can emit a declare whose node
-            // index was never created (out of range) — skip symbol creation
-            // rather than indexing past the node array in nodeName below. The
-            // linter's parallel path runs sem even when tree.errors.len > 0, so
-            // sem must be robust to broken ASTs (mirrors the .loop_open guard).
-            if (e.node >= ast.nodes.len) continue;
-            const kind: BindingKind = @enumFromInt(e.aux);
-            // var hoists to the nearest enclosing var-scope (function /
-            // global / module / static_block / class_field_init).  let /
-            // const / class / params stay in the current lexical scope.
-            //
-            // function_decl is more subtle: per ES6 in strict mode,
-            // function-in-block is block-scoped (not hoisted out).  In
-            // sloppy mode, Annex B B.3.2.1 hoists for if/labeled positions
-            // (which the parser flags as `function_decl_annex_b`) but ALSO
-            // applies to plain blocks via the legacy "FunctionDeclaration
-            // in Block" semantics — that case isn't covered here today.
-            // For the strict cases that matter (modules, class static
-            // blocks, "use strict" functions), treat function_decl as
-            // staying in its current scope; only function_decl_annex_b
-            // hoists.
-            const target_depth: u32 = blk: {
-                if (kind == .@"var" or kind == .function_decl_annex_b) {
-                    var j: i32 = @as(i32, @intCast(sp)) - 1;
-                    while (j >= 0) : (j -= 1) {
-                        const sk = kind_stack[@intCast(j)];
-                        switch (sk) {
-                            .global, .module, .function, .static_block, .class_field_initializer, .arrow_function, .ts_namespace => break :blk @intCast(j),
-                            else => {},
-                        }
-                    }
+                const gop = try scope_map.getOrPut(sa, name_hash);
+                const prev: ?SymbolId = if (gop.found_existing) gop.value_ptr.* else null;
+                try undo_stacks[target_depth].append(sa, .{ .name_hash = name_hash, .sym_id = sym_id, .prev = prev });
+                gop.value_ptr.* = sym_id;
+                ref_cache[name_hash & 511] = .{ .hash = name_hash, .sym = sym_id };
+                // Track running per-scope count — used by downstream code that
+                // expects `bindings_count` to be populated (see semantic.zig).
+                scopes.list.items(.bindings_count)[scope_id.toInt()] += 1;
+            },
+            .reference => {
+                const scope_id: ScopeId = if (sp == 0)
+                    ScopeId.fromInt(0) // orphan reference — assign to root
+                else
+                    stack[sp - 1];
+                const ref_kind: ReferenceKind = @fromBackingInt(@intCast(e.aux));
+                const ref_node: NodeIndex = @fromBackingInt(@intCast(e.node));
+                const ref_id = try references.addReference(ref_kind, ref_node, scope_id, .none);
+                if (do_cfg) {
+                    references.list.items(.seg_id)[ref_id.toInt()] = cpb.currentSegId();
+                    if (!cfg_alive and e.node < node_reachable.len) node_reachable[e.node] = 0;
                 }
-                // function_decl placed DIRECTLY in a var-scope (function
-                // body, static block, etc.) still belongs to that scope —
-                // current scope IS the var-scope.  Function in a block
-                // stays in the block.
-                break :blk sp - 1;
-            };
-            const scope_id = stack[target_depth];
-            // Name byte-range is precomputed per node (handles the `ts_enum_decl`
-            // case where the name lives in EnumData, not main_token).
-            const name = ast.nodeName(@enumFromInt(e.node));
-            const name_hash = std.hash.Wyhash.hash(0, name);
-            const flags = symbol_mod.flagsFromBindingKind(kind);
-            const decl_node: NodeIndex = @enumFromInt(e.node);
-            const sym_id = try symbols.addSymbol(name, flags, kind, scope_id, decl_node);
-            // Default canonical = self.  Below we overwrite to the first sibling
-            // for var/function_decl redeclarations.
-            try sym_to_canonical.append(sa, sym_id);
-            // hoist_map is consulted by the retry pass at end-of-resolve to
-            // patch up forward-references (refs that fired before their
-            // binding was visible in the live scope_map).  Two flavours:
-            //
-            //   • var / function_decl: keyed by (name_hash, var-scope id) —
-            //     the retry walks var-scope ancestors. Sibling redeclarations
-            //     route to the first sym (canonical-by-source-order).
-            //   • let / const / class / etc.: keyed by (name_hash, lexical
-            //     scope id) — the retry's lexical walk handles the
-            //     "closure captures a let declared later in source" case.
-            //     E.g. `let x; const cb = () => { x = 1; };` where the
-            //     callback's body fires its `.reference` event before the
-            //     `let x` declare event in the parent scope.
-            const hk = name_hash ^ (@as(u64, scope_id.toInt()) *% 0x9e3779b97f4a7c15);
-            if (kind == .@"var" or kind == .function_decl) {
-                const ghop = try hoist_map.getOrPut(sa, hk);
-                if (!ghop.found_existing) {
-                    ghop.value_ptr.* = sym_id;
+
+                if (skip_resolve) continue;
+                // Defensive: error-recovered ref node may be out of range — leave the
+                // reference unresolved rather than indexing past the node array.
+                if (e.node >= ast.nodes.len) continue;
+                const name_hash = std.hash.Wyhash.hash(0, ast.nodeName(@fromBackingInt(@intCast(e.node))));
+
+                // O(1) resolve via the scope_map (name_hash → sym_id for all visible names).
+                if (sp == 0) {
+                    try unresolved_refs.append(sa, .{ .ref_id = ref_id, .name_hash = name_hash });
+                    continue;
+                }
+                const cache_slot = &ref_cache[name_hash & 511];
+                const sym_id: ?SymbolId = if (cache_slot.hash == name_hash) blk: {
+                    // Cache hit — sym may be .none (known-unresolved in current scope).
+                    break :blk if (cache_slot.sym != .none) cache_slot.sym else null;
+                } else blk: {
+                    // Cache miss — probe scope_map and populate cache.
+                    const result = scope_map.get(name_hash);
+                    cache_slot.* = .{ .hash = name_hash, .sym = result orelse .none };
+                    break :blk result;
+                };
+                if (sym_id) |sid| {
+                    const csid = sym_to_canonical.items[sid.toInt()];
+                    references.resolve(ref_id, csid);
+                    if (ref_kind.isRead()) symbols.markRead(csid);
+                    if (ref_kind.isWrite() and ref_kind != .write_init) symbols.markWritten(csid);
+                    if (ref_kind == .type_of) symbols.markTypeOf(csid);
                 } else {
-                    // Sibling redeclaration — route refs to the first one.
-                    sym_to_canonical.items[sym_id.toInt()] = ghop.value_ptr.*;
+                    // Unresolved → retry pass handles forward refs (hoisted var/function).
+                    try unresolved_refs.append(sa, .{ .ref_id = ref_id, .name_hash = name_hash });
                 }
-            } else {
-                // First-write wins for non-redeclarable decls — preserves
-                // the canonical-by-source-order property for downstream
-                // resolution. Subsequent same-name decls in the same scope
-                // are duplicate-decl errors (the parser handles those
-                // separately) and shouldn't shadow the original entry.
-                const ghop = try hoist_map.getOrPut(sa, hk);
-                if (!ghop.found_existing) ghop.value_ptr.* = sym_id;
-            }
-            const gop = try scope_map.getOrPut(sa, name_hash);
-            const prev: ?SymbolId = if (gop.found_existing) gop.value_ptr.* else null;
-            try undo_stacks[target_depth].append(sa, .{ .name_hash = name_hash, .sym_id = sym_id, .prev = prev });
-            gop.value_ptr.* = sym_id;
-            ref_cache[name_hash & 511] = .{ .hash = name_hash, .sym = sym_id };
-            // Track running per-scope count — used by downstream code that
-            // expects `bindings_count` to be populated (see semantic.zig).
-            scopes.list.items(.bindings_count)[scope_id.toInt()] += 1;
-        },
-        .reference => {
-            const scope_id: ScopeId = if (sp == 0)
-                ScopeId.fromInt(0) // orphan reference — assign to root
-            else
-                stack[sp - 1];
-            const ref_kind: ReferenceKind = @enumFromInt(e.aux);
-            const ref_node: NodeIndex = @enumFromInt(e.node);
-            const ref_id = try references.addReference(ref_kind, ref_node, scope_id, .none);
-            if (do_cfg) {
-                references.list.items(.seg_id)[ref_id.toInt()] = cpb.currentSegId();
-                if (!cfg_alive and e.node < node_reachable.len) node_reachable[e.node] = 0;
-            }
+            },
 
-            if (skip_resolve) continue;
-            // Defensive: error-recovered ref node may be out of range — leave the
-            // reference unresolved rather than indexing past the node array.
-            if (e.node >= ast.nodes.len) continue;
-            const name_hash = std.hash.Wyhash.hash(0, ast.nodeName(@enumFromInt(e.node)));
+            // ── If statement CodePath events ─────────────────────────
+            // cfg_alive logic merged here (branch_open/else/close no longer
+            // emitted for if-statements; branch_* still fired by loops/try).
+            .if_open => {
+                if (bsp == branch_save.len) {
+                    const new_cap = branch_save.len * 2;
+                    branch_save = try sa.realloc(branch_save, new_cap);
+                    branch_cons = try sa.realloc(branch_cons, new_cap);
+                }
+                branch_save[bsp] = cfg_alive;
+                branch_cons[bsp] = cfg_alive;
+                bsp += 1;
+                if (do_cfg) try cpb.pushChoiceContext(.test_kind, false);
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeIfConsequent(n);
+            },
+            .if_alt => {
+                if (bsp > 0) {
+                    branch_cons[bsp - 1] = cfg_alive;
+                    cfg_alive = branch_save[bsp - 1];
+                }
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeIfAlternate(n);
+            },
+            .if_close => {
+                if (bsp > 0) {
+                    bsp -= 1;
+                    const save = branch_save[bsp];
+                    const cons = branch_cons[bsp];
+                    const alt = cfg_alive;
+                    cfg_alive = if (cons == save and alt == save) save else cons or alt;
+                }
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.popChoiceContext(n);
+            },
 
-            // O(1) resolve via the scope_map (name_hash → sym_id for all visible names).
-            if (sp == 0) {
-                try unresolved_refs.append(sa, .{ .ref_id = ref_id, .name_hash = name_hash });
-                continue;
-            }
-            const cache_slot = &ref_cache[name_hash & 511];
-            const sym_id: ?SymbolId = if (cache_slot.hash == name_hash) blk: {
-                // Cache hit — sym may be .none (known-unresolved in current scope).
-                break :blk if (cache_slot.sym != .none) cache_slot.sym else null;
-            } else blk: {
-                // Cache miss — probe scope_map and populate cache.
-                const result = scope_map.get(name_hash);
-                cache_slot.* = .{ .hash = name_hash, .sym = result orelse .none };
-                break :blk result;
-            };
-            if (sym_id) |sid| {
-                const csid = sym_to_canonical.items[sid.toInt()];
-                references.resolve(ref_id, csid);
-                if (ref_kind.isRead()) symbols.markRead(csid);
-                if (ref_kind.isWrite() and ref_kind != .write_init) symbols.markWritten(csid);
-                if (ref_kind == .type_of) symbols.markTypeOf(csid);
-            } else {
-                // Unresolved → retry pass handles forward refs (hoisted var/function).
-                try unresolved_refs.append(sa, .{ .ref_id = ref_id, .name_hash = name_hash });
-            }
-        },
-
-        // ── If statement CodePath events ─────────────────────────
-        // cfg_alive logic merged here (branch_open/else/close no longer
-        // emitted for if-statements; branch_* still fired by loops/try).
-        .if_open => {
-            if (bsp == branch_save.len) {
-                const new_cap = branch_save.len * 2;
-                branch_save = try sa.realloc(branch_save, new_cap);
-                branch_cons = try sa.realloc(branch_cons, new_cap);
-            }
-            branch_save[bsp] = cfg_alive;
-            branch_cons[bsp] = cfg_alive;
-            bsp += 1;
-            if (do_cfg) try cpb.pushChoiceContext(.test_kind, false);
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeIfConsequent(n);
-        },
-        .if_alt => {
-            if (bsp > 0) {
-                branch_cons[bsp - 1] = cfg_alive;
-                cfg_alive = branch_save[bsp - 1];
-            }
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeIfAlternate(n);
-        },
-        .if_close => {
-            if (bsp > 0) {
-                bsp -= 1;
-                const save = branch_save[bsp];
-                const cons = branch_cons[bsp];
-                const alt = cfg_alive;
-                cfg_alive = if (cons == save and alt == save) save else cons or alt;
-            }
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.popChoiceContext(n);
-        },
-
-        // ── Loop CodePath events ─────────────────────────────────
-        .loop_open => {
-            const node_raw = e.node;
-            // Defensive: skip CFG/loop processing if node is unpatched (still .none)
-            // or out-of-range — happens when the parser hits a recoverable error
-            // mid-loop (e.g. `for (using x of arr) {}` — `using` not yet handled)
-            // and unwinds before patching the loop_open event.  Without this
-            // guard, loopingTargetNode below would index ast.nodes with maxInt(u32)
-            // and panic.  Note: the linter's parallel path calls sem unconditionally
-            // even when tree.errors.len > 0, so sem must be robust to broken ASTs.
-            if (node_raw >= ast.nodes.len) {
+            // ── Loop CodePath events ─────────────────────────────────
+            .loop_open => {
+                const node_raw = e.node;
+                // Defensive: skip CFG/loop processing if node is unpatched (still .none)
+                // or out-of-range — happens when the parser hits a recoverable error
+                // mid-loop (e.g. `for (using x of arr) {}` — `using` not yet handled)
+                // and unwinds before patching the loop_open event.  Without this
+                // guard, loopingTargetNode below would index ast.nodes with maxInt(u32)
+                // and panic.  Note: the linter's parallel path calls sem unconditionally
+                // even when tree.errors.len > 0, so sem must be robust to broken ASTs.
+                if (node_raw >= ast.nodes.len) {
+                    pending_label = "";
+                    continue;
+                }
+                if (!cfg_alive and node_raw < node_reachable.len) node_reachable[node_raw] = 0;
+                const loop_type: code_path_mod.LoopType = switch (e.aux) {
+                    0 => .while_stmt,
+                    1 => .do_while_stmt,
+                    2 => .for_stmt,
+                    3 => .for_in_stmt,
+                    else => .for_of_stmt,
+                };
+                const n: NodeIndex = @fromBackingInt(@intCast(node_raw));
+                const target = loopingTargetNode(ast, n, loop_type);
+                // has_skip_path: false for do-while (always executes once), for(;;) /
+                // for(init;;update) (no condition), and while(true) (condition is always truthy).
+                const has_skip_path: bool = switch (loop_type) {
+                    .do_while_stmt => false,
+                    .for_stmt => blk: {
+                        const fd = ast.extraData(ast_mod.ForData, @backingInt(node_datas[@backingInt(n)].lhs));
+                        break :blk fd.condition != .none;
+                    },
+                    .while_stmt => blk: {
+                        const cond = node_datas[@backingInt(n)].lhs;
+                        if (cond == .none) break :blk false;
+                        if (node_tags[@backingInt(cond)] != .boolean_literal) break :blk true;
+                        // while(true): condition is always truthy — no skip path
+                        break :blk !std.mem.eql(u8, ast.nodeName(cond), "true");
+                    },
+                    else => true, // for-in, for-of always have a skip path
+                };
+                const loop_label: ?[]const u8 = if (pending_label.len > 0) pending_label else null;
                 pending_label = "";
-                continue;
-            }
-            if (!cfg_alive and node_raw < node_reachable.len) node_reachable[node_raw] = 0;
-            const loop_type: code_path_mod.LoopType = switch (e.aux) {
-                0 => .while_stmt,
-                1 => .do_while_stmt,
-                2 => .for_stmt,
-                3 => .for_in_stmt,
-                else => .for_of_stmt,
-            };
-            const n: NodeIndex = @enumFromInt(node_raw);
-            const target = loopingTargetNode(ast, n, loop_type);
-            // has_skip_path: false for do-while (always executes once), for(;;) /
-            // for(init;;update) (no condition), and while(true) (condition is always truthy).
-            const has_skip_path: bool = switch (loop_type) {
-                .do_while_stmt => false,
-                .for_stmt => blk: {
-                    const fd = ast.extraData(ast_mod.ForData, @intFromEnum(node_datas[@intFromEnum(n)].lhs));
-                    break :blk fd.condition != .none;
-                },
-                .while_stmt => blk: {
-                    const cond = node_datas[@intFromEnum(n)].lhs;
-                    if (cond == .none) break :blk false;
-                    if (node_tags[@intFromEnum(cond)] != .boolean_literal) break :blk true;
-                    // while(true): condition is always truthy — no skip path
-                    break :blk !std.mem.eql(u8, ast.nodeName(cond), "true");
-                },
-                else => true, // for-in, for-of always have a skip path
-            };
-            const loop_label: ?[]const u8 = if (pending_label.len > 0) pending_label else null;
-            pending_label = "";
-            if (do_cfg) try cpb.pushLoopContext(loop_type, loop_label, n, target, has_skip_path);
-        },
-        .loop_test_end => if (do_cfg) cpb.setLoopContinueDest(),
-        .loop_body_end => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeLoopBackEdge(n);
-        },
-        .loop_close => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.popLoopContext(n);
-        },
+                if (do_cfg) try cpb.pushLoopContext(loop_type, loop_label, n, target, has_skip_path);
+            },
+            .loop_test_end => if (do_cfg) cpb.setLoopContinueDest(),
+            .loop_body_end => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeLoopBackEdge(n);
+            },
+            .loop_close => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.popLoopContext(n);
+            },
 
-        // ── Try/catch/finally CodePath events ────────────────────
-        .try_open => {
-            const has_finalizer = e.aux == 1;
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.pushTryContext(has_finalizer, n);
-        },
-        .try_body_end => {},
-        .try_catch_start => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeCatchBlock(n);
-        },
-        .try_catch_end => {},
-        .try_finally_start => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeFinallyBlock(n);
-        },
-        .try_close => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.popTryContext(n);
-        },
+            // ── Try/catch/finally CodePath events ────────────────────
+            .try_open => {
+                const has_finalizer = e.aux == 1;
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.pushTryContext(has_finalizer, n);
+            },
+            .try_body_end => {},
+            .try_catch_start => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeCatchBlock(n);
+            },
+            .try_catch_end => {},
+            .try_finally_start => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeFinallyBlock(n);
+            },
+            .try_close => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.popTryContext(n);
+            },
 
-        // ── Switch CodePath events ───────────────────────────────
-        .switch_open => if (do_cfg) try cpb.pushSwitchContext(e.aux == 1, null),
-        .switch_case_start => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeSwitchCaseBody(e.aux == 1, n);
-        },
-        .switch_case_end => {},
-        .switch_close => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.popSwitchContext(n);
-        },
+            // ── Switch CodePath events ───────────────────────────────
+            .switch_open => if (do_cfg) try cpb.pushSwitchContext(e.aux == 1, null),
+            .switch_case_start => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeSwitchCaseBody(e.aux == 1, n);
+            },
+            .switch_case_end => {},
+            .switch_close => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.popSwitchContext(n);
+            },
 
-        // ── Logical/conditional short-circuit CodePath events ────
-        .logical_open => {
-            const ck: code_path_mod.ChoiceKind = switch (e.aux) {
-                0 => .logical_and,
-                1 => .logical_or,
-                else => .nullish,
-            };
-            if (do_cfg) try cpb.pushChoiceContext(ck, true);
-        },
-        .logical_right => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeLogicalRight(n);
-        },
-        .logical_close => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.popChoiceContext(n);
-        },
-        .cond_open => {
-            if (do_cfg) try cpb.pushChoiceContext(.test_kind, true);
-        },
-        .cond_fork => {
-            // n = condition node.  Fork at condition.exit so the outer-ternary fork
-            // event precedes any nested-ternary events, matching DFS playback order.
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeConsequent(n);
-        },
-        .cond_alt => {
-            // n = consequent node.  Transition to the false-fork at consequent.exit.
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeConditionalAlternate(n);
-        },
-        .cond_close => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.popChoiceContext(n);
-        },
+            // ── Logical/conditional short-circuit CodePath events ────
+            .logical_open => {
+                const ck: code_path_mod.ChoiceKind = switch (e.aux) {
+                    0 => .logical_and,
+                    1 => .logical_or,
+                    else => .nullish,
+                };
+                if (do_cfg) try cpb.pushChoiceContext(ck, true);
+            },
+            .logical_right => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeLogicalRight(n);
+            },
+            .logical_close => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.popChoiceContext(n);
+            },
+            .cond_open => {
+                if (do_cfg) try cpb.pushChoiceContext(.test_kind, true);
+            },
+            .cond_fork => {
+                // n = condition node.  Fork at condition.exit so the outer-ternary fork
+                // event precedes any nested-ternary events, matching DFS playback order.
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeConsequent(n);
+            },
+            .cond_alt => {
+                // n = consequent node.  Transition to the false-fork at consequent.exit.
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeConditionalAlternate(n);
+            },
+            .cond_close => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.popChoiceContext(n);
+            },
 
-        // ── Labeled statements (break/continue targets) ─────────
-        .label_open => {
-            if (e.aux == 1) { // loop label — extract text for upcoming loop_open
-                // Defensive: out-of-range node on error-recovered input → no label.
-                pending_label = if (e.node >= ast.nodes.len) "" else ast.nodeName(@enumFromInt(e.node));
-            } else if (do_cfg) { // non-loop label — break target for `break <label>`
-                const lbl = if (e.node >= ast.nodes.len) "" else ast.nodeName(@enumFromInt(e.node));
-                try cpb.pushLabelBreakContext(lbl);
-            }
-        },
-        .label_close => {
-            pending_label = ""; // consumed or no loop found — clear either way
-            if (e.aux == 0 and do_cfg) try cpb.popLabelBreakContext(@enumFromInt(e.node));
-        },
-        .throwable => {
-            const n: NodeIndex = @enumFromInt(e.node);
-            if (do_cfg) try cpb.makeFirstThrowablePathInTryBlock(n);
-        },
-        .nop => {},
+            // ── Labeled statements (break/continue targets) ─────────
+            .label_open => {
+                if (e.aux == 1) { // loop label — extract text for upcoming loop_open
+                    // Defensive: out-of-range node on error-recovered input → no label.
+                    pending_label = if (e.node >= ast.nodes.len) "" else ast.nodeName(@fromBackingInt(@intCast(e.node)));
+                } else if (do_cfg) { // non-loop label — break target for `break <label>`
+                    const lbl = if (e.node >= ast.nodes.len) "" else ast.nodeName(@fromBackingInt(@intCast(e.node)));
+                    try cpb.pushLabelBreakContext(lbl);
+                }
+            },
+            .label_close => {
+                pending_label = ""; // consumed or no loop found — clear either way
+                if (e.aux == 0 and do_cfg) try cpb.popLabelBreakContext(@fromBackingInt(@intCast(e.node)));
+            },
+            .throwable => {
+                const n: NodeIndex = @fromBackingInt(@intCast(e.node));
+                if (do_cfg) try cpb.makeFirstThrowablePathInTryBlock(n);
+            },
+            .nop => {},
         }
     }
 
@@ -886,8 +891,12 @@ fn resolveFullImpl(
 
         // Build a hash → sym_id map for O(1) lookup during the ref scan.
         const NameHashCtx2 = struct {
-            pub fn hash(_: @This(), k: u64) u64 { return k; }
-            pub fn eql(_: @This(), a: u64, b: u64) bool { return a == b; }
+            pub fn hash(_: @This(), k: u64) u64 {
+                return k;
+            }
+            pub fn eql(_: @This(), a: u64, b: u64) bool {
+                return a == b;
+            }
         };
         var global_lookup = std.HashMapUnmanaged(u64, symbol_mod.SymbolId, NameHashCtx2, 80){};
         // Capacity must cover ES builtins + user-configured globals
@@ -896,7 +905,9 @@ fn resolveFullImpl(
         const approx_globals: u32 = blk: {
             var n: u32 = 64; // baseline for builtins
             var counter = std.mem.splitScalar(u8, opts.globals, 0);
-            while (counter.next()) |s| { if (s.len > 0) n += 1; }
+            while (counter.next()) |s| {
+                if (s.len > 0) n += 1;
+            }
             break :blk n;
         };
         try global_lookup.ensureTotalCapacity(sa, @max(512, approx_globals * 2));
@@ -980,7 +991,7 @@ fn resolveFullImpl(
 fn buildRefRanges(
     symbols: *SymbolTable,
     references: *ReferenceTable,
-    sa: std.mem.Allocator,   // scope_arena — temp arrays freed in bulk
+    sa: std.mem.Allocator, // scope_arena — temp arrays freed in bulk
     allocator: std.mem.Allocator, // outer allocator — ref_by_sym persists
 ) ![]ReferenceId {
     const sym_count: u32 = @intCast(symbols.count());
@@ -1004,7 +1015,7 @@ fn buildRefRanges(
     var acc: u32 = 0;
     for (0..sym_count) |i| {
         starts[i] = acc;
-        symbols.setRefRange(@enumFromInt(i), .{ .start = acc, .end = acc + counts[i] });
+        symbols.setRefRange(@fromBackingInt(@intCast(i)), .{ .start = acc, .end = acc + counts[i] });
         acc += counts[i];
     }
     starts[sym_count] = acc;
@@ -1027,7 +1038,7 @@ fn buildScopeBindings(
     symbols: *SymbolTable,
     allocator: std.mem.Allocator,
 ) !void {
-    const sym_count: u32   = @intCast(symbols.count());
+    const sym_count: u32 = @intCast(symbols.count());
     const scope_count: u32 = @intCast(scopes.len());
     if (sym_count == 0) return;
 
@@ -1046,7 +1057,7 @@ fn buildScopeBindings(
     var total: u32 = 0;
     for (0..scope_count) |i| {
         starts[i] = total;
-        scopes.setBindings(@enumFromInt(i), total, counts[i]);
+        scopes.setBindings(@fromBackingInt(@intCast(i)), total, counts[i]);
         total += counts[i];
     }
 }

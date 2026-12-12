@@ -1866,6 +1866,30 @@ test "dumpAst walks a 20k-deep chain on a 1 MiB thread (#110, #112)" {
     try testing.expect(ok);
 }
 
+test "dumpChecked rejects a tree that shares a child node (#112)" {
+    // Make `a + b` point both operands at `a`; the dump then reaches `a`
+    // twice and dumpChecked must fail instead of passing quietly.
+    const src = "a + b;";
+    var lr = try Lexer.tokenize(testing.allocator, src);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parse(testing.allocator, src, lr.tokens.slice());
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    var found = false;
+    for (tags, 0..) |t, i| {
+        if (t == .add) {
+            datas[i].rhs = datas[i].lhs;
+            found = true;
+        }
+    }
+    if (!found) {
+        tree.deinit(testing.allocator);
+        return error.TestExpectedAddNode;
+    }
+    // dumpChecked frees the tree on error.
+    try testing.expectError(error.RepeatedNode, dumpChecked(tree));
+}
+
 test "ts_infer_type links its name and extends constraint as children (#108)" {
     const src = "type A<T> = T extends infer U extends string ? U : never;";
     var lr = try Lexer.tokenizeWithLanguage(testing.allocator, src, .ts);
