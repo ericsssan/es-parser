@@ -192,6 +192,13 @@ Written after the fact from the git history between v0.2.13 and v0.2.14.
 Numbers are the issues each change fixes; PR numbers are given where the
 change landed through a pull request.
 
+### Security
+
+- **Use-after-free in CFG construction (#17, PR #26, commit 24ba156).**
+  After the CFG's pool was reallocated, the builder kept a pointer into the freed
+  buffer, so crafted input could cause a use-after-free read and an
+  out-of-bounds write.
+
 ### Added
 
 - `Language.js_ts` mode for JS files with TypeScript annotations (#32, PR #46).
@@ -204,12 +211,12 @@ change landed through a pull request.
   (#19).
 - Lexer: grow the template brace-depth buffer instead of desyncing past 16
   levels (#19, PR #27).
-- Semantic: grow the resolver scope stacks dynamically and never drop a
-  `scope_open` (#18, PR #24); grow `fn_alive_stack` and the branch stacks
-  dynamically (#25).
-- CFG: rebase the aliasing predecessor slice across a pool realloc (#17,
-  PR #26); catch and post-labeled-break segments were wrongly unreachable
-  (#57, PR #67).
+- Semantic: scope, function and branch stacks past depth 256 (scopes, #18, PR #24)
+  or 64 (functions and branches, #25) dropped pushes while still popping.
+  The pops were guarded, so there was no out-of-bounds access; the result was
+  silent analysis errors, such as spurious redeclaration diagnostics.
+- CFG: catch and post-labeled-break segments were wrongly unreachable (#57,
+  PR #67).
 - `export type { X }` local specifiers emit a `type_read` reference (#33).
 - JSX emits a read reference for the factory with intrinsic elements (#34,
   PR #39), fragments (#40, PR #42), and component and member-expression
