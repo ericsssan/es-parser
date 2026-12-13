@@ -439,6 +439,11 @@ pub const Parser = struct {
     /// expression / type / JSX recursion chokepoint via `enterRecursion`.
     /// Guards against native stack overflow on pathologically nested input.
     recursion_depth: u16 = 0,
+    /// Frame address at parse entry. Debug builds only: `enterRecursion`
+    /// also refuses once the parse has used `debug_stack_budget` bytes of
+    /// stack (#103), since some Debug frames are too large for 400 levels
+    /// to fit an 8 MiB thread.
+    stack_base: usize = 0,
 
     // Context flags
     in_function: bool,
@@ -671,6 +676,7 @@ pub const Parser = struct {
         experimental_decorators: bool,
     ) !Ast {
         var p = Parser{
+            .stack_base = @frameAddress(),
             .source = source,
             .tokens = tokens,
             .tags_ptr = tokens.items(.tag).ptr,
@@ -2011,7 +2017,8 @@ pub const Parser = struct {
     /// Debug (≈13 MiB at 400) and ~10 KiB in ReleaseSafe/ReleaseFast
     /// (≈4 MiB at 400). That fits Zig's default 16 MiB main-thread and
     /// `std.Thread` stacks in every mode, and an 8 MiB host thread (e.g.
-    /// Node's main thread) in optimized builds. Real code stays far below it:
+    /// Node's main thread) in optimized builds; Debug builds also stop at
+    /// `debug_stack_budget` so they fit 8 MiB too (#103). Real code stays far below it:
     /// the deepest of ~177k files surveyed (test262, Babel and TypeScript
     /// conformance suites plus several large node_modules trees) reaches 146,
     /// a Closure-compiled unrolled MD5 (`a=(r=(i=(s=(t=…` × 64).
@@ -2023,12 +2030,27 @@ pub const Parser = struct {
     /// `error.ParseError` WITHOUT incrementing, so the (unpaired) error path
     /// never leaves the counter skewed.
     pub fn enterRecursion(self: *Parser) Error!void {
-        if (self.recursion_depth >= max_recursion_depth) {
+        if (self.recursion_depth >= max_recursion_depth or self.debugStackExhausted()) {
             self.depth_cap_hits +%= 1;
             try self.emitDiagnosticAtToken(self.tokIdx(), "maximum nesting depth ({d}) exceeded", .{max_recursion_depth});
             return error.ParseError;
         }
         self.recursion_depth += 1;
+    }
+
+    /// Stack the parse may use in Debug builds before `enterRecursion`
+    /// refuses as if at the depth cap. Debug frames are up to ~33 KiB per
+    /// level, so 400 levels can need ~13 MiB; this keeps a Debug build inside
+    /// an 8 MiB host thread with ~2 MiB left for the leaf work below the
+    /// last chokepoint (#103). Optimized builds rely on the depth cap alone.
+    pub const debug_stack_budget: usize = 6 * 1024 * 1024;
+
+    inline fn debugStackExhausted(self: *const Parser) bool {
+        if (@import("builtin").mode != .debug) return false;
+        const here = @frameAddress();
+        // Stack grows down; a zero or inverted base (e.g. targets without
+        // frame addresses) disables the check.
+        return self.stack_base > here and self.stack_base - here > debug_stack_budget;
     }
 
     /// Leave one level of recursive descent. Pairs with `enterRecursion`.
