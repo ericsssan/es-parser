@@ -8,11 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **Debug builds hit the nesting cap before overflowing an 8 MiB stack
-  (#103).** Some Debug frames (parens, TS type literals, function-type
-  params, class bodies, `for`) are large enough that 400 levels needed 9 to
-  13 MiB. In Debug, `enterRecursion` now also refuses with the same
-  `maximum nesting depth` diagnostic once the parse has used 7 MiB of stack.
+- **Debug builds fit the nesting cap in an 8 MiB stack (#103).** The
+  parser's small hot helpers (`advance`, `peek`, `addNode`, `emit*`, …) were
+  `inline fn`, which Debug inlines with fresh stack slots per copy, so
+  recursive frames reached 15 to 21 KiB (400 levels needed 9 to 13 MiB). They
+  are now inlined only in optimized builds, cutting the largest Debug frames
+  3 to 4x. As a backstop, Debug `enterRecursion` also refuses with the same
+  `maximum nesting depth` diagnostic once a parse has used 6 MiB of stack.
   Optimized builds are unchanged.
 - **`debug.dumpAst` output is bounded by the AST size (#100, #110).** Before
   #107 the dumper read `ts_type_reference`'s type-argument offset as a node
