@@ -2051,6 +2051,31 @@ test "new.target in TS parameter-property defaults is valid (#115)" {
     }
 }
 
+test "method context flags are restored after a failed parameter list (#118)" {
+    const nt_srcs = [_][]const u8{
+        "class C { m(a = ) {} } new.target;\n",
+        "class C { constructor(a = ) {} } new.target;\n",
+    };
+    for (nt_srcs) |src| {
+        var js = try parseSource(src);
+        defer js.deinit(testing.allocator);
+        try expectNewTargetError(&js, src);
+        var ts = try parseTs(src);
+        defer ts.deinit(testing.allocator);
+        try expectNewTargetError(&ts, src);
+    }
+    // A leaked in_async would make `await` a reserved word after recovery.
+    const src = "class C { async m(a = ) {} } var await = 1;\n";
+    var js = try parseSource(src);
+    defer js.deinit(testing.allocator);
+    for (js.errors) |e| {
+        if (std.mem.indexOf(u8, e.message, "await") != null) {
+            std.debug.print("unexpected await error: {s}\n", .{e.message});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "new.target in a setter parameter default is valid in JS (#115)" {
     // TS rejects any setter parameter initializer (TS1052), so JS only.
     const src = "class C { set s(a = new.target) {} }\n";

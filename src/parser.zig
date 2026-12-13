@@ -5882,12 +5882,18 @@ pub const Parser = struct {
             const method_scope_ev = try self.emitScopeOpen(.function, .none);
             const prev_nta_params = self.new_target_allowed;
             self.new_target_allowed = true;
-            const params = try self.parseFormalParameters();
-            self.new_target_allowed = prev_nta_params;
-            self.in_class_field = prev_cf_params;
-            self.in_async = prev_async_params;
-            if (is_generator_method) { self.in_generator = prev_gen_params; self.syncYieldLex(); }
-            self.in_constructor = prev_in_constructor_early;
+            // Restore via defer so error recovery after a failed parameter list
+            // does not leak method context into later code (#118).
+            const params = params_blk: {
+                defer {
+                    self.new_target_allowed = prev_nta_params;
+                    self.in_class_field = prev_cf_params;
+                    self.in_async = prev_async_params;
+                    if (is_generator_method) { self.in_generator = prev_gen_params; self.syncYieldLex(); }
+                    self.in_constructor = prev_in_constructor_early;
+                }
+                break :params_blk try self.parseFormalParameters();
+            };
 
             // Validate getter/setter parameter counts
             const param_count = params.end - params.start;
