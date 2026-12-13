@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **TS `typeof new.target` outside a function is rejected (#120).** A type
+  query such as `let x: typeof new.target;` now reports the same diagnostic
+  as `new.target` in an expression at that position.
 - **Parser context is restored after a failed parameter list (#118).** The
   `new.target`, `async`, generator, constructor and class-field flags set for
   method and function parameters are now restored with `defer`, so error
