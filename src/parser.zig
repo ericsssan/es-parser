@@ -5851,7 +5851,10 @@ pub const Parser = struct {
             self.in_class_field = false;
             // Open method's function scope before params so declares land in it.
             const method_scope_ev = try self.emitScopeOpen(.function, .none);
+            const prev_nta_params = self.new_target_allowed;
+            self.new_target_allowed = true;
             const params = try self.parseFormalParameters();
+            self.new_target_allowed = prev_nta_params;
             self.in_class_field = prev_cf_params;
             self.in_async = prev_async_params;
             if (is_generator_method) { self.in_generator = prev_gen_params; self.syncYieldLex(); }
