@@ -1969,3 +1969,77 @@ test "ts_infer_type constraint is reset when the extends is a conditional check 
     // to the conditional type, so the infer node keeps no constraint.
     try testing.expectEqual(ast.NodeIndex.none, try inferConstraint("type A<T> = T extends (infer U extends X ? A : B) ? 1 : 2;"));
 }
+
+// ── new.target placement (#115) ──────────────────────────
+
+fn expectNewTargetError(tree: *const ast.Ast, src: []const u8) !void {
+    for (tree.errors) |e| {
+        if (std.mem.indexOf(u8, e.message, "new.target") != null) return;
+    }
+    std.debug.print("missing new.target error for: {s}\n", .{src});
+    return error.TestUnexpectedResult;
+}
+
+const new_target_invalid = [_][]const u8{
+    "new.target;\n",
+    "const f = () => new.target;\n",
+    "class C { [new.target]() {} }\n",
+    "class C { static [new.target] = 1; }\n",
+    "class C extends (new.target) {}\n",
+};
+
+const new_target_valid = [_][]const u8{
+    "function f() { return new.target; }\n",
+    "function f() { return () => new.target; }\n",
+    "const f = function () { new.target; };\n",
+    "class C { constructor() { new.target; } m() { new.target; } }\n",
+    "class C { x = new.target; static { new.target; } [1] = new.target; }\n",
+    "function f() { class C { [new.target]() {} } }\n",
+    "class C { m(a = new.target) {} }\n",
+    "class C { static m(a = new.target) {} }\n",
+    "class C { constructor(a = () => new.target) {} }\n",
+    "class C { m({a = new.target}) {} }\n",
+    "class C { x = () => new.target; }\n",
+};
+
+test "new.target outside functions is an error in JS and TS (#115)" {
+    for (new_target_invalid) |src| {
+        var js = try parseSource(src);
+        defer js.deinit(testing.allocator);
+        try expectNewTargetError(&js, src);
+        var ts = try parseTs(src);
+        defer ts.deinit(testing.allocator);
+        try expectNewTargetError(&ts, src);
+    }
+}
+
+test "new.target inside functions, methods, fields and static blocks is valid in JS and TS (#115)" {
+    for (new_target_valid) |src| {
+        var js = try parseSource(src);
+        defer js.deinit(testing.allocator);
+        try expectNoErrors(&js);
+        var ts = try parseTs(src);
+        defer ts.deinit(testing.allocator);
+        try expectNoErrors(&ts);
+    }
+}
+
+test "new.target in TS parameter-property defaults is valid (#115)" {
+    const srcs = [_][]const u8{
+        "class C { constructor(public a = new.target) {} }\n",
+        "class C { constructor(private a: any = () => new.target) {} }\n",
+    };
+    for (srcs) |src| {
+        var ts = try parseTs(src);
+        defer ts.deinit(testing.allocator);
+        try expectNoErrors(&ts);
+    }
+}
+
+test "new.target in a setter parameter default is valid in JS (#115)" {
+    // TS rejects any setter parameter initializer (TS1052), so JS only.
+    const src = "class C { set s(a = new.target) {} }\n";
+    var js = try parseSource(src);
+    defer js.deinit(testing.allocator);
+    try expectNoErrors(&js);
+}
