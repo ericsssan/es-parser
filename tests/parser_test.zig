@@ -1995,6 +1995,11 @@ const new_target_valid = [_][]const u8{
     "class C { constructor() { new.target; } m() { new.target; } }\n",
     "class C { x = new.target; static { new.target; } [1] = new.target; }\n",
     "function f() { class C { [new.target]() {} } }\n",
+    "class C { m(a = new.target) {} }\n",
+    "class C { static m(a = new.target) {} }\n",
+    "class C { constructor(a = () => new.target) {} }\n",
+    "class C { m({a = new.target}) {} }\n",
+    "class C { x = () => new.target; }\n",
 };
 
 test "new.target outside functions is an error in JS and TS (#115)" {
@@ -2017,4 +2022,24 @@ test "new.target inside functions, methods, fields and static blocks is valid in
         defer ts.deinit(testing.allocator);
         try expectNoErrors(&ts);
     }
+}
+
+test "new.target in TS parameter-property defaults is valid (#115)" {
+    const srcs = [_][]const u8{
+        "class C { constructor(public a = new.target) {} }\n",
+        "class C { constructor(private a: any = () => new.target) {} }\n",
+    };
+    for (srcs) |src| {
+        var ts = try parseTs(src);
+        defer ts.deinit(testing.allocator);
+        try expectNoErrors(&ts);
+    }
+}
+
+test "new.target in a setter parameter default is valid in JS (#115)" {
+    // TS rejects any setter parameter initializer (TS1052), so JS only.
+    const src = "class C { set s(a = new.target) {} }\n";
+    var js = try parseSource(src);
+    defer js.deinit(testing.allocator);
+    try expectNoErrors(&js);
 }
