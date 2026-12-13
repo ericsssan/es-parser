@@ -8,6 +8,7 @@
 // ───────────────────────────────────────────────────────────────────────
 
 const std = @import("std");
+const hot_inline = @import("parser.zig").hot_inline;
 const LexHelpers = @import("lexer_helpers.zig");
 const ast = @import("ast.zig");
 const Node = ast.Node;
@@ -99,7 +100,7 @@ pub fn parseExpression(p: *Parser) Error!NodeIndex {
 }
 
 /// Parse an assignment expression (no comma).
-pub inline fn parseAssignmentExpression(p: *Parser) Error!NodeIndex {
+pub fn parseAssignmentExpression(p: *Parser) callconv(hot_inline) Error!NodeIndex {
     const saved_arrow = p.allow_arrow;
     p.allow_arrow = true;
     defer p.allow_arrow = saved_arrow;
@@ -4140,7 +4141,7 @@ fn parseArrowFunctionBody(p: *Parser, param_tok: TokenIndex, is_async: bool) Err
 
 // ── Parse assignment-level expression or spread ──────────────────
 
-inline fn parseAssignmentOrSpread(p: *Parser) Error!NodeIndex {
+fn parseAssignmentOrSpread(p: *Parser) callconv(hot_inline) Error!NodeIndex {
     if (p.peek() == .ellipsis) {
         const tok = p.advance();
         const arg = try parseAssignmentExpression(p);
@@ -6107,7 +6108,7 @@ fn parseInfixExpression(p: *Parser, left: NodeIndex, prec: Precedence, tag: Toke
 // ── Call-level infix (member access, calls, etc.) ────────────────
 
 // tag is passed from the Pratt loop where it was already peeked.
-inline fn parseCallLevelInfix(p: *Parser, left: NodeIndex, tag: TokenTag) Error!NodeIndex {
+fn parseCallLevelInfix(p: *Parser, left: NodeIndex, tag: TokenTag) callconv(hot_inline) Error!NodeIndex {
     // Order by frequency in real JS/TS: member access (.dot) is the most common
     // call-level infix, followed by function calls (.l_paren). Explicit if/else
     // lets the branch predictor specialise on the most common path without waiting
