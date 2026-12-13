@@ -16,6 +16,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   3 to 4x. As a backstop, Debug `enterRecursion` also refuses with the same
   `maximum nesting depth` diagnostic once a parse has used 6 MiB of stack.
   Optimized builds are unchanged.
+- **`new.target` outside functions is reported in TypeScript files and in
+  top-level computed class keys (#115).** `class C { [new.target]() {} }` and
+  `new.target` at the top level of a .ts file now get the same error as in JS.
 - **`debug.dumpAst` output is bounded by the AST size (#100, #110).** Before
   #107 the dumper read `ts_type_reference`'s type-argument offset as a node
   index; in contextualTypingOfTooShortOverloads.ts that offset named the
