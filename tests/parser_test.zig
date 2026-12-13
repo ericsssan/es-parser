@@ -2055,6 +2055,7 @@ test "method context flags are restored after a failed parameter list (#118)" {
     const nt_srcs = [_][]const u8{
         "class C { m(a = ) {} } new.target;\n",
         "class C { constructor(a = ) {} } new.target;\n",
+        "function f(a b) {} new.target;\n",
     };
     for (nt_srcs) |src| {
         var js = try parseSource(src);
@@ -2064,14 +2065,19 @@ test "method context flags are restored after a failed parameter list (#118)" {
         defer ts.deinit(testing.allocator);
         try expectNewTargetError(&ts, src);
     }
-    // A leaked in_async would make `await` a reserved word after recovery.
-    const src = "class C { async m(a = ) {} } var await = 1;\n";
-    var js = try parseSource(src);
-    defer js.deinit(testing.allocator);
-    for (js.errors) |e| {
-        if (std.mem.indexOf(u8, e.message, "await") != null) {
-            std.debug.print("unexpected await error: {s}\n", .{e.message});
-            return error.TestUnexpectedResult;
+    // A leaked in_generator would make `yield` a reserved word after recovery.
+    const yield_srcs = [_][]const u8{
+        "class C { *m(a = ) {} } var yield = 1;\n",
+        "function* f(a b) {} var yield = 1;\n",
+    };
+    for (yield_srcs) |src| {
+        var js = try parseSource(src);
+        defer js.deinit(testing.allocator);
+        for (js.errors) |e| {
+            if (std.mem.indexOf(u8, e.message, "yield") != null) {
+                std.debug.print("unexpected yield error for {s}: {s}\n", .{ src, e.message });
+                return error.TestUnexpectedResult;
+            }
         }
     }
 }
