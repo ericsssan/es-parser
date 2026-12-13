@@ -582,6 +582,10 @@ const heavy_nesting = [_]ChainVector{
     .{ .lang = .ts, .prefix = "type T = ", .open = "A<", .mid = "B", .close = ">" },
     .{ .lang = .ts, .prefix = "type T = ", .open = "(", .mid = "A", .close = ")" },
     .{ .lang = .ts, .prefix = "x=", .open = "(x:", .mid = "A", .close = ")" },
+    // #103: over 8 MiB at the cap in Debug before the stack budget.
+    .{ .lang = .ts, .prefix = "type T = ", .open = "{a:", .mid = "A", .close = "}" },
+    .{ .lang = .ts, .prefix = "type T = ", .open = "(a: ", .mid = "A", .close = ") => B" },
+    .{ .lang = .ts, .prefix = "type T = ", .open = "[", .mid = "A", .close = "]" },
 };
 
 fn buildChain(allocator: std.mem.Allocator, v: ChainVector, reps: usize) ![]u8 {
@@ -667,13 +671,10 @@ const ThreadJob = struct {
 };
 
 test "depth cap fits a worker-thread stack" {
-    // ez parses on `std.Thread` workers with the default stack
-    // (`std.Thread.SpawnConfig.default_stack_size`, 16 MiB). Optimized builds
-    // must also fit an 8 MiB host thread such as Node's main thread (ez.node).
-    const stack_size: usize = if (@import("builtin").mode == .debug)
-        std.Thread.SpawnConfig.default_stack_size
-    else
-        8 * 1024 * 1024;
+    // ez parses on `std.Thread` workers with the default 16 MiB stack, and
+    // every build mode must also fit an 8 MiB host thread such as Node's main
+    // thread (ez.node). Debug relies on `Parser.debug_stack_budget` (#103).
+    const stack_size: usize = 8 * 1024 * 1024;
     var job: ThreadJob = .{};
     const t = try std.Thread.spawn(.{ .stack_size = stack_size }, ThreadJob.run, .{&job});
     t.join();
