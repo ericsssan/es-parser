@@ -1,4 +1,11 @@
 const std = @import("std");
+
+/// Calling convention for the small hot helpers (`advance`, `peek`,
+/// `addNode`, `emit*`, …): forced inline in optimized builds, a normal call in
+/// Debug. Debug gives every inlined copy its own stack slots, which made the
+/// recursive-descent frames tens of KiB and overflowed an 8 MiB stack before
+/// the nesting cap (#103).
+pub const hot_inline: std.builtin.CallingConvention = if (@import("builtin").mode == .debug) .auto else .@"inline";
 const ast = @import("ast.zig");
 const meta_compat = @import("meta_compat.zig");
 const Ast = ast.Ast;
@@ -439,6 +446,11 @@ pub const Parser = struct {
     /// expression / type / JSX recursion chokepoint via `enterRecursion`.
     /// Guards against native stack overflow on pathologically nested input.
     recursion_depth: u16 = 0,
+    /// Frame address at parse entry. Debug builds only: `enterRecursion`
+    /// also refuses once the parse has used `debug_stack_budget` bytes of
+    /// stack (#103), since some Debug frames are too large for 400 levels
+    /// to fit an 8 MiB thread.
+    stack_base: usize = 0,
 
     // Context flags
     in_function: bool,
@@ -671,6 +683,7 @@ pub const Parser = struct {
         experimental_decorators: bool,
     ) !Ast {
         var p = Parser{
+            .stack_base = @frameAddress(),
             .source = source,
             .tokens = tokens,
             .tags_ptr = tokens.items(.tag).ptr,
@@ -892,13 +905,13 @@ pub const Parser = struct {
     /// No-op kept to avoid touching the many call sites in expressions.zig.
     /// The monolithic lexer doesn't need this hook — yield/regex disambiguation
     /// is handled at lex time via tokenizeWithLanguage's built-in flags.
-    pub inline fn syncYieldLex(_: *Parser) void {}
+    pub fn syncYieldLex(_: *Parser) callconv(hot_inline) void {}
 
     /// Current token index as TokenIndex (u32 cast from usize tok_i).
-    pub inline fn tokIdx(self: *const Parser) TokenIndex { return @intCast(self.tok_i); }
+    pub fn tokIdx(self: *const Parser) callconv(hot_inline) TokenIndex { return @intCast(self.tok_i); }
 
     /// Consume the current token and return its index.
-    pub inline fn advance(self: *Parser) TokenIndex {
+    pub fn advance(self: *Parser) callconv(hot_inline) TokenIndex {
         const result: TokenIndex = @intCast(self.tok_i);
         // Hot path identical for iter + non-iter: peek already brought the
         // current token into the materialized buffer (iter mode) or it was
@@ -936,7 +949,7 @@ pub const Parser = struct {
     }
 
     /// If the current token matches `tag`, consume it and return its index; otherwise null.
-    pub inline fn eat(self: *Parser, tag: TokenTag) ?TokenIndex {
+    pub fn eat(self: *Parser, tag: TokenTag) callconv(hot_inline) ?TokenIndex {
         if (self.peek() == tag) {
             return self.advance();
         }
@@ -944,7 +957,7 @@ pub const Parser = struct {
     }
 
     /// Consume a token of the given `tag` or emit a diagnostic and return error.
-    pub inline fn expect(self: *Parser, tag: TokenTag) Error!TokenIndex {
+    pub fn expect(self: *Parser, tag: TokenTag) callconv(hot_inline) Error!TokenIndex {
         if (self.eat(tag)) |tok| {
             @branchHint(.likely);
             return tok;
@@ -964,7 +977,7 @@ pub const Parser = struct {
     }
 
     /// Return the tag of the current token.
-    pub inline fn peek(self: *Parser) TokenTag {
+    pub fn peek(self: *Parser) callconv(hot_inline) TokenTag {
         if (self.tok_i < self.parsed_len) {
             @branchHint(.likely);
             return self.tags_ptr[self.tok_i];
@@ -978,7 +991,7 @@ pub const Parser = struct {
     }
 
     /// Look ahead by `offset` tokens from the current position.
-    pub inline fn peekAt(self: *Parser, offset: u32) TokenTag {
+    pub fn peekAt(self: *Parser, offset: u32) callconv(hot_inline) TokenTag {
         const idx = self.tok_i + offset;
         if (idx < self.parsed_len) {
             @branchHint(.likely);
@@ -1069,7 +1082,7 @@ pub const Parser = struct {
     // ────────────────────────────────────────────────────────────
 
     /// Append a node to the nodes list and return its index.
-    pub inline fn addNode(self: *Parser, node: Node) !NodeIndex {
+    pub fn addNode(self: *Parser, node: Node) callconv(hot_inline) !NodeIndex {
         const result: u32 = @intCast(self.nodes.len);
         // Fast path: capacity and bound checks almost always pass (cold branches).
         if (result > self.max_nodes) {
@@ -1113,7 +1126,7 @@ pub const Parser = struct {
     /// (CallExpression / MemberExpression / NewExpression / YieldExpression, and
     /// their optional-chaining variants). Mirrors ESLint's makeFirstThrowablePath
     /// triggers. Only called when `in_try_body` and event emission is on.
-    inline fn maybeEmitThrowable(self: *Parser, tag: Node.Tag, node: NodeIndex) !void {
+    fn maybeEmitThrowable(self: *Parser, tag: Node.Tag, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         switch (tag) {
             .call_expr, .optional_call_expr, .new_expr,
@@ -1130,7 +1143,7 @@ pub const Parser = struct {
 
     /// Write one event via hoisted cursor. Grows the EventStream on overflow
     /// (rare — capacity is pre-sized to 1× token count).
-    inline fn evPush(self: *Parser, ev: ScopeEvent) !void {
+    fn evPush(self: *Parser, ev: ScopeEvent) callconv(hot_inline) !void {
         const n = self.ev_len;
         if (n >= self.scope_events.events.capacity) {
             @branchHint(.cold);
@@ -1156,7 +1169,7 @@ pub const Parser = struct {
     // When off, LLVM sees `emit_scope_events == false` at the call site and
     // the body is eliminated — zero cost for the default parse path.
 
-    pub inline fn emitScopeOpen(self: *Parser, kind: ScopeKindU8, node: NodeIndex) !u32 {
+    pub fn emitScopeOpen(self: *Parser, kind: ScopeKindU8, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         // Carry the current strictness so the scope tree records directive-based
@@ -1175,12 +1188,12 @@ pub const Parser = struct {
     /// Used when the owning AST node (block_stmt, for_stmt, function, class, …)
     /// is created AFTER the scope is opened, so the event initially carried
     /// `.none` and needs back-patching once the node index is known.
-    pub inline fn patchScopeOpenNode(self: *Parser, event_idx: u32, node: NodeIndex) void {
+    pub fn patchScopeOpenNode(self: *Parser, event_idx: u32, node: NodeIndex) callconv(hot_inline) void {
         if (!self.emit_scope_events) return;
         self.ev_ptr[event_idx].node = @intFromEnum(node);
     }
 
-    pub inline fn emitScopeClose(self: *Parser, node: NodeIndex) !void {
+    pub fn emitScopeClose(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .scope_close,
@@ -1189,7 +1202,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitDeclare(self: *Parser, kind: BindingKindU8, node: NodeIndex) !void {
+    pub fn emitDeclare(self: *Parser, kind: BindingKindU8, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .declare,
@@ -1293,7 +1306,7 @@ pub const Parser = struct {
     /// to bracket the events emitted while parsing an arrow's parameter list,
     /// or with `resetEventsTo` to discard events emitted during a speculative
     /// parse that is later backtracked.
-    pub inline fn eventMark(self: *const Parser) u32 {
+    pub fn eventMark(self: *const Parser) callconv(hot_inline) u32 {
         return @intCast(self.ev_len);
     }
 
@@ -1303,7 +1316,7 @@ pub const Parser = struct {
     /// length are harmless: their consumers re-check `ev_idx < ev_len` and the
     /// event's node before acting, and `emitReference` overwrites the slot when
     /// the node index is reused after the backtrack.
-    pub inline fn resetEventsTo(self: *Parser, mark: u32) void {
+    pub fn resetEventsTo(self: *Parser, mark: u32) callconv(hot_inline) void {
         if (!self.emit_scope_events) return;
         if (mark < self.ev_len) self.ev_len = mark;
     }
@@ -1411,7 +1424,7 @@ pub const Parser = struct {
         }
     }
 
-    pub inline fn emitReference(self: *Parser, kind: ReferenceKindU8, node: NodeIndex) !void {
+    pub fn emitReference(self: *Parser, kind: ReferenceKindU8, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         const event_idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1427,7 +1440,7 @@ pub const Parser = struct {
 
     pub const TerminatorKind = enum(u8) { @"return", @"throw", @"break", @"continue" };
 
-    pub inline fn emitTerminator(self: *Parser, kind: TerminatorKind, node: NodeIndex) !void {
+    pub fn emitTerminator(self: *Parser, kind: TerminatorKind, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .terminator,
@@ -1436,7 +1449,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitBranchOpen(self: *Parser, node: NodeIndex) !void {
+    pub fn emitBranchOpen(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .branch_open,
@@ -1445,7 +1458,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitBranchElse(self: *Parser, node: NodeIndex) !void {
+    pub fn emitBranchElse(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .branch_else,
@@ -1454,7 +1467,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitBranchClose(self: *Parser, node: NodeIndex) !void {
+    pub fn emitBranchClose(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .branch_close,
@@ -1465,7 +1478,7 @@ pub const Parser = struct {
 
     pub const LoopKind = enum(u8) { @"while", do_while, @"for", for_in, for_of };
 
-    pub inline fn emitLoopOpen(self: *Parser, kind: LoopKind, node: NodeIndex) !u32 {
+    pub fn emitLoopOpen(self: *Parser, kind: LoopKind, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1476,7 +1489,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitLoopTestEnd(self: *Parser, kind: LoopKind, node: NodeIndex) !void {
+    pub fn emitLoopTestEnd(self: *Parser, kind: LoopKind, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .loop_test_end,
@@ -1485,7 +1498,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitLoopBodyEnd(self: *Parser, kind: LoopKind, node: NodeIndex) !void {
+    pub fn emitLoopBodyEnd(self: *Parser, kind: LoopKind, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .loop_body_end,
@@ -1494,7 +1507,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitLoopClose(self: *Parser, kind: LoopKind, node: NodeIndex) !void {
+    pub fn emitLoopClose(self: *Parser, kind: LoopKind, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .loop_close,
@@ -1503,7 +1516,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitTryOpen(self: *Parser, has_finalizer: bool, node: NodeIndex) !u32 {
+    pub fn emitTryOpen(self: *Parser, has_finalizer: bool, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1514,7 +1527,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitTryBodyEnd(self: *Parser, node: NodeIndex) !void {
+    pub fn emitTryBodyEnd(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .try_body_end,
@@ -1523,7 +1536,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitTryCatchStart(self: *Parser, node: NodeIndex) !u32 {
+    pub fn emitTryCatchStart(self: *Parser, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1534,7 +1547,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitTryCatchEnd(self: *Parser, node: NodeIndex) !void {
+    pub fn emitTryCatchEnd(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .try_catch_end,
@@ -1543,7 +1556,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitTryFinallyStart(self: *Parser, node: NodeIndex) !u32 {
+    pub fn emitTryFinallyStart(self: *Parser, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1554,7 +1567,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitTryClose(self: *Parser, node: NodeIndex) !void {
+    pub fn emitTryClose(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .try_close,
@@ -1563,7 +1576,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitSwitchOpen(self: *Parser, has_default: bool, node: NodeIndex) !u32 {
+    pub fn emitSwitchOpen(self: *Parser, has_default: bool, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1574,7 +1587,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitSwitchCaseStart(self: *Parser, is_default: bool, node: NodeIndex) !u32 {
+    pub fn emitSwitchCaseStart(self: *Parser, is_default: bool, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1585,7 +1598,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitSwitchCaseEnd(self: *Parser, node: NodeIndex) !void {
+    pub fn emitSwitchCaseEnd(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .switch_case_end,
@@ -1594,7 +1607,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitSwitchClose(self: *Parser, node: NodeIndex) !u32 {
+    pub fn emitSwitchClose(self: *Parser, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1607,7 +1620,7 @@ pub const Parser = struct {
 
     pub const LogicalKind = enum(u8) { logical_and, logical_or, nullish_coalesce };
 
-    pub inline fn emitLogicalOpen(self: *Parser, kind: LogicalKind, node: NodeIndex) !u32 {
+    pub fn emitLogicalOpen(self: *Parser, kind: LogicalKind, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1618,7 +1631,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitLogicalRight(self: *Parser, kind: LogicalKind, node: NodeIndex) !void {
+    pub fn emitLogicalRight(self: *Parser, kind: LogicalKind, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .logical_right,
@@ -1627,7 +1640,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitLogicalClose(self: *Parser, kind: LogicalKind, node: NodeIndex) !void {
+    pub fn emitLogicalClose(self: *Parser, kind: LogicalKind, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .logical_close,
@@ -1636,7 +1649,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitCondOpen(self: *Parser, node: NodeIndex) !u32 {
+    pub fn emitCondOpen(self: *Parser, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1647,7 +1660,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitCondFork(self: *Parser, node: NodeIndex) !void {
+    pub fn emitCondFork(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .cond_fork,
@@ -1656,7 +1669,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitCondAlt(self: *Parser, node: NodeIndex) !void {
+    pub fn emitCondAlt(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .cond_alt,
@@ -1665,7 +1678,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitCondClose(self: *Parser, node: NodeIndex) !void {
+    pub fn emitCondClose(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .cond_close,
@@ -1674,7 +1687,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitIfOpen(self: *Parser, has_else: bool, node: NodeIndex) !u32 {
+    pub fn emitIfOpen(self: *Parser, has_else: bool, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1685,7 +1698,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitIfAlt(self: *Parser, node: NodeIndex) !u32 {
+    pub fn emitIfAlt(self: *Parser, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1696,7 +1709,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitIfClose(self: *Parser, node: NodeIndex) !void {
+    pub fn emitIfClose(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .if_close,
@@ -1705,7 +1718,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn emitLabelOpen(self: *Parser, is_loop: bool, node: NodeIndex) !u32 {
+    pub fn emitLabelOpen(self: *Parser, is_loop: bool, node: NodeIndex) callconv(hot_inline) !u32 {
         if (!self.emit_scope_events) return 0;
         const idx: u32 = @intCast(self.ev_len);
         try self.evPush(.{
@@ -1716,7 +1729,7 @@ pub const Parser = struct {
         return idx;
     }
 
-    pub inline fn emitLabelClose(self: *Parser, is_loop: bool, node: NodeIndex) !void {
+    pub fn emitLabelClose(self: *Parser, is_loop: bool, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
             .kind = .label_close,
@@ -1725,7 +1738,7 @@ pub const Parser = struct {
         });
     }
 
-    pub inline fn patchEventNode(self: *Parser, event_idx: u32, node: NodeIndex) void {
+    pub fn patchEventNode(self: *Parser, event_idx: u32, node: NodeIndex) callconv(hot_inline) void {
         if (!self.emit_scope_events) return;
         // Streaming: the resolver may race ahead and read the node field before
         // this patch fires. Use a release-store on the whole packed-u64 event so
@@ -1852,7 +1865,7 @@ pub const Parser = struct {
     }
 
     /// Serialize a struct to extra_data as sequential u32 fields, return the start index.
-    pub inline fn addExtra(self: *Parser, comptime T: type, data: T) !ExtraIndex {
+    pub fn addExtra(self: *Parser, comptime T: type, data: T) callconv(hot_inline) !ExtraIndex {
         const field_count = comptime meta_compat.fieldCount(T);
         const cur_len = self.extra_data.items.len;
         // Fast path: pre-allocated capacity covers the common case — avoid loading the allocator vtable.
@@ -1901,7 +1914,7 @@ pub const Parser = struct {
     /// (a) current token is on a new line vs. previous token,
     /// (b) current is `}`, (c) current is `eof`.
     /// If ASI doesn't apply, emit a diagnostic.
-    pub inline fn expectSemicolon(self: *Parser) !void {
+    pub fn expectSemicolon(self: *Parser) callconv(hot_inline) !void {
         if (self.eat(.semicolon)) |_| return;
 
         // ASI: automatic semicolon insertion
@@ -1918,7 +1931,7 @@ pub const Parser = struct {
 
     /// Check if there is a newline between the previous token's end and the
     /// current token's start in the source text.
-    pub inline fn isOnNewLine(self: *const Parser) bool {
+    pub fn isOnNewLine(self: *const Parser) callconv(hot_inline) bool {
         if (self.tok_i == 0) return false;
         return self.newlines_ptr[self.tok_i];
     }
@@ -2006,12 +2019,12 @@ pub const Parser = struct {
     /// `keyof keyof …`) and parseJsxElement. Any new self-recursive grammar
     /// path must pass through one of them.
     ///
-    /// Sizing (macOS arm64, Zig 0.17.1, measured worst case at the cap): the
-    /// costliest level is a nested class body or `for` statement at ~33 KiB in
-    /// Debug (≈13 MiB at 400) and ~10 KiB in ReleaseSafe/ReleaseFast
-    /// (≈4 MiB at 400). That fits Zig's default 16 MiB main-thread and
-    /// `std.Thread` stacks in every mode, and an 8 MiB host thread (e.g.
-    /// Node's main thread) in optimized builds. Real code stays far below it:
+    /// Sizing (macOS arm64, Zig 0.17, worst case at the cap): ~10 KiB per
+    /// level in ReleaseSafe/ReleaseFast (≈4 MiB at 400), which fits an 8 MiB
+    /// host thread such as Node's main thread. Debug frames are larger (the
+    /// biggest recursive frames are ~4-6 KiB each since `hot_inline`, several
+    /// per level), so Debug needs about 8 MiB at the cap and also stops at
+    /// `debug_stack_budget` (#103). Real code stays far below it:
     /// the deepest of ~177k files surveyed (test262, Babel and TypeScript
     /// conformance suites plus several large node_modules trees) reaches 146,
     /// a Closure-compiled unrolled MD5 (`a=(r=(i=(s=(t=…` × 64).
@@ -2023,7 +2036,7 @@ pub const Parser = struct {
     /// `error.ParseError` WITHOUT incrementing, so the (unpaired) error path
     /// never leaves the counter skewed.
     pub fn enterRecursion(self: *Parser) Error!void {
-        if (self.recursion_depth >= max_recursion_depth) {
+        if (self.recursion_depth >= max_recursion_depth or self.debugStackExhausted()) {
             self.depth_cap_hits +%= 1;
             try self.emitDiagnosticAtToken(self.tokIdx(), "maximum nesting depth ({d}) exceeded", .{max_recursion_depth});
             return error.ParseError;
@@ -2031,8 +2044,24 @@ pub const Parser = struct {
         self.recursion_depth += 1;
     }
 
+    /// Stack the parse may use in Debug builds before `enterRecursion`
+    /// refuses as if at the depth cap. A backstop for shapes whose Debug
+    /// frames (even with `hot_inline` calls) still add up; it keeps a Debug build inside
+    /// an 8 MiB host thread with ~2 MiB left for the leaf work below the
+    /// last chokepoint (#103). Optimized builds rely on the depth cap alone.
+    /// A `var` only so tests can lower it to reach the backstop.
+    pub var debug_stack_budget: usize = 6 * 1024 * 1024;
+
+    fn debugStackExhausted(self: *const Parser) callconv(hot_inline) bool {
+        if (@import("builtin").mode != .debug) return false;
+        const here = @frameAddress();
+        // Stack grows down; a zero or inverted base (e.g. targets without
+        // frame addresses) disables the check.
+        return self.stack_base > here and self.stack_base - here > debug_stack_budget;
+    }
+
     /// Leave one level of recursive descent. Pairs with `enterRecursion`.
-    pub inline fn leaveRecursion(self: *Parser) void {
+    pub fn leaveRecursion(self: *Parser) callconv(hot_inline) void {
         self.recursion_depth -= 1;
     }
 
@@ -3371,7 +3400,7 @@ pub const Parser = struct {
 
     /// Whether a node tag could contain a CoverInitializedName.
     /// Used to gate calls to checkCoverInitializedName when the tag is already loaded.
-    pub inline fn tagNeedsCoverCheck(tag: Node.Tag) bool {
+    pub fn tagNeedsCoverCheck(tag: Node.Tag) callconv(hot_inline) bool {
         return switch (tag) {
             // call_expr is omitted: args are now checked inline in parseArgumentList,
             // covering call/new/optional-call contexts uniformly and earlier.
@@ -3386,7 +3415,7 @@ pub const Parser = struct {
 
     /// Fast inline entry for checkCoverInitializedName — skips the function call
     /// entirely for the common non-container cases (identifiers, member exprs, etc.).
-    pub inline fn checkCoverInitializedNameFast(self: *Parser, node: NodeIndex) void {
+    pub fn checkCoverInitializedNameFast(self: *Parser, node: NodeIndex) callconv(hot_inline) void {
         if (node == .none) return;
         const tag = self.node_tags_ptr[node.toInt()];
         if (tagNeedsCoverCheck(tag)) self.checkCoverInitializedName(node);
@@ -8630,7 +8659,7 @@ pub const Parser = struct {
 
     /// Subset of strict-reserved words that appear as .identifier tokens (not keyword-tagged):
     /// public, package, private, protected. All start with 'p' — callers must gate on that.
-    pub inline fn isStrictReservedAccessModifier(text: []const u8) bool {
+    pub fn isStrictReservedAccessModifier(text: []const u8) callconv(hot_inline) bool {
         return switch (text.len) {
             6 => std.mem.eql(u8, text, "public"),
             7 => std.mem.eql(u8, text, "package") or std.mem.eql(u8, text, "private"),
@@ -8653,7 +8682,7 @@ pub const Parser = struct {
 
     /// Check strict-mode binding restrictions: no eval/arguments as binding names,
     /// and no future reserved words as binding names.
-    pub inline fn checkStrictBinding(self: *Parser, tok: TokenIndex) !void {
+    pub fn checkStrictBinding(self: *Parser, tok: TokenIndex) callconv(hot_inline) !void {
         if (!self.in_strict) return;
         // In TypeScript ambient declaration contexts, keywords like `static` are
         // allowed as binding names (TypeScript permits `declare var static: any`).
@@ -9345,7 +9374,7 @@ pub const Parser = struct {
     }
 
     /// Push a node index into the scratch buffer.
-    pub inline fn scratchPush(self: *Parser, node: anytype) !void {
+    pub fn scratchPush(self: *Parser, node: anytype) callconv(hot_inline) !void {
         const val: u32 = switch (@TypeOf(node)) {
             NodeIndex => @intFromEnum(node),
             u32 => node,
@@ -9375,17 +9404,17 @@ pub const Parser = struct {
     }
 
     /// Get the AST node tag at a given raw u32 index.
-    pub inline fn nodeTag(self: *const Parser, idx: u32) Node.Tag {
+    pub fn nodeTag(self: *const Parser, idx: u32) callconv(hot_inline) Node.Tag {
         return self.node_tags_ptr[idx];
     }
 
     /// Set the AST node tag at a given raw u32 index.
-    pub inline fn setNodeTag(self: *Parser, idx: u32, tag: Node.Tag) void {
+    pub fn setNodeTag(self: *Parser, idx: u32, tag: Node.Tag) callconv(hot_inline) void {
         self.node_tags_ptr[idx] = tag;
     }
 
     /// Get the AST node data at a given raw u32 index.
-    pub inline fn nodeData(self: *const Parser, idx: u32) Node.Data {
+    pub fn nodeData(self: *const Parser, idx: u32) callconv(hot_inline) Node.Data {
         return self.node_data_ptr[idx];
     }
 
