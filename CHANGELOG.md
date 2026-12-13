@@ -12,7 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (#103).** Some Debug frames (parens, TS type literals, function-type
   params, class bodies, `for`) are large enough that 400 levels needed 9 to
   13 MiB. In Debug, `enterRecursion` now also refuses with the same
-  `maximum nesting depth` diagnostic once the parse has used 6 MiB of stack.
+  `maximum nesting depth` diagnostic once the parse has used 7 MiB of stack.
   Optimized builds are unchanged.
 - **`debug.dumpAst` output is bounded by the AST size (#100, #110).** Before
   #107 the dumper read `ts_type_reference`'s type-argument offset as a node
