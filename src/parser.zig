@@ -2019,13 +2019,12 @@ pub const Parser = struct {
     /// `keyof keyof …`) and parseJsxElement. Any new self-recursive grammar
     /// path must pass through one of them.
     ///
-    /// Sizing (macOS arm64, Zig 0.17.1, measured worst case at the cap): the
-    /// costliest level is a nested class body or `for` statement at ~33 KiB in
-    /// Debug (≈13 MiB at 400) and ~10 KiB in ReleaseSafe/ReleaseFast
-    /// (≈4 MiB at 400). That fits Zig's default 16 MiB main-thread and
-    /// `std.Thread` stacks in every mode, and an 8 MiB host thread (e.g.
-    /// Node's main thread) in optimized builds; Debug builds also stop at
-    /// `debug_stack_budget` so they fit 8 MiB too (#103). Real code stays far below it:
+    /// Sizing (macOS arm64, Zig 0.17, worst case at the cap): ~10 KiB per
+    /// level in ReleaseSafe/ReleaseFast (≈4 MiB at 400), which fits an 8 MiB
+    /// host thread such as Node's main thread. Debug frames are larger (the
+    /// biggest recursive frames are ~4-6 KiB each since `hot_inline`, several
+    /// per level), so Debug needs about 8 MiB at the cap and also stops at
+    /// `debug_stack_budget` (#103). Real code stays far below it:
     /// the deepest of ~177k files surveyed (test262, Babel and TypeScript
     /// conformance suites plus several large node_modules trees) reaches 146,
     /// a Closure-compiled unrolled MD5 (`a=(r=(i=(s=(t=…` × 64).
@@ -2050,7 +2049,8 @@ pub const Parser = struct {
     /// frames (even with `hot_inline` calls) still add up; it keeps a Debug build inside
     /// an 8 MiB host thread with ~2 MiB left for the leaf work below the
     /// last chokepoint (#103). Optimized builds rely on the depth cap alone.
-    pub const debug_stack_budget: usize = 6 * 1024 * 1024;
+    /// A `var` only so tests can lower it to reach the backstop.
+    pub var debug_stack_budget: usize = 6 * 1024 * 1024;
 
     fn debugStackExhausted(self: *const Parser) callconv(hot_inline) bool {
         if (@import("builtin").mode != .debug) return false;
