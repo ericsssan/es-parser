@@ -2089,3 +2089,24 @@ test "new.target in a setter parameter default is valid in JS (#115)" {
     defer js.deinit(testing.allocator);
     try expectNoErrors(&js);
 }
+
+test "TS typeof new.target in a type outside a function is rejected (#120)" {
+    const bad = [_][]const u8{
+        "let x: typeof new.target;\n",
+        "type T = typeof new.target;\n",
+    };
+    for (bad) |src| {
+        var ts = try parseTs(src);
+        defer ts.deinit(testing.allocator);
+        try expectNewTargetError(&ts, src);
+    }
+    const good = [_][]const u8{
+        "function f() { let x: typeof new.target; }\n",
+        "class C { m() { let x: typeof new.target; } }\n",
+    };
+    for (good) |src| {
+        var ts = try parseTs(src);
+        defer ts.deinit(testing.allocator);
+        try expectNoErrors(&ts);
+    }
+}
