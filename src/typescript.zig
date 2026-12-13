@@ -385,6 +385,11 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
                     .data = .{ .lhs = .none, .rhs = .none },
                 });
             }
+            // `typeof new.target` follows the expression rule: only valid
+            // where `new.target` is (#120).
+            if (p.peek() == .kw_new and p.peekAt(1) == .dot and !p.new_target_allowed) {
+                try p.emitError("'new.target' is only valid inside functions or class members");
+            }
             const operand = try parseTypeReference(p);
             return p.addNode(.{
                 .tag = .ts_typeof_type,
