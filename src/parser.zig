@@ -6190,7 +6190,14 @@ pub const Parser = struct {
         // TS type annotation on field: `name: Type` or `name!: Type`
         // Eat definite assignment assertion `!` first (standalone or before `:`).
         const had_definite_bang_cf = self.is_ts and self.eat(.bang) != null;
-        const type_ann = try self.parseOptionalTypeAnnotation();
+        // `x: typeof new.target` is valid in a field type, like the
+        // initializer (#120).
+        const type_ann = blk: {
+            const prev_nta_ann = self.new_target_allowed;
+            self.new_target_allowed = true;
+            defer self.new_target_allowed = prev_nta_ann;
+            break :blk try self.parseOptionalTypeAnnotation();
+        };
 
         // TS1267: Abstract property cannot have an initializer.
         if (self.is_ts and ts_mod_flags.has_abstract and self.peek() == .equal) {

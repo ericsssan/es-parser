@@ -2103,6 +2103,8 @@ test "TS typeof new.target in a type outside a function is rejected (#120)" {
     const good = [_][]const u8{
         "function f() { let x: typeof new.target; }\n",
         "class C { m() { let x: typeof new.target; } }\n",
+        "class C { x: typeof new.target; }\n",
+        "class C { accessor x: typeof new.target; }\n",
     };
     for (good) |src| {
         var ts = try parseTs(src);
