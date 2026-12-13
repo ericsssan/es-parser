@@ -1706,7 +1706,7 @@ test "dumpAst prints trees covering every node tag without panicking (#104)" {
         \\do {} while (0); while (0) {} switch (a) { case 1: break; default: }
         \\try { throw 1 } catch ({ e = 1, ...r }) {} finally { debugger; }
         \\var [p, , ...q2] = a, { x: y = 2, [k]: z, w } = b;
-        \\const t = tag`a${b}c`, n = new F(1), m = new.target, r = /x/g, big = 1n;
+        \\const t = tag`a${b}c`, n = new F(1), m = function () { return new.target; }, r = /x/g, big = 1n;
         \\a?.b?.[c]?.(d); a.b[c](...d); (a, b); a ??= b ||= c &&= d **= 2; x = a ? b : c;
         \\function* g() { yield 1; yield* g(); } const af = async (a = 1, { b }) => a;
         \\class C extends D { #p = 1; static s; static { this.x = 1; } constructor() { super(); }
@@ -1745,6 +1745,11 @@ test "dumpAst prints trees covering every node tag without panicking (#104)" {
         defer lr.deinit(testing.allocator);
         var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, c.src, lr.tokens.slice(), .{ .language = c.lang, .is_module = c.module }));
         defer tree.deinit(testing.allocator);
+        // A sample with a diagnostic would count recovery nodes as coverage.
+        if (tree.errors.len != 0) {
+            for (tree.errors) |e| std.debug.print("coverage sample diagnostic at {d}: {s}\n", .{ e.span.start, e.message });
+            return error.TestUnexpectedResult;
+        }
         for (tree.nodes.items(.tag)) |t| seen.insert(t);
     }
     // Tags these valid samples never produce. formal_parameters, ts_type_query
@@ -1756,8 +1761,11 @@ test "dumpAst prints trees covering every node tag without panicking (#104)" {
     for (never_emitted) |t| expected_unseen.insert(t);
     const unseen = seen.complement();
     if (!unseen.eql(expected_unseen)) {
-        var it = unseen.iterator();
-        while (it.next()) |t| std.debug.print("unseen tag: {s}\n", .{@tagName(t)});
+        var missing = unseen.differenceWith(expected_unseen).iterator();
+        while (missing.next()) |t| std.debug.print("tag no longer emitted by any sample: {s}\n", .{@tagName(t)});
+        var reached = expected_unseen.differenceWith(unseen).iterator();
+        while (reached.next()) |t| std.debug.print("tag now emitted but listed in never_emitted: {s}\n", .{@tagName(t)});
+        std.debug.print("add a sample that emits the tag, or list it in never_emitted\n", .{});
         return error.TestUnexpectedResult;
     }
 }
@@ -1929,4 +1937,35 @@ test "ts_infer_type links its name and extends constraint as children (#108)" {
     }
     try testing.expectEqual(@as(usize, 2), children);
     try testing.expect(std.mem.indexOf(u8, text[at..], "\"U\"") != null);
+}
+
+fn inferConstraint(src: []const u8) !ast.NodeIndex {
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, src, .ts);
+    defer lr.deinit(testing.allocator);
+    var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, src, lr.tokens.slice(), .{ .language = .ts }));
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), tree.errors.len);
+    const parents = try es_parser.parent_builder.buildParentsOnly(&tree, testing.allocator);
+    defer testing.allocator.free(parents);
+    const data = tree.nodes.items(.data);
+    var result: ?ast.NodeIndex = null;
+    for (tree.nodes.items(.tag), 0..) |t, i| {
+        if (t != .ts_infer_type) continue;
+        try testing.expect(result == null);
+        try testing.expect(data[i].lhs != .none);
+        try testing.expectEqual(@as(u32, @intCast(i)), parents[@backingInt(data[i].lhs)]);
+        if (data[i].rhs != .none) try testing.expectEqual(@as(u32, @intCast(i)), parents[@backingInt(data[i].rhs)]);
+        result = data[i].rhs;
+    }
+    return result orelse error.TestUnexpectedResult;
+}
+
+test "ts_infer_type without extends has no constraint (#110)" {
+    try testing.expectEqual(ast.NodeIndex.none, try inferConstraint("type A<T> = T extends Array<infer U> ? U : never;"));
+}
+
+test "ts_infer_type constraint is reset when the extends is a conditional check (#110)" {
+    // `infer U extends X ? A : B` inside parens backtracks: `extends X` belongs
+    // to the conditional type, so the infer node keeps no constraint.
+    try testing.expectEqual(ast.NodeIndex.none, try inferConstraint("type A<T> = T extends (infer U extends X ? A : B) ? 1 : 2;"));
 }
