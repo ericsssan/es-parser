@@ -2041,9 +2041,9 @@ pub const Parser = struct {
     /// Stack the parse may use in Debug builds before `enterRecursion`
     /// refuses as if at the depth cap. Debug frames are up to ~33 KiB per
     /// level, so 400 levels can need ~13 MiB; this keeps a Debug build inside
-    /// an 8 MiB host thread with ~2 MiB left for the leaf work below the
+    /// an 8 MiB host thread with ~1 MiB left for the leaf work below the
     /// last chokepoint (#103). Optimized builds rely on the depth cap alone.
-    pub const debug_stack_budget: usize = 6 * 1024 * 1024;
+    pub const debug_stack_budget: usize = 7 * 1024 * 1024;
 
     inline fn debugStackExhausted(self: *const Parser) bool {
         if (@import("builtin").mode != .debug) return false;
