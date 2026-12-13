@@ -438,7 +438,8 @@ pub const Node = struct {
         ts_indexed_access_type,
         /// `str${Type}`. lhs = extra SubRange of parts
         ts_template_literal_type,
-        /// typeof import("x"). lhs = source
+        /// Never emitted: `typeof` in type position builds `ts_typeof_type`.
+        /// Kept because downstream consumers (Ez) still match on it (#110).
         ts_type_query,
         /// (Type). lhs = inner type
         ts_parenthesized_type,
