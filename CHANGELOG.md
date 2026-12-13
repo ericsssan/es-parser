@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **`ts_type_query` documented as never emitted (#110).** A new test checks
+  that `typeof a.b<string>` keeps its type arguments under `ts_typeof_type`.
+
 ### Fixed
 
 - **TS `typeof new.target` outside a function is rejected (#120).** A type
