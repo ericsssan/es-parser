@@ -8,6 +8,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Parser context is restored after a failed parameter list (#118).** The
+  `new.target`, `async`, generator, constructor and class-field flags set for
+  method and function parameters are now restored with `defer`, so error
+  recovery no longer hides later diagnostics such as a top-level `new.target`
+  or misreads `yield` after `function* f(a b) {}`.
 - **Debug builds fit the nesting cap in an 8 MiB stack (#103).** The
   parser's small hot helpers (`advance`, `peek`, `addNode`, `emit*`, …) were
   `inline fn`, which Debug inlines with fresh stack slots per copy, so
