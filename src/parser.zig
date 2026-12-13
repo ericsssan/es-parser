@@ -4783,14 +4783,7 @@ pub const Parser = struct {
         self.ts_label_count = 0;
         if (self.ts_label_fn_depth < std.math.maxInt(u16)) self.ts_label_fn_depth += 1;
         self.syncYieldLex();
-
-        self.emit_fn_type_params = true;
-        const fn_type_params = try self.parseOptionalTypeParameters();
-        self.emit_fn_type_params = false;
-        const params = try self.parseFormalParameters();
-        self.in_return_type = true;
-        const fn_return_type = try self.parseOptionalTypeAnnotation();
-        self.in_return_type = false;
+        // Registered before the params so a failed parameter list restores too (#118).
         defer {
             self.in_function = prev_in_function;
             self.in_async = prev_in_async;
@@ -4803,6 +4796,14 @@ pub const Parser = struct {
             self.ts_label_count = prev_ts_label_count_fd;
             self.syncYieldLex();
         }
+
+        self.emit_fn_type_params = true;
+        const fn_type_params = try self.parseOptionalTypeParameters();
+        self.emit_fn_type_params = false;
+        const params = try self.parseFormalParameters();
+        self.in_return_type = true;
+        const fn_return_type = try self.parseOptionalTypeAnnotation();
+        self.in_return_type = false;
 
         const prev_strict = self.in_strict;
         if (self.peek() == .l_brace) _ = self.checkDirectivePrologueAt(@intCast(self.tok_i + 1));
@@ -5878,8 +5879,7 @@ pub const Parser = struct {
             // don't apply inside method params. Temporarily clear in_class_field before params.
             const prev_cf_params = self.in_class_field;
             self.in_class_field = false;
-            // Open method's function scope before params so declares land in it.
-            const method_scope_ev = try self.emitScopeOpen(.function, .none);
+            var method_scope_ev: u32 = undefined;
             const prev_nta_params = self.new_target_allowed;
             self.new_target_allowed = true;
             // Restore via defer so error recovery after a failed parameter list
@@ -5892,6 +5892,8 @@ pub const Parser = struct {
                     if (is_generator_method) { self.in_generator = prev_gen_params; self.syncYieldLex(); }
                     self.in_constructor = prev_in_constructor_early;
                 }
+                // Open method's function scope before params so declares land in it.
+                method_scope_ev = try self.emitScopeOpen(.function, .none);
                 break :params_blk try self.parseFormalParameters();
             };
 
