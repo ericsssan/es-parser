@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Debug builds fit the nesting cap in an 8 MiB stack (#103).** The
+  parser's small hot helpers (`advance`, `peek`, `addNode`, `emit*`, …) were
+  `inline fn`, which Debug inlines with fresh stack slots per copy, so
+  recursive frames reached 15 to 21 KiB (400 levels needed 9 to 13 MiB). They
+  are now inlined only in optimized builds, cutting the largest Debug frames
+  3 to 4x. As a backstop, Debug `enterRecursion` also refuses with the same
+  `maximum nesting depth` diagnostic once a parse has used 6 MiB of stack.
+  Optimized builds are unchanged.
 - **`new.target` outside functions is reported in TypeScript files and in
   top-level computed class keys (#115).** `class C { [new.target]() {} }` and
   `new.target` at the top level of a .ts file now get the same error as in JS.
