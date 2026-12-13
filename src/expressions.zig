@@ -5574,7 +5574,7 @@ fn parseNewExpression(p: *Parser) Error!NodeIndex {
         _ = p.advance(); // consume `.`
         if (p.peek() == .kw_target or (p.peek() == .identifier and std.mem.eql(u8, p.tokenText(p.tokIdx()), "target"))) {
             const target_tok = p.advance(); // consume `target`
-            if (!p.new_target_allowed and !p.in_class and !p.is_ts) {
+            if (!p.new_target_allowed) {
                 try p.emitError("'new.target' is only valid inside functions or class members");
             }
             const prop_node = try p.addNode(.{
