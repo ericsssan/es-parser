@@ -2112,3 +2112,27 @@ test "TS typeof new.target in a type outside a function is rejected (#120)" {
         try expectNoErrors(&ts);
     }
 }
+
+test "typeof a.b<string> keeps its type arguments as children (#110)" {
+    const src = "type T = typeof a.b<string>;";
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, src, .ts);
+    defer lr.deinit(testing.allocator);
+    var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, src, lr.tokens.slice(), .{ .language = .ts }));
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), tree.errors.len);
+    const parents = try es_parser.parent_builder.buildParentsOnly(&tree, testing.allocator);
+    defer testing.allocator.free(parents);
+    const tags = tree.nodes.items(.tag);
+    // `string` is the only ts_type_reference whose token is "string"; its
+    // parent chain must reach the ts_typeof_type node.
+    var found = false;
+    for (tags, 0..) |t, i| {
+        if (t != .ts_type_reference) continue;
+        if (!std.mem.eql(u8, tree.tokenText(tree.nodeMainToken(@enumFromInt(i))), "string")) continue;
+        var cur: u32 = @intCast(i);
+        while (cur != 0) : (cur = parents[cur]) {
+            if (tags[cur] == .ts_typeof_type) found = true;
+        }
+    }
+    try testing.expect(found);
+}
