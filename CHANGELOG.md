@@ -28,6 +28,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `extends` constraint had no parent index and were missing from
   `dumpAst`. The tag-coverage test now asserts the exact set of tags the
   parser never emits.
+- **Parser test follow-ups (#110).** The tag-coverage test fails on a sample
+  that has a diagnostic, and on mismatch prints tags newly missing and newly
+  emitted. New tests cover `infer U` with no `extends` and the backtracked
+  `(infer U extends X ? A : B)` case, where the constraint stays empty.
 
 ## [0.2.15] - 2026-12-12
 
