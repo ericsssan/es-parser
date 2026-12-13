@@ -40,6 +40,13 @@ they run under the TypeScript suite instead.
 Zig `0.17.0`. Zig 0.18-dev is not supported yet: it renames `packed struct` to
 `bitpack struct`, which 0.17 rejects.
 
+## Limits
+
+Nesting deeper than 400 levels (statements, expressions, types, JSX) is
+rejected with a `maximum nesting depth` diagnostic instead of overflowing the
+stack. At that cap optimized builds use about 4 MiB of stack; Debug builds
+need about 8 MiB and stop early once a parse has used 6 MiB.
+
 ## Usage
 
 Add es-parser to your `build.zig.zon` with `zig fetch`, which records the URL and

@@ -685,6 +685,20 @@ test "depth cap fits a worker-thread stack" {
     }
 }
 
+test "Debug stack budget backstop reports the nesting diagnostic (#103)" {
+    if (@import("builtin").mode != .debug) return error.SkipZigTest;
+    const saved = Parser.debug_stack_budget;
+    defer Parser.debug_stack_budget = saved;
+    // 300 levels is under the depth cap, so only the budget can reject it.
+    const v = ChainVector{ .lang = .js, .prefix = "x=", .open = "(", .mid = "1", .close = ")" };
+    Parser.debug_stack_budget = 256 * 1024;
+    const out = try parseChain(testing.allocator, v, 300);
+    try testing.expect(out.nest_diag);
+    Parser.debug_stack_budget = saved;
+    const ok = try parseChain(testing.allocator, v, 300);
+    try testing.expectEqual(@as(usize, 0), ok.errors);
+}
+
 /// Issue #101: `c ? 1 : c ? 1 : … : 2` as a bare statement, spaced, as
 /// ez-checker produced it.
 const issue_101_chains = [_]ChainVector{
