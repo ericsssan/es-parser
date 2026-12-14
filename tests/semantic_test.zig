@@ -1720,6 +1720,23 @@ test "@jsxRuntime automatic disables, classic restores (#88)" {
     }
 }
 
+test "pragmas are read only from leading comments, not literals (#88)" {
+    const srcs = [_][]const u8{
+        "import React from 'react';\nconst s = \"/* @jsxRuntime automatic */\";\nconst C = () => <div />;",
+        "import React from 'react';\nconst s = `/* @jsx h */`;\nconst C = () => <div />;",
+        "import React from 'react';\nconst C = () => <div />;\n/* @jsxRuntime automatic */",
+    };
+    for (srcs) |src| {
+        var r = try analyzeTsxWithJsx(src, "React", null);
+        defer r.deinit(testing.allocator);
+        try testing.expect(try symHasRead(&r, "React"));
+    }
+    // Leading line comments and blank lines before the pragma are skipped.
+    var r = try analyzeTsxWithJsx("// header\n\n/* @jsxRuntime automatic */\nimport React from 'react';\nconst C = () => <div />;", "React", null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(!try symHasRead(&r, "React"));
+}
+
 test "jsx_fragment_name references the fragment import only for fragments (#88)" {
     {
         var r = try analyzeTsxWithJsx("import { h, Fragment } from 'preact';\nconst C = () => <><div /></>;", "h", "Fragment");

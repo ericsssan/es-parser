@@ -660,8 +660,20 @@ pub const Parser = struct {
     fn scanJsxPragmas(source: []const u8) JsxPragmas {
         var out: JsxPragmas = .{};
         var i: usize = 0;
-        while (i + 3 < source.len) {
-            if (source[i] == '/' and source[i + 1] == '*') {
+        // Hashbang line.
+        if (source.len >= 2 and source[0] == '#' and source[1] == '!') {
+            while (i < source.len and source[i] != '\n') i += 1;
+        }
+        // Only leading comments are scanned (like tsc): stop at the first
+        // token that is not whitespace or a comment, so `/* @jsx … */` inside
+        // a string, template or regex literal is never read as a pragma.
+        while (i < source.len) {
+            const c = source[i];
+            if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C) {
+                i += 1;
+            } else if (c == '/' and i + 1 < source.len and source[i + 1] == '/') {
+                while (i < source.len and source[i] != '\n') i += 1;
+            } else if (c == '/' and i + 1 < source.len and source[i + 1] == '*') {
                 i += 2;
                 while (i + 1 < source.len) {
                     if (source[i] == '*' and source[i + 1] == '/') {
@@ -703,7 +715,7 @@ pub const Parser = struct {
                     i += 1;
                 }
             } else {
-                i += 1;
+                break;
             }
         }
         return out;

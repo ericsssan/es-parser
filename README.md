@@ -119,11 +119,20 @@ unused or type-only. Two options control it:
 - `jsx_fragment_name: ?[]const u8 = null`: the fragment factory root for
   `<>…</>`, such as `"Fragment"`. When null, fragments use `jsx_pragma`.
 
-Pragmas in block comments override these options, as in Babel and TypeScript:
+Pragmas override these options, as in Babel and TypeScript:
 `@jsx h`, `@jsxFrag Fragment`, and `@jsxRuntime automatic` (same as
 `jsx_pragma = null`) or `@jsxRuntime classic` (uses `jsx_pragma`, or `"React"`
 if that is null). Default, namespace and named imports can match. Type-only
-imports never do.
+imports never do. Details:
+
+- Pragmas are read only from block comments in the file's leading comments,
+  before the first token. Text in strings, templates or later comments is
+  ignored.
+- The first occurrence of each pragma wins.
+- `@jsx` takes priority over `@jsxRuntime automatic` (Babel reports an error
+  for that combination; this parser uses the `@jsx` factory).
+- Under the automatic runtime, or with `jsx_pragma = null`, the fragment name
+  (`jsx_fragment_name` or `@jsxFrag`) is ignored.
 
 ### Semantic analysis
 
