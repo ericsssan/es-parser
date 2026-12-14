@@ -558,8 +558,17 @@ pub const Parser = struct {
     /// Incremented each time we enter a non-arrow function body; used to detect TS1107.
     ts_label_fn_depth: u16 = 0,
     /// Root identifier of the JSX factory — from a `@jsx` pragma comment in
-    /// source, or the default `"React"`. Only meaningful when `is_jsx` is true.
-    jsx_factory_name: []const u8 = "React",
+    /// source, else `ParseOptions.jsx_pragma` (default `"React"`). null =
+    /// automatic runtime: no synthetic factory reference. Only meaningful
+    /// when `is_jsx` is true.
+    jsx_factory_name: ?[]const u8 = "React",
+    /// Root identifier of the fragment factory (`@jsxFrag` pragma, else
+    /// `ParseOptions.jsx_fragment_name`). null = fragments use the factory.
+    jsx_fragment_name: ?[]const u8 = null,
+    /// Import binding node matching `jsx_fragment_name`, or `.none`.
+    jsx_fragment_node: NodeIndex = .none,
+    /// Set true when a `<>…</>` fragment is parsed.
+    jsx_needs_fragment_ref: bool = false,
     /// Identifier node for the JSX factory import binding.  Set the first time
     /// an `import <factory> from '...'` or `import * as <factory> from '...'`
     /// is parsed and the binding name matches `jsx_factory_name`.  `.none`
@@ -609,30 +618,47 @@ pub const Parser = struct {
         /// `scope_events` field.  Enables the fast-path semantic analyzer
         /// automatically when the caller passes the Ast to analyze().
         emit_events: bool = false,
+        /// JSX factory root identifier for the classic runtime, e.g. "React"
+        /// or "h". null = automatic runtime: no synthetic factory reference is
+        /// emitted. An in-file `@jsx` pragma overrides this, as in Babel and
+        /// TypeScript; `@jsxRuntime automatic` behaves like null and
+        /// `@jsxRuntime classic` restores this value (or "React" when null).
+        jsx_pragma: ?[]const u8 = "React",
+        /// Fragment factory root for `<>…</>`, e.g. "Fragment". null = use
+        /// jsx_pragma. An in-file `@jsxFrag` pragma overrides this.
+        jsx_fragment_name: ?[]const u8 = null,
     };
 
     pub fn parseWithOptions(allocator: std.mem.Allocator, source: []const u8, tokens: TokenList.Slice, opts: ParseOptions) !Ast {
         const is_strict = opts.is_strict orelse opts.is_module;
-        return parseInternal(allocator, source, tokens, opts.language, opts.is_module, opts.global_return, is_strict, opts.events_out, opts.emit_events, opts.annex_b, opts.experimental_decorators);
+        return parseInternal(allocator, source, tokens, opts.language, opts.is_module, opts.global_return, is_strict, opts.events_out, opts.emit_events, opts.annex_b, opts.experimental_decorators, opts.jsx_pragma, opts.jsx_fragment_name);
     }
 
     /// Parse with a specific language mode (js/ts/jsx/tsx).
     /// Always emits scope events — the event-driven semantic analyzer is the
     /// sole path (tree walker was removed). AnnexB extensions are ON by default.
     pub fn parseWithLanguage(allocator: std.mem.Allocator, source: []const u8, tokens: TokenList.Slice, language: Language, is_module_file: bool) !Ast {
-        return parseInternal(allocator, source, tokens, language, is_module_file, false, is_module_file, null, true, true, false);
+        return parseInternal(allocator, source, tokens, language, is_module_file, false, is_module_file, null, true, true, false, "React", null);
     }
 
     /// Same as parseWithLanguage but with an explicit AnnexB flag.
     pub fn parseWithLanguageOpts(allocator: std.mem.Allocator, source: []const u8, tokens: TokenList.Slice, language: Language, is_module_file: bool, annex_b: bool) !Ast {
-        return parseInternal(allocator, source, tokens, language, is_module_file, false, is_module_file, null, true, annex_b, false);
+        return parseInternal(allocator, source, tokens, language, is_module_file, false, is_module_file, null, true, annex_b, false, "React", null);
     }
 
-    /// Scan `source` for a `@jsx <factory>` pragma inside any block comment
-    /// (`/* … */`).  Returns the root identifier (the part before the first
-    /// `.`) so that both `React.createElement` and plain `h` are handled.
-    /// Returns `"React"` when no pragma is found.
-    fn jsxFactoryFromPragma(source: []const u8) []const u8 {
+    const JsxPragmas = struct {
+        jsx: ?[]const u8 = null,
+        frag: ?[]const u8 = null,
+        runtime: enum { unset, classic, automatic } = .unset,
+    };
+
+    /// Scan `source` for `@jsx <factory>`, `@jsxFrag <name>` and
+    /// `@jsxRuntime classic|automatic` pragmas inside block comments
+    /// (`/* … */`).  Factory names are reduced to their root identifier (the
+    /// part before the first `.`) so that both `React.createElement` and
+    /// plain `h` are handled. The first occurrence of each pragma wins.
+    fn scanJsxPragmas(source: []const u8) JsxPragmas {
+        var out: JsxPragmas = .{};
         var i: usize = 0;
         while (i + 3 < source.len) {
             if (source[i] == '/' and source[i + 1] == '*') {
@@ -645,19 +671,33 @@ pub const Parser = struct {
                     if (source[i] == '@' and i + 4 <= source.len and
                         std.mem.eql(u8, source[i .. i + 4], "@jsx"))
                     {
-                        const after: u8 = if (i + 4 < source.len) source[i + 4] else ' ';
+                        var j = i + 4;
+                        while (j < source.len and std.ascii.isAlphabetic(source[j])) j += 1;
+                        const kw = source[i + 4 .. j];
+                        const after: u8 = if (j < source.len) source[j] else ' ';
                         if (after == ' ' or after == '\t' or after == '\n' or after == '\r') {
-                            i += 4;
-                            while (i < source.len and (source[i] == ' ' or source[i] == '\t')) i += 1;
-                            const start = i;
-                            while (i < source.len) {
-                                switch (source[i]) {
+                            while (j < source.len and (source[j] == ' ' or source[j] == '\t')) j += 1;
+                            const start = j;
+                            while (j < source.len) {
+                                switch (source[j]) {
                                     '.', ' ', '\t', '\n', '\r', '*', '/' => break,
                                     else => {},
                                 }
-                                i += 1;
+                                j += 1;
                             }
-                            if (i > start) return source[start..i];
+                            if (j > start) {
+                                const val = source[start..j];
+                                if (kw.len == 0) {
+                                    if (out.jsx == null) out.jsx = val;
+                                } else if (std.mem.eql(u8, kw, "Frag")) {
+                                    if (out.frag == null) out.frag = val;
+                                } else if (std.mem.eql(u8, kw, "Runtime") and out.runtime == .unset) {
+                                    if (std.mem.eql(u8, val, "automatic")) out.runtime = .automatic
+                                    else if (std.mem.eql(u8, val, "classic")) out.runtime = .classic;
+                                }
+                            }
+                            i = j;
+                            continue;
                         }
                     }
                     i += 1;
@@ -666,7 +706,24 @@ pub const Parser = struct {
                 i += 1;
             }
         }
-        return "React";
+        return out;
+    }
+
+    /// Record an import binding that matches the JSX factory or fragment
+    /// name so a synthetic read reference can be emitted for it.
+    fn noteJsxImportBinding(self: *Parser, local_tok: u32, local_node: NodeIndex) void {
+        if (!self.is_jsx) return;
+        const text = self.tokenText(local_tok);
+        if (self.jsx_factory_node == .none) {
+            if (self.jsx_factory_name) |n| if (std.mem.eql(u8, text, n)) {
+                self.jsx_factory_node = local_node;
+            };
+        }
+        if (self.jsx_fragment_node == .none) {
+            if (self.jsx_fragment_name) |n| if (std.mem.eql(u8, text, n)) {
+                self.jsx_fragment_node = local_node;
+            };
+        }
     }
 
     fn parseInternal(
@@ -681,6 +738,8 @@ pub const Parser = struct {
         emit_events: bool,
         annex_b: bool,
         experimental_decorators: bool,
+        jsx_pragma: ?[]const u8,
+        jsx_fragment_name: ?[]const u8,
     ) !Ast {
         var p = Parser{
             .stack_base = @frameAddress(),
@@ -732,7 +791,15 @@ pub const Parser = struct {
             .is_jsx = language.isJsx(),
         };
         p.emit_scope_events = events_out != null or emit_events;
-        if (p.is_jsx) p.jsx_factory_name = jsxFactoryFromPragma(source);
+        if (p.is_jsx) {
+            const prag = scanJsxPragmas(source);
+            p.jsx_factory_name = prag.jsx orelse switch (prag.runtime) {
+                .automatic => null,
+                .classic => jsx_pragma orelse "React",
+                .unset => jsx_pragma,
+            };
+            p.jsx_fragment_name = if (p.jsx_factory_name == null) null else prag.frag orelse jsx_fragment_name;
+        }
         defer p.nodes.deinit(allocator);
         defer p.extra_data.deinit(allocator);
         defer p.scratch.deinit(allocator);
@@ -2296,6 +2363,11 @@ pub const Parser = struct {
         // `consistent-type-imports` when the file only uses intrinsic elements.
         if (self.jsx_needs_factory_ref and self.jsx_factory_node != .none) {
             try self.emitReference(.read, self.jsx_factory_node);
+        }
+        if (self.jsx_needs_fragment_ref and self.jsx_fragment_node != .none and
+            self.jsx_fragment_node != self.jsx_factory_node)
+        {
+            try self.emitReference(.read, self.jsx_fragment_node);
         }
 
         // Close module/global scope for event stream.
@@ -6798,11 +6870,7 @@ pub const Parser = struct {
                 .data = .{ .lhs = .none, .rhs = .none },
             });
 
-            if (self.is_jsx and self.jsx_factory_node == .none and !is_type_import and
-                std.mem.eql(u8, self.tokenText(local_tok), self.jsx_factory_name))
-            {
-                self.jsx_factory_node = local_node;
-            }
+            if (!is_type_import) self.noteJsxImportBinding(local_tok, local_node);
 
             const spec = try self.addNode(.{
                 .tag = .import_default_specifier,
@@ -6982,6 +7050,7 @@ pub const Parser = struct {
             });
             try self.scratchPush(spec);
             try self.emitDeclare(if (specifier_is_type) .type_import_binding else .import_binding, local_node);
+            if (!specifier_is_type and !force_type) self.noteJsxImportBinding(local_tok, local_node);
 
             if (self.eat(.comma) == null) break;
         }
@@ -7017,11 +7086,7 @@ pub const Parser = struct {
             .data = .{ .lhs = .none, .rhs = .none },
         });
 
-        if (self.is_jsx and self.jsx_factory_node == .none and !is_type_import and
-            std.mem.eql(u8, self.tokenText(local_tok), self.jsx_factory_name))
-        {
-            self.jsx_factory_node = local_node;
-        }
+        if (!is_type_import) self.noteJsxImportBinding(local_tok, local_node);
 
         try self.emitDeclare(.import_binding, local_node);
         return self.addNode(.{
