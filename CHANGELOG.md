@@ -13,6 +13,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Regression test for diagnostics freed on TS speculation rollback (#124).**
+  The leak reported against 0.2.14 (`<{id:number;}>(…)` and similar type
+  assertions) was fixed in 0.2.15 by `truncateDiagnostics`; a
+  `std.testing.allocator` test now guards it.
 - **TS `typeof new.target` outside a function is rejected (#120).** A type
   query such as `let x: typeof new.target;` now reports the same diagnostic
   as `new.target` in an expression at that position.
