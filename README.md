@@ -108,6 +108,32 @@ var tree = try es.Parser.parseWithOptions(allocator, source, lr.tokens.slice(), 
 defer tree.deinit(allocator);
 ```
 
+JSX files (`.jsx`, `.tsx`) under the classic runtime call a factory for every
+element, so the parser adds a synthetic read reference to the import binding
+named by the factory. This keeps `import React from "react"` from looking
+unused or type-only. Two options control it:
+
+- `jsx_pragma: ?[]const u8 = "React"`: the factory root identifier, such as
+  `"h"` for Preact. Set it to `null` for the automatic runtime (React 17+),
+  where no synthetic reference is added.
+- `jsx_fragment_name: ?[]const u8 = null`: the fragment factory root for
+  `<>…</>`, such as `"Fragment"`. When null, fragments use `jsx_pragma`.
+
+Pragmas override these options, as in Babel and TypeScript:
+`@jsx h`, `@jsxFrag Fragment`, and `@jsxRuntime automatic` (same as
+`jsx_pragma = null`) or `@jsxRuntime classic` (uses `jsx_pragma`, or `"React"`
+if that is null). Default, namespace and named imports can match. Type-only
+imports never do. Details:
+
+- Pragmas are read only from block comments in the file's leading comments,
+  before the first token. Text in strings, templates or later comments is
+  ignored.
+- The first occurrence of each pragma wins.
+- `@jsx` takes priority over `@jsxRuntime automatic` (Babel reports an error
+  for that combination; this parser uses the `@jsx` factory).
+- Under the automatic runtime, or with `jsx_pragma = null`, the fragment name
+  (`jsx_fragment_name` or `@jsxFrag`) is ignored.
+
 ### Semantic analysis
 
 ```zig

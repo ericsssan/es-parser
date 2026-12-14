@@ -1648,3 +1648,110 @@ test "let with binding on next line declares a let binding, not a global (#59)" 
     defer r2.deinit(testing.allocator);
     try expectSymbol(&r2, "a", .let, .global);
 }
+
+// ── ParseOptions.jsx_pragma / jsx_fragment_name (#88) ──
+
+fn analyzeTsxWithJsx(source: []const u8, pragma: ?[]const u8, frag: ?[]const u8) !semantic.SemanticResult {
+    const allocator = testing.allocator;
+    var _lr = try Lexer.tokenizeWithLanguage(allocator, source, .tsx);
+    defer _lr.deinit(allocator);
+    var tokens = _lr.tokens;
+    var tree = try Parser.parseWithOptions(allocator, source, tokens.slice(), .{
+        .language = .tsx,
+        .is_module = true,
+        .emit_events = true,
+        .jsx_pragma = pragma,
+        .jsx_fragment_name = frag,
+    });
+    defer tree.deinit(allocator);
+    return semantic.SemanticAnalyzer.analyzeModule(allocator, &tree, true);
+}
+
+fn symHasRead(r: *semantic.SemanticResult, name: []const u8) !bool {
+    const sym = findSymbol(r, name) orelse return error.SymbolNotFound;
+    const range = r.symbols.getRefRange(sym);
+    for (r.ref_by_sym[range.start..range.end]) |ref_id| {
+        if (r.references.getKind(ref_id) == .read) return true;
+    }
+    return false;
+}
+
+test "jsx_pragma default references React (#88)" {
+    var r = try analyzeTsxWithJsx("import React from 'react';\nconst C = () => <div />;", "React", null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(try symHasRead(&r, "React"));
+}
+
+test "jsx_pragma \"h\" references a named import h (#88)" {
+    var r = try analyzeTsxWithJsx("import { h } from 'preact';\nconst C = () => <div />;", "h", null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(try symHasRead(&r, "h"));
+}
+
+test "jsx_pragma \"h\" ignores import type { h } (#88)" {
+    var r = try analyzeTsxWithJsx("import { type h } from 'preact';\nconst C = () => <div />;", "h", null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(!try symHasRead(&r, "h"));
+}
+
+test "jsx_pragma null (automatic runtime) leaves React unreferenced (#88)" {
+    var r = try analyzeTsxWithJsx("import React from 'react';\nconst C = () => <><div /></>;", null, null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(!try symHasRead(&r, "React"));
+}
+
+test "@jsx pragma overrides jsx_pragma option, including null (#88)" {
+    var r = try analyzeTsxWithJsx("/* @jsx h */\nimport { h } from 'preact';\nimport React from 'react';\nconst C = () => <div />;", null, null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(try symHasRead(&r, "h"));
+    try testing.expect(!try symHasRead(&r, "React"));
+}
+
+test "@jsxRuntime automatic disables, classic restores (#88)" {
+    {
+        var r = try analyzeTsxWithJsx("/* @jsxRuntime automatic */\nimport React from 'react';\nconst C = () => <div />;", "React", null);
+        defer r.deinit(testing.allocator);
+        try testing.expect(!try symHasRead(&r, "React"));
+    }
+    {
+        var r = try analyzeTsxWithJsx("/* @jsxRuntime classic */\nimport { h } from 'preact';\nconst C = () => <div />;", "h", null);
+        defer r.deinit(testing.allocator);
+        try testing.expect(try symHasRead(&r, "h"));
+    }
+}
+
+test "pragmas are read only from leading comments, not literals (#88)" {
+    const srcs = [_][]const u8{
+        "import React from 'react';\nconst s = \"/* @jsxRuntime automatic */\";\nconst C = () => <div />;",
+        "import React from 'react';\nconst s = `/* @jsx h */`;\nconst C = () => <div />;",
+        "import React from 'react';\nconst C = () => <div />;\n/* @jsxRuntime automatic */",
+    };
+    for (srcs) |src| {
+        var r = try analyzeTsxWithJsx(src, "React", null);
+        defer r.deinit(testing.allocator);
+        try testing.expect(try symHasRead(&r, "React"));
+    }
+    // Leading line comments and blank lines before the pragma are skipped.
+    var r = try analyzeTsxWithJsx("// header\n\n/* @jsxRuntime automatic */\nimport React from 'react';\nconst C = () => <div />;", "React", null);
+    defer r.deinit(testing.allocator);
+    try testing.expect(!try symHasRead(&r, "React"));
+}
+
+test "jsx_fragment_name references the fragment import only for fragments (#88)" {
+    {
+        var r = try analyzeTsxWithJsx("import { h, Fragment } from 'preact';\nconst C = () => <><div /></>;", "h", "Fragment");
+        defer r.deinit(testing.allocator);
+        try testing.expect(try symHasRead(&r, "h"));
+        try testing.expect(try symHasRead(&r, "Fragment"));
+    }
+    {
+        var r = try analyzeTsxWithJsx("import { h, Fragment } from 'preact';\nconst C = () => <div />;", "h", "Fragment");
+        defer r.deinit(testing.allocator);
+        try testing.expect(!try symHasRead(&r, "Fragment"));
+    }
+    {
+        var r = try analyzeTsxWithJsx("/* @jsx h @jsxFrag Frag */\nimport { h, Frag } from 'preact';\nconst C = () => <></>;", "React", null);
+        defer r.deinit(testing.allocator);
+        try testing.expect(try symHasRead(&r, "Frag"));
+    }
+}
