@@ -2136,3 +2136,13 @@ test "typeof a.b<string> keeps its type arguments as children (#110)" {
     }
     try testing.expect(found);
 }
+
+test "TS: rolled-back generic-arrow speculation frees its diagnostics (#124)" {
+    // `<{` fails as a type parameter list, so the generic-arrow attempt emits
+    // "expected ..." and backtracks to a type assertion. testing.allocator
+    // reports the message as leaked if the backtrack drops it without a free.
+    // Minimised from TypeScript's compiler/contextualTyping18.ts.
+    var tree = try parseTs("var foo: {id:number;} = <{id:number;}>({ });");
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+}
