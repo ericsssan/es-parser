@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`ParseOptions.jsx_pragma` and `jsx_fragment_name` (#88).** The JSX
+  factory name is now a parse option (default `"React"`); `null` selects the
+  automatic runtime and turns off the synthetic factory read reference. The
+  fragment factory can be named separately. In-file `@jsx`, `@jsxFrag` and
+  `@jsxRuntime classic|automatic` pragmas override the options. Named imports
+  (`import { h } from "preact"`) now match the factory too.
+
 ### Changed
 
 - **`ts_type_query` documented as never emitted (#110).** A new test checks
@@ -15,7 +24,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Regression test for diagnostics freed on TS speculation rollback (#124).**
   The leak reported against 0.2.14 (`<{id:number;}>(…)` and similar type
-  assertions) was fixed in 0.2.15 by `truncateDiagnostics`; a
+  assertions) was fixed in 0.2.15, which calls the existing
+  `truncateDiagnostics` when a speculative parse rolls back; a
   `std.testing.allocator` test now guards it.
 - **TS `typeof new.target` outside a function is rejected (#120).** A type
   query such as `let x: typeof new.target;` now reports the same diagnostic

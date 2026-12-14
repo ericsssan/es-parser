@@ -682,7 +682,9 @@ fn parseJsxAttribute(p: *Parser) Error!NodeIndex {
 fn parseJsxFragment(p: *Parser) Error!NodeIndex {
     const open_tok: u32 = p.tokIdx();
     // Classic JSX transform: <> compiles to React.createElement(React.Fragment, null, …).
+    // With `jsx_fragment_name` / `@jsxFrag`, the fragment root is read too.
     p.jsx_needs_factory_ref = true;
+    p.jsx_needs_fragment_ref = true;
     _ = try p.expect(.greater_than); // consume `>` to complete `<>`
 
     // Parse children.
