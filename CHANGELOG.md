@@ -12,7 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   factory name is now a parse option (default `"React"`); `null` selects the
   automatic runtime and turns off the synthetic factory read reference. The
   fragment factory can be named separately. In-file `@jsx`, `@jsxFrag` and
-  `@jsxRuntime classic|automatic` pragmas override the options. Named imports
+  `@jsxRuntime classic|automatic` pragmas (leading comments only) override the
+  options. Named imports
   (`import { h } from "preact"`) now match the factory too.
 
 ### Changed

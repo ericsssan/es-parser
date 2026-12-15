@@ -1720,6 +1720,20 @@ test "@jsxRuntime automatic disables, classic restores (#88)" {
     }
 }
 
+test "pragmas after a leading UTF-8 BOM are read (#127)" {
+    {
+        var r = try analyzeTsxWithJsx("\xEF\xBB\xBF/* @jsx h */\nimport { h } from 'preact';\nimport React from 'react';\nconst C = () => <div />;", "React", null);
+        defer r.deinit(testing.allocator);
+        try testing.expect(try symHasRead(&r, "h"));
+        try testing.expect(!try symHasRead(&r, "React"));
+    }
+    {
+        var r = try analyzeTsxWithJsx("\xEF\xBB\xBF#!/usr/bin/env node\n/* @jsxRuntime automatic */\nimport React from 'react';\nconst C = () => <div />;", "React", null);
+        defer r.deinit(testing.allocator);
+        try testing.expect(!try symHasRead(&r, "React"));
+    }
+}
+
 test "pragmas are read only from leading comments, not literals (#88)" {
     const srcs = [_][]const u8{
         "import React from 'react';\nconst s = \"/* @jsxRuntime automatic */\";\nconst C = () => <div />;",
