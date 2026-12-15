@@ -127,7 +127,8 @@ imports never do. Details:
 
 - Pragmas are read only from block comments in the file's leading comments,
   before the first token. Text in strings, templates or later comments is
-  ignored.
+  ignored, and so are pragmas in `//` line comments. A leading UTF-8 BOM is
+  skipped.
 - The first occurrence of each pragma wins.
 - `@jsx` takes priority over `@jsxRuntime automatic` (Babel reports an error
   for that combination; this parser uses the `@jsx` factory).

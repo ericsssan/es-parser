@@ -660,8 +660,10 @@ pub const Parser = struct {
     fn scanJsxPragmas(source: []const u8) JsxPragmas {
         var out: JsxPragmas = .{};
         var i: usize = 0;
+        // UTF-8 BOM, skipped like tsc.
+        if (std.mem.startsWith(u8, source, "\xEF\xBB\xBF")) i = 3;
         // Hashbang line.
-        if (source.len >= 2 and source[0] == '#' and source[1] == '!') {
+        if (i + 2 <= source.len and source[i] == '#' and source[i + 1] == '!') {
             while (i < source.len and source[i] != '\n') i += 1;
         }
         // Only leading comments are scanned (like tsc): stop at the first
