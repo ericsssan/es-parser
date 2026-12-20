@@ -14,7 +14,7 @@ const common = @import("runner_common.zig");
 /// Reads a file list from a text file (one path per line), parses each,
 /// checks frontmatter for negative.phase:parse, and reports results.
 ///
-/// Usage: test262_runner <dir-or-filelist> [--compact] [--min-files=N]
+/// Usage: test262_runner <dir-or-filelist> [--compact] [--min-files=N] [--require-directory]
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -42,8 +42,13 @@ pub fn main(init: std.process.Init) !void {
         file_list.deinit(allocator);
     }
 
-    // Check if input is a directory by trying to open it
-    if (common.openIterable(io, Io.Dir.cwd(), input_path) catch null) |base_dir| {
+    const input_dir: ?Io.Dir = common.openIterable(io, Io.Dir.cwd(), input_path) catch |err| blk: {
+        if (common.hasFlag(args, "--require-directory")) {
+            common.fatal("cannot open directory {s}: {s}", .{ input_path, @errorName(err) });
+        }
+        break :blk null;
+    };
+    if (input_dir) |base_dir| {
         // Walk directory recursively collecting .js files
         try walkDir(io, allocator, base_dir, input_path, &file_list);
     } else {

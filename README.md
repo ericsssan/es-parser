@@ -188,6 +188,21 @@ zig build conformance-typescript
 zig build conformance-semantic
 ```
 
+Run a custom corpus or a subset with `-Dfixture=<dir>` on a standalone
+conformance step:
+
+```sh
+zig build conformance-typescript -Dfixture=tests/conformance/typescript/tests/cases/conformance
+```
+
+Supply a directory path relative to the repository root or an absolute path.
+The Test262 runner also accepts a file list when invoked directly. The TypeScript
+parser runner expects a `tests/cases` path component so it can find the sibling
+`tests/baselines/reference` directory. Each default corpus run checks its
+suite-specific minimum input count. A custom run requires at least one input.
+`zig build test` always uses the bundled parser-tests corpus and its minimum
+count.
+
 ## Support
 
 If you find es-parser useful, please consider:
