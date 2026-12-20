@@ -241,7 +241,9 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
-        const raw_source = Io.Dir.cwd().readFileAlloc(io, path, allocator, Io.Limit.limited(2 * 1024 * 1024)) catch continue;
+        const raw_source = Io.Dir.cwd().readFileAlloc(
+            io, path, allocator, Io.Limit.limited(16 * 1024 * 1024),
+        ) catch |err| common.fatal("cannot read {s}: {s}", .{ path, @errorName(err) });
         defer allocator.free(raw_source);
         // Transcode UTF-16 files to UTF-8 so the parser (which is UTF-8 only) can handle them.
         const source = blk: {

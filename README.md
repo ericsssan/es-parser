@@ -12,7 +12,7 @@ system (error / warning / info / hint). Extracted from the Ez linter.
 | Suite | Result |
 |-------|--------|
 | [tc39/test262-parser-tests](https://github.com/tc39/test262-parser-tests) | must-parse 3,966 / 3,966 · must-reject 1,389 / 1,389 |
-| TypeScript compiler tests (`tests/cases`) | 19,120 / 19,136 |
+| TypeScript compiler tests (`tests/cases`) | 19,120 / 19,138 |
 | Babel parser fixtures — valid | 1,928 / 1,928 |
 | Babel parser fixtures — invalid (correctly rejected) | 1,548 / 1,548 |
 
@@ -198,8 +198,9 @@ zig build conformance-typescript -Dfixture=tests/conformance/typescript/tests/ca
 Supply a directory path relative to the repository root or an absolute path.
 The Test262 runner also accepts a file list when invoked directly. The TypeScript
 parser runner expects a `tests/cases` path component so it can find the sibling
-`tests/baselines/reference` directory. Each default corpus run checks its
-suite-specific minimum input count. A custom run requires at least one input.
+`tests/baselines/reference` directory. It uses a 16 MiB read limit and fails
+with the file path and cause if an input cannot be read. Each default corpus run
+checks its suite-specific minimum input count. A custom run requires at least one input.
 `zig build test` always uses the bundled parser-tests corpus and its minimum
 count.
 
