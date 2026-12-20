@@ -1590,6 +1590,46 @@ fn jsxTextRangesIn(source: []const u8, lang: es_parser.token.Language, out: *[16
     return k;
 }
 
+test "JSX and TSX parse nested closing tags and fragments with trivia (#75)" {
+    const prefix = "<><A>x<";
+    const gaps = [_][]const u8{ "", " ", "\n", "/* c */", "\n// c\n", " /* c */\r\n // d\n " };
+    for (gaps) |gap| {
+        const src = try std.fmt.allocPrint(testing.allocator, "{s}{s}/A> tail<{s}/>; after();", .{ prefix, gap, gap });
+        defer testing.allocator.free(src);
+        for ([_]es_parser.token.Language{ .jsx, .tsx }) |lang| {
+            var lr = try Lexer.tokenizeWithOptions(testing.allocator, src, lang, true);
+            defer lr.deinit(testing.allocator);
+            var tree = try dumpChecked(Parser.parseWithLanguage(testing.allocator, src, lr.tokens.slice(), lang, true));
+            defer tree.deinit(testing.allocator);
+            try expectNoErrors(&tree);
+            try expectRootStatementsInRange(&tree, 2);
+            const root = tree.nodeData(.root);
+            const stmt = NodeIndex.fromInt(tree.extra_data[root.lhs.toInt()]);
+            try expectNodeTag(&tree, stmt, .expression_stmt);
+            const fragment = tree.nodeData(stmt).lhs;
+            try expectNodeTag(&tree, fragment, .jsx_fragment);
+            const children = tree.nodeData(fragment);
+            try testing.expectEqual(@as(u32, 2), children.rhs.toInt() - children.lhs.toInt());
+            const element = NodeIndex.fromInt(tree.extra_data[children.lhs.toInt()]);
+            try expectNodeTag(&tree, element, .jsx_element);
+            const data = tree.extraData(ast.JsxElementData, tree.nodeData(element).lhs.toInt());
+            try expectNodeTag(&tree, data.closing, .jsx_closing_element);
+            try testing.expectEqualStrings("A", tree.nodeName(tree.nodeData(data.closing).lhs));
+            try testing.expectEqual(@as(u32, prefix.len - 1), tree.nodeSpan(data.closing).start);
+            const tail = NodeIndex.fromInt(tree.extra_data[children.lhs.toInt() + 1]);
+            try expectNodeTag(&tree, tail, .jsx_text_node);
+            const tail_span = tree.nodeSpan(tail);
+            try testing.expectEqualStrings(" tail", src[tail_span.start..tail_span.end]);
+
+            const fragment_lt = tree.nodeMainToken(tail) + 1;
+            const slash: u32 = @intCast(tail_span.end + 1 + gap.len);
+            try testing.expectEqualSlices(es_parser.token.Tag, &.{ .less_than, .slash, .greater_than }, tree.tokens.items(.tag)[fragment_lt..][0..3]);
+            try testing.expectEqualSlices(u32, &.{ tail_span.end, slash, slash + 1 }, tree.tokens.items(.start)[fragment_lt..][0..3]);
+            try testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, tree.tokens.items(.len)[fragment_lt..][0..3]);
+        }
+    }
+}
+
 test "TSX JSX text emits jsx_text tokens, byte-identical to JSX (#70)" {
     // The parser collapses the TSX text runs (lexed as JS tokens) into one jsx_text
     // token and materializes whitespace gaps, so the .tsx token stream matches .jsx.

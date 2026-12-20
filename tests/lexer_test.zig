@@ -387,6 +387,36 @@ fn expectJsxText(src: []const u8, expected: []const [2]u32) !void {
     try expectJsxTextLang(src, .jsx, expected);
 }
 
+test "JSX and TSX closing delimiters retain their byte ranges (#75)" {
+    const prefix = "<A>x<";
+    const gaps = [_][]const u8{ "", " ", "\n", "\r\n\t", "\xc2\xa0\xef\xbb\xbf", "/* c */", "\n// c\u{2028}/* d */ " };
+    for (gaps) |gap| {
+        const src = try std.fmt.allocPrint(testing.allocator, "{s}{s}/\nA>;", .{ prefix, gap });
+        defer testing.allocator.free(src);
+        const slash: u32 = @intCast(prefix.len + gap.len);
+        for ([_]Token.Language{ .jsx, .tsx }) |lang| {
+            var result = try Lexer.tokenizeWithLanguage(testing.allocator, src, lang);
+            defer result.deinit(testing.allocator);
+            const text_tag: Tag = if (lang == .jsx) .jsx_text else .identifier;
+            try testing.expectEqualSlices(Tag, &.{ .less_than, .identifier, .greater_than, text_tag, .less_than, .slash, .identifier, .greater_than, .semicolon, .eof }, result.tokens.items(.tag));
+            try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, slash, slash + 2, slash + 3, slash + 4, slash + 5 }, result.tokens.items(.start));
+            try testing.expectEqualSlices(u32, &.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 0 }, result.tokens.items(.len));
+        }
+    }
+}
+
+test "JSX comment spellings in text stay literal outside closing tags (#75)" {
+    const text = " // literal\n /* literal */ ";
+    const before_slash = "<>" ++ text ++ "< // comment containing </A>\n";
+    const source = before_slash ++ "/>;";
+    var result = try Lexer.tokenizeWithLanguage(testing.allocator, source, .jsx);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqualSlices(Tag, &.{ .less_than, .greater_than, .jsx_text, .less_than, .slash, .greater_than, .semicolon, .eof }, result.tokens.items(.tag));
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 2 + text.len, before_slash.len, before_slash.len + 1, before_slash.len + 2, source.len }, result.tokens.items(.start));
+    try testing.expectEqualSlices(u32, &.{ 1, 1, text.len, 1, 1, 1, 1, 0 }, result.tokens.items(.len));
+    try testing.expect(result.tokens.items(.has_newline_before)[4]);
+}
+
 test "JSX text child is one jsx_text token spanning whitespace (#61)" {
     // The issue's repro: text before/after the expression container are each ONE
     // jsx_text token including the leading "\n   " — matching espree/@typescript-eslint.
