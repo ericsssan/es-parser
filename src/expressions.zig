@@ -5372,11 +5372,11 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
         for (refs_slice) |hash_tok| {
             if (!p.tokenExists(hash_tok + 1)) continue;
             const name = p.tokenText(hash_tok + 1);
-            const ref_len = Parser.decodeIdentForCompare(name, &ref_buf);
+            const ref_len = try p.decodeIdentForCompare(name, &ref_buf);
             const ref_norm = ref_buf[0..ref_len];
             var found = false;
             for (decls_in_scope) |d| {
-                const dl = Parser.decodeIdentForCompare(d, &decl_buf);
+                const dl = try p.decodeIdentForCompare(d, &decl_buf);
                 if (std.mem.eql(u8, decl_buf[0..dl], ref_norm)) { found = true; break; }
             }
             if (!found) {

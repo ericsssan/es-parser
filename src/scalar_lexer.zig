@@ -128,21 +128,29 @@ const hex_lut: [256]u8 = blk: {
 /// Returns the codepoint, the end offset, and whether it was well-formed. The
 /// `cp` value is only meaningful when `ok` (callers bail on `!ok` before using
 /// it), so invalid digits need not contribute zero — they just set `ok=false`.
-fn parseUnicodeEscape(src: []const u8, p: u32, n: u32) struct { cp: u32, end: u32, ok: bool } {
+pub fn parseUnicodeEscape(src: []const u8, p: u32, n: u32) struct { cp: u32, end: u32, ok: bool } {
     var e: u32 = p + 2; // skip "\u"
     if (e < n and src[e] == '{') {
         e += 1;
+        const start = e;
         var cp: u32 = 0;
         var bad: u8 = 0;
         while (e < n and src[e] != '}') : (e += 1) {
             const h = hex_lut[src[e]];
             bad |= h;
             cp = (cp << 4) | (h & 0x0F);
+            if (cp > 0x10FFFF) {
+                // Keep the full escape span for the invalid token.
+                const tail = src[e..n];
+                const end = if (std.mem.indexOfScalar(u8, tail, '}')) |close| e + @as(u32, @intCast(close)) + 1 else n;
+                return .{ .cp = 0, .end = end, .ok = false };
+            }
         }
         const closed = e < n and src[e] == '}';
+        const nonempty = e > start;
         if (closed) e += 1;
-        return .{ .cp = cp, .end = e, .ok = closed and (bad & 0xF0) == 0 };
-    } else if (e + 4 <= n) {
+        return .{ .cp = cp, .end = e, .ok = closed and nonempty and (bad & 0xF0) == 0 };
+    } else if (n - e >= 4) {
         const h0 = hex_lut[src[e]];
         const h1 = hex_lut[src[e + 1]];
         const h2 = hex_lut[src[e + 2]];
@@ -205,6 +213,7 @@ fn decodedIsKeyword(src: []const u8, start: u32, end: u32) bool {
     while (raw_i < end) {
         if (src[raw_i] == '\\' and raw_i + 1 < end and src[raw_i + 1] == 'u') {
             const esc = parseUnicodeEscape(src, raw_i, end);
+            if (!esc.ok) return false;
             acc.push(esc.cp);
             raw_i = esc.end;
         } else {
@@ -1134,4 +1143,19 @@ fn tokenizeScalarImpl(
     toks.len = t_len;
     try toks.append(alloc, .{ .tag = .eof, .start = n, .len = 0, .has_newline_before = saw_nl });
     return toks;
+}
+
+test "braced Unicode escape scalar bounds" {
+    const cases = .{
+        .{ "\\u{0}", @as(?u32, 0) },
+        .{ "\\u{000061}", @as(?u32, 'a') },
+        .{ "\\u{10FFFF}", @as(?u32, 0x10FFFF) },
+        .{ "\\u{110000}", @as(?u32, null) },
+        .{ "\\u{}", @as(?u32, null) },
+    };
+    inline for (cases) |case| {
+        const escape = parseUnicodeEscape(case[0], 0, case[0].len);
+        try std.testing.expectEqual(@as(u32, case[0].len), escape.end);
+        try std.testing.expectEqual(case[1], if (escape.ok) escape.cp else null);
+    }
 }

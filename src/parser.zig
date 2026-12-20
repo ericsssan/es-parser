@@ -49,70 +49,45 @@ pub fn isAlwaysReservedStr(text: []const u8) bool {
 /// Resolve \uXXXX and \u{XXXX} escapes in identifier text.
 /// Returns the resolved string as a slice of `buf`, or null if invalid.
 pub fn resolveUnicodeEscapesParser(text: []const u8, buf: *[256]u8) ?[]const u8 {
-    var out_len: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (text[i] == '\\' and i + 1 < text.len and text[i + 1] == 'u') {
-            i += 2;
-            var codepoint: u32 = 0;
-            if (i < text.len and text[i] == '{') {
-                i += 1;
-                while (i < text.len and text[i] != '}') {
-                    const d = text[i];
-                    const val: u32 = if (d >= '0' and d <= '9') d - '0'
-                        else if (d >= 'a' and d <= 'f') d - 'a' + 10
-                        else if (d >= 'A' and d <= 'F') d - 'A' + 10
-                        else return null;
-                    codepoint = codepoint * 16 + val;
-                    i += 1;
-                }
-                if (i < text.len) i += 1;
-            } else {
-                var count: u32 = 0;
-                while (count < 4 and i < text.len) {
-                    const d = text[i];
-                    const val: u32 = if (d >= '0' and d <= '9') d - '0'
-                        else if (d >= 'a' and d <= 'f') d - 'a' + 10
-                        else if (d >= 'A' and d <= 'F') d - 'A' + 10
-                        else return null;
-                    codepoint = codepoint * 16 + val;
-                    i += 1;
-                    count += 1;
-                }
-                if (count != 4) return null;
-            }
-            // Encode as UTF-8
-            if (codepoint < 0x80) {
-                if (out_len >= buf.len) return null;
-                buf[out_len] = @intCast(codepoint);
-                out_len += 1;
-            } else if (codepoint < 0x800) {
-                if (out_len + 2 > buf.len) return null;
-                buf[out_len] = @intCast(0xC0 | (codepoint >> 6));
-                buf[out_len + 1] = @intCast(0x80 | (codepoint & 0x3F));
-                out_len += 2;
-            } else if (codepoint < 0x10000) {
-                if (out_len + 3 > buf.len) return null;
-                buf[out_len] = @intCast(0xE0 | (codepoint >> 12));
-                buf[out_len + 1] = @intCast(0x80 | ((codepoint >> 6) & 0x3F));
-                buf[out_len + 2] = @intCast(0x80 | (codepoint & 0x3F));
-                out_len += 3;
-            } else {
-                if (out_len + 4 > buf.len) return null;
-                buf[out_len] = @intCast(0xF0 | (codepoint >> 18));
-                buf[out_len + 1] = @intCast(0x80 | ((codepoint >> 12) & 0x3F));
-                buf[out_len + 2] = @intCast(0x80 | ((codepoint >> 6) & 0x3F));
-                buf[out_len + 3] = @intCast(0x80 | (codepoint & 0x3F));
-                out_len += 4;
-            }
-        } else {
-            if (out_len >= buf.len) return null;
-            buf[out_len] = text[i];
-            out_len += 1;
+    const len = decodeIdentifierEscapes(text, buf, false) orelse return null;
+    return buf[0..len];
+}
+
+fn decodeIdentifierEscapes(text: []const u8, out: []u8, truncate: bool) ?usize {
+    const end = std.math.cast(u32, text.len) orelse return null;
+    var i: u32 = 0;
+    var written: usize = 0;
+    while (i < end) {
+        if (truncate and written == out.len) break;
+        if (text[i] != '\\') {
+            if (written == out.len) return null;
+            out[written] = text[i];
+            written += 1;
             i += 1;
+            continue;
         }
+        if (end - i < 2 or text[i + 1] != 'u') return null;
+        const escape = scalar_lexer.parseUnicodeEscape(text, i, end);
+        if (!escape.ok) return null;
+        i = escape.end;
+        var utf8: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(@intCast(escape.cp), &utf8) catch return null;
+        if (len > out.len - written) {
+            if (truncate) continue;
+            return null;
+        }
+        @memcpy(out[written..][0..len], utf8[0..len]);
+        written += len;
     }
-    return buf[0..out_len];
+    return written;
+}
+
+test "identifier decoding validates Unicode scalars" {
+    var buf: [256]u8 = undefined;
+    const valid = resolveUnicodeEscapesParser("\\u{000061}\\u{10FFFF}", &buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("a\u{10FFFF}", valid);
+    try std.testing.expect(resolveUnicodeEscapesParser("\\u{110000}", &buf) == null);
+    try std.testing.expect(resolveUnicodeEscapesParser("\\uD800", &buf) == null);
 }
 
 pub const Error = error{ParseError} || std.mem.Allocator.Error;
@@ -4057,8 +4032,8 @@ pub const Parser = struct {
         var abuf: [256]u8 = undefined;
         var bbuf: [256]u8 = undefined;
         if (a.len > abuf.len or b.len > bbuf.len) return std.mem.eql(u8, a, b);
-        const al = decodeIdentForCompare(a, &abuf);
-        const bl = decodeIdentForCompare(b, &bbuf);
+        const al = decodeIdentifierEscapes(a, &abuf, false) orelse return false;
+        const bl = decodeIdentifierEscapes(b, &bbuf, false) orelse return false;
         return std.mem.eql(u8, abuf[0..al], bbuf[0..bl]);
     }
 
@@ -5287,11 +5262,11 @@ pub const Parser = struct {
             for (refs_slice) |hash_tok| {
                 if (!self.tokenExists(hash_tok + 1)) continue;
                 const name = self.tokenText(hash_tok + 1);
-                const ref_len = decodeIdentForCompare(name, &ref_buf);
+                const ref_len = try self.decodeIdentForCompare(name, &ref_buf);
                 const ref_norm = ref_buf[0..ref_len];
                 var found = false;
                 for (decls_in_scope) |d| {
-                    const dl = decodeIdentForCompare(d, &decl_buf);
+                    const dl = try self.decodeIdentForCompare(d, &decl_buf);
                     if (std.mem.eql(u8, decl_buf[0..dl], ref_norm)) { found = true; break; }
                 }
                 if (!found) {
@@ -7976,73 +7951,13 @@ pub const Parser = struct {
         }
     }
 
-    /// Decode \\uHHHH / \\u{N} escapes in an identifier-text byte sequence into
-    /// the provided buffer. Returns the decoded length. Used to canonicalize
-    /// private-name identifiers (`#\\u0061` and `#a` must compare equal).
-    pub fn decodeIdentForCompare(text: []const u8, out: []u8) usize {
-        var i: usize = 0;
-        var w: usize = 0;
-        while (i < text.len and w < out.len) {
-            if (text[i] != '\\' or i + 1 >= text.len or text[i + 1] != 'u') {
-                out[w] = text[i];
-                w += 1;
-                i += 1;
-                continue;
-            }
-            i += 2; // past \u
-            var cp: u32 = 0;
-            if (i < text.len and text[i] == '{') {
-                i += 1;
-                while (i < text.len and text[i] != '}') : (i += 1) {
-                    const c = text[i];
-                    const d: u32 = if (c >= '0' and c <= '9') c - '0'
-                        else if (c >= 'a' and c <= 'f') c - 'a' + 10
-                        else if (c >= 'A' and c <= 'F') c - 'A' + 10
-                        else 0;
-                    cp = cp * 16 + d;
-                }
-                if (i < text.len) i += 1;
-            } else if (i + 4 <= text.len) {
-                var k: usize = 0;
-                while (k < 4) : (k += 1) {
-                    const c = text[i + k];
-                    const d: u32 = if (c >= '0' and c <= '9') c - '0'
-                        else if (c >= 'a' and c <= 'f') c - 'a' + 10
-                        else if (c >= 'A' and c <= 'F') c - 'A' + 10
-                        else 0;
-                    cp = cp * 16 + d;
-                }
-                i += 4;
-            } else {
-                continue;
-            }
-            // UTF-8 encode the codepoint into out.
-            if (cp < 0x80) {
-                if (w < out.len) { out[w] = @intCast(cp); w += 1; }
-            } else if (cp < 0x800) {
-                if (w + 2 <= out.len) {
-                    out[w] = @intCast(0xC0 | (cp >> 6));
-                    out[w + 1] = @intCast(0x80 | (cp & 0x3F));
-                    w += 2;
-                }
-            } else if (cp < 0x10000) {
-                if (w + 3 <= out.len) {
-                    out[w] = @intCast(0xE0 | (cp >> 12));
-                    out[w + 1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
-                    out[w + 2] = @intCast(0x80 | (cp & 0x3F));
-                    w += 3;
-                }
-            } else {
-                if (w + 4 <= out.len) {
-                    out[w] = @intCast(0xF0 | (cp >> 18));
-                    out[w + 1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
-                    out[w + 2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
-                    out[w + 3] = @intCast(0x80 | (cp & 0x3F));
-                    w += 4;
-                }
-            }
-        }
-        return w;
+    pub fn decodeIdentForCompare(self: *Parser, text: []const u8, out: []u8) Error!usize {
+        // Private-name comparisons retain their fixed-size buffers. Parameters
+        // pass a buffer sized to the full source name.
+        return decodeIdentifierEscapes(text, out, true) orelse {
+            try self.emitError("Invalid Unicode escape in identifier");
+            return error.ParseError;
+        };
     }
 
     /// Add `name` to the list of exported names; emit error and return on dup.
@@ -8948,7 +8863,8 @@ pub const Parser = struct {
         for (names.items) |*name| {
             if (std.mem.indexOfScalar(u8, name.*, '\\') != null) {
                 const decoded = try decoded_names.allocator().alloc(u8, name.len);
-                name.* = decoded[0..decodeIdentForCompare(name.*, decoded)];
+                const len = try self.decodeIdentForCompare(name.*, decoded);
+                name.* = decoded[0..len];
             }
         }
         if (names.items.len > unique_params_scan_max) {
