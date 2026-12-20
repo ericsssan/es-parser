@@ -6837,11 +6837,10 @@ pub const Parser = struct {
             is_type_import = true;
         }
 
-        // Default import: `import x from '...'`. The binding name accepts
-        // identifiers and TS contextual keywords — `import type from 'a';` is
-        // valid (default import named `type`), distinct from the `import type
-        // {...}` modifier form (handled above when followed by `{`/`*`/ident).
-        const def_import_starts = (self.peek() == .identifier) or
+        // `async` can also be a default import binding in JavaScript.
+        // In TypeScript, `import type from 'a';` binds `type` as a name,
+        // distinct from the type-only import modifier handled above.
+        const def_import_starts = (self.peek() == .identifier or self.peek() == .kw_async) or
             (self.is_ts and (self.peek().isTsContextualKeyword() or
                 self.peek() == .kw_as or self.peek() == .kw_from) and
                 self.peekAt(1) == .kw_from);
