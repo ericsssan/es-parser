@@ -198,6 +198,8 @@ fn addConformanceRunner(
     const legacy_args: ?[]const []const u8 = if (@hasField(std.Build, "args")) b.args else null;
     if (fixture) |path| {
         cmd.addArg(path);
+        // Test262 also accepts a file list when invoked directly.
+        if (std.mem.eql(u8, name, "test262_runner")) cmd.addArg("--require-directory");
     } else if (legacy_args) |args| {
         cmd.addArgs(args);
     } else {
