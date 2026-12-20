@@ -1248,6 +1248,23 @@ test "#14 valid regexes still parse cleanly with no diagnostic" {
     }
 }
 
+test "#96 regex u flag accepts a trailing hyphen after a class escape" {
+    var tree = try parseSource("const r = /[\\w-]/u;");
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+    try testing.expect(hasRegexLiteral(&tree));
+}
+
+test "#96 regex u flag rejects class escapes as range endpoints" {
+    const cases = [_][]const u8{ "const r = /[\\w-a]/u;", "const r = /[a-\\w]/u;" };
+    for (cases) |src| {
+        var tree = try parseSource(src);
+        defer tree.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), tree.errors.len);
+        try testing.expectEqualStrings("Invalid character class range in regular expression with u/v flag", tree.errors[0].message);
+    }
+}
+
 // ── Issue #15: labeled tuple members retain their name ──────────────────────
 
 const NamedMember = struct { label: []const u8, optional: bool };
