@@ -268,6 +268,36 @@ test "arrow function" {
     try expectNoErrors(&tree);
 }
 
+test "duplicate parameters compare complete decoded identifiers" {
+    const cases = [_]struct { params: []const u8, duplicate: bool }{
+        .{ .params = "a, b", .duplicate = false },
+        .{ .params = "a, a", .duplicate = true },
+        .{ .params = "aé, aè", .duplicate = false },
+        .{ .params = "aé, aé", .duplicate = true },
+        .{ .params = "a\\u00e9, a\\u{e8}", .duplicate = false },
+        .{ .params = "aé, a\\u{e9}", .duplicate = true },
+        .{ .params = "\\u0061, ...a", .duplicate = true },
+    };
+    for ([_][]const u8{
+        "x = (",
+        "x = (p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, ",
+    }) |prefix| {
+        for (cases) |case| {
+            const source = try std.fmt.allocPrint(testing.allocator, "{s}{s}) => 1;", .{ prefix, case.params });
+            defer testing.allocator.free(source);
+            var tree = try parseSource(source);
+            defer tree.deinit(testing.allocator);
+            errdefer std.debug.print("parameter fixture: {s}\n", .{source});
+            if (case.duplicate) {
+                try testing.expect(tree.errors.len > 0);
+                try testing.expect(std.mem.startsWith(u8, tree.errors[0].message, "Duplicate parameter name"));
+            } else {
+                try expectNoErrors(&tree);
+            }
+        }
+    }
+}
+
 test "arrow function with body" {
     var tree = try parseSource("const f = (x) => { return x * 2; };");
     defer tree.deinit(testing.allocator);
