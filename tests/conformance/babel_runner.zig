@@ -68,7 +68,12 @@ pub fn main(init: std.process.Init) !void {
         const is_error_test = opts.is_error or isErrorTestFromOutput(io, allocator, path);
 
         // Read and parse
-        const source = Io.Dir.cwd().readFileAlloc(io, path, allocator, Io.Limit.limited(2 * 1024 * 1024)) catch continue;
+        const source = Io.Dir.cwd().readFileAlloc(
+            io,
+            path,
+            allocator,
+            Io.Limit.limited(16 * 1024 * 1024),
+        ) catch |err| common.fatal("cannot read {s}: {s}", .{ path, @errorName(err) });
         defer allocator.free(source);
 
         // Detect module mode
@@ -330,7 +335,9 @@ fn readOptionsHierarchy(io: std.Io, allocator: std.mem.Allocator, input_path: []
                     result.source_type = .unambiguous;
                 }
             }
-        } else |_| {}
+        } else |err| {
+            if (err != error.FileNotFound) common.fatal("cannot read {s}: {s}", .{ opts_path, @errorName(err) });
+        }
 
         is_first_dir = false;
         while (end > 0 and input_path[end - 1] != '/') end -= 1;
