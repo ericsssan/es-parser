@@ -204,6 +204,11 @@ checks its suite-specific minimum input count. A custom run requires at least on
 `zig build test` always uses the bundled parser-tests corpus and its minimum
 count.
 
+The Babel runner limits fixture source reads to 16 MiB and exits with the fixture
+path and cause if a read fails. Optional local and inherited `options.json` files
+have a 64 KiB limit per file. Missing files are allowed. Any other read error
+causes the runner to exit with the options file path and cause.
+
 ## Support
 
 If you find es-parser useful, please consider:
