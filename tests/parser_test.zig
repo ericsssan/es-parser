@@ -326,6 +326,29 @@ test "import declaration" {
     try expectNoErrors(&tree);
 }
 
+test "ordinary default import" {
+    var tree = try parseModule("import value from \"x\";");
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+}
+
+test "default import still requires from and rejects await" {
+    for ([_][]const u8{
+        "import async \"x\";",
+        "import await from \"x\";",
+    }) |source| {
+        var tree = try parseModule(source);
+        defer tree.deinit(testing.allocator);
+        try testing.expect(tree.errors.len > 0);
+    }
+}
+
+test "async as a default import binding (#96)" {
+    var tree = try parseModule("import async from \"x\";");
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+}
+
 test "export declaration" {
     var tree = try parseModule("export const x = 42;");
     defer tree.deinit(testing.allocator);
