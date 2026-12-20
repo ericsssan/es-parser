@@ -4990,21 +4990,17 @@ fn parseFunctionExpression(p: *Parser) Error!NodeIndex {
     const is_generator = p.peek() == .asterisk;
     if (is_generator) _ = p.advance();
 
-    // Optional name (includes contextual keywords like yield/await when allowed).
+    // Optional name (includes get and, where allowed, yield/await).
     // Per spec, FunctionExpression uses BindingIdentifier[~Yield, ~Await], so
     // yield/await are only reserved when this function itself is a generator/async,
     // NOT when the enclosing function is.
-    const can_be_name = p.peek() == .identifier or p.peek() == .escaped_keyword or
-        (p.peek() == .kw_yield and !is_generator and !p.in_strict) or
-        (p.peek() == .kw_await and !p.is_module);
+    const name_tag = p.peek();
+    const can_be_name = name_tag == .identifier or name_tag == .escaped_keyword or name_tag == .kw_get or
+        (name_tag == .kw_yield and !is_generator and !p.in_strict) or
+        (name_tag == .kw_await and !p.is_module);
     const name_node: NodeIndex = if (can_be_name) blk: {
         try p.checkStrictBinding(p.tokIdx());
-        const name_tok = p.advance();
-        break :blk try p.addNode(.{
-            .tag = .identifier,
-            .main_token = name_tok,
-            .data = .{ .lhs = .none, .rhs = .none },
-        });
+        break :blk try parseIdentifier(p);
     } else .none;
 
     // Set generator flag BEFORE parsing params — yield is reserved in generator params
