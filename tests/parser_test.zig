@@ -250,6 +250,29 @@ test "function declaration" {
     try expectNoErrors(&tree);
 }
 
+test "contextual get: object property with a function named get (#96)" {
+    const source = "({get: function get(){}})";
+    var script = try parseSource(source);
+    defer script.deinit(testing.allocator);
+    try expectNoErrors(&script);
+
+    var module = try parseModule(source);
+    defer module.deinit(testing.allocator);
+    try expectNoErrors(&module);
+}
+
+test "contextual get: ordinary object properties" {
+    var tree = try parseSource("({get: function named(){}, other: function(){}})");
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+}
+
+test "contextual get: object getter and setter" {
+    var tree = try parseSource("({get value(){ return 1; }, set value(v){}})");
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+}
+
 test "async function" {
     var tree = try parseSource("async function foo() { await bar(); }");
     defer tree.deinit(testing.allocator);
