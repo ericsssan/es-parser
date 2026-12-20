@@ -497,7 +497,8 @@ fn JsxState(comptime enabled: bool) type {
     if (!enabled) return struct {};
     return struct {
         in_text: bool = false,
-        closing: bool = false, // the `<` just seen begins a closing tag `</…`
+        after_body_less_than: bool = false, // waiting for the first token after a body `<`
+        closing: bool = false, // the slash of a closing tag has been emitted
         sp: u32 = 0,
         frame_inline: [64]u32 = undefined,
         frame_ptr: [*]u32 = undefined,
@@ -605,7 +606,7 @@ fn tokenizeScalarImpl(
     // context). `<tag>` pushes BODY, `</tag>` pops it; `{` inside a body pushes EXPR
     // and its matching `}` pops it (the frame's low bits count nested object/block
     // braces so the right `}` closes the container). `in_text` caches "top frame is a
-    // BODY and we are outside any tag header" — the single bit the hot loop tests.
+    // BODY and we are outside any tag header or pending tag" for the hot loop.
     //
     // The whole struct is comptime-empty when jsx_text_mode is false, so the non-JSX
     // (and TSX) instantiation of this worker carries none of it — no frame array on
@@ -785,9 +786,11 @@ fn tokenizeScalarImpl(
                 // Line comment.
                 if (i + 1 < n and src[i + 1] == '/') {
                     const ce = lineTerminatorScan(src, i + 2, n);
-                    // JSX: a `//` inside JSX text content (line also contains `</`)
-                    // is literal text, not a comment. Skip both slashes.
-                    if (is_jsx and !(i > 0 and src[i - 1] == '/')) {
+                    // The TSX text heuristic treats a `//` before `</` on the same
+                    // line as literal text. In a known JSX closing header, it is trivia.
+                    if (is_jsx and !(jsx_text_mode and (jx.after_body_less_than or jx.closing)) and
+                        !(i > 0 and src[i - 1] == '/'))
+                    {
                         var k = i + 2;
                         while (k + 1 < ce) : (k += 1) {
                             if (src[k] == '<' and src[k + 1] == '/') {
@@ -1002,24 +1005,25 @@ fn tokenizeScalarImpl(
                 // Full JSX structure tracking (element bodies + expression containers)
                 // so body text becomes jsx_text tokens (#61). Compiled only into the
                 // plain-JSX instantiation.
+                const after_body_less_than = jx.after_body_less_than;
+                jx.after_body_less_than = false;
                 switch (tag) {
                     .less_than => {
                         // In a body a `<` is always a tag (text can't contain a bare
                         // `<`); elsewhere fall back to the expression-position heuristic.
                         if (jx.in_text or Lex.regexAllowed(prev)) {
                             const nb: u8 = if (i < n) src[i] else 0;
-                            if (nb == '/') {
-                                // Closing tag `</…>` — only meaningful inside a body.
-                                if (jx.sp > 0 and (jx.frame_ptr[jx.sp - 1] & JSX_EXPR_BIT) == 0) {
-                                    jx.closing = true;
-                                    jsx_tag_depth += 1; // header until the matching `>`
-                                }
-                            } else {
-                                const opens = nb == '>' or nb == '_' or nb == '$' or
-                                    (nb >= 'a' and nb <= 'z') or (nb >= 'A' and nb <= 'Z') or nb >= 0x80;
-                                if (opens) jsx_tag_depth += 1;
-                            }
+                            // In a body, let the lexer skip trivia before deciding
+                            // whether this is a closing tag. High bytes may be whitespace.
+                            jx.after_body_less_than = jx.in_text;
+                            const opens = nb == '>' or nb == '_' or nb == '$' or
+                                (nb >= 'a' and nb <= 'z') or (nb >= 'A' and nb <= 'Z') or nb >= 0x80;
+                            if (opens) jsx_tag_depth += 1;
                         }
+                    },
+                    .slash => if (after_body_less_than) {
+                        jx.closing = true;
+                        jsx_tag_depth = 1;
                     },
                     .l_brace => {
                         if (jsx_tag_depth > 0) {
@@ -1087,7 +1091,7 @@ fn tokenizeScalarImpl(
                 // Recompute the hot-loop text-context bit: top frame is a body and we
                 // are outside any tag header / attribute brace.
                 jx.in_text = jx.sp > 0 and (jx.frame_ptr[jx.sp - 1] & JSX_EXPR_BIT) == 0 and
-                    jsx_tag_depth == 0 and jsx_brace_nest == 0;
+                    jsx_tag_depth == 0 and jsx_brace_nest == 0 and !jx.after_body_less_than;
             } else {
                 // TSX / non-text JSX: only the opening-tag-header depth and attribute
                 // brace nesting needed to classify attribute strings (identical to the
