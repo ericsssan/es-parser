@@ -721,76 +721,6 @@ fn isYieldTerminator(tag: TokenTag) bool {
     };
 }
 
-/// Arrow parameter lists longer than this check for duplicate names with a
-/// hash set instead of `hasDuplicateParam`'s scan of every earlier parameter,
-/// which is quadratic in the list length. Short lists (nearly all real code)
-/// keep the allocation-free scan.
-const arrow_dup_scan_max_params = 16;
-
-/// The text `hasDuplicateParam` compares for a parameter name token: its
-/// leading run of ASCII identifier characters, or null when that run is empty
-/// or reaches the end of the source (such a name never matches anything).
-/// Two names are duplicates under `hasDuplicateParam` exactly when both keys
-/// are non-null and equal, so the hash-set path gives the same answers.
-fn arrowParamNameKey(p: *Parser, tok: TokenIndex) ?[]const u8 {
-    const name = p.source[p.tok_starts_ptr[tok]..];
-    var len: usize = 0;
-    while (len < name.len and isIdentChar(name[len])) : (len += 1) {}
-    if (len == 0 or len == name.len) return null;
-    return name[0..len];
-}
-
-/// The name token `hasDuplicateParam` compares an earlier parameter by: a plain
-/// identifier, or the identifier target of a rest/spread element.
-fn arrowParamNameTok(p: *Parser, node: NodeIndex) ?TokenIndex {
-    const tag = p.node_tags_ptr[node.toInt()];
-    if (tag == .identifier) return p.node_main_token_ptr[node.toInt()];
-    if (tag == .rest_element or tag == .spread_element) {
-        const d = p.node_data_ptr[node.toInt()];
-        if (d.lhs != .none and p.node_tags_ptr[d.lhs.toInt()] == .identifier) {
-            return p.node_main_token_ptr[d.lhs.toInt()];
-        }
-    }
-    return null;
-}
-
-/// Check if a token index appears as an identifier param earlier in the list.
-fn hasDuplicateParam(p: *Parser, params: []const u32, current_idx: usize, tok: TokenIndex) bool {
-    const name = p.source[p.tok_starts_ptr[tok]..];
-    for (params[0..current_idx]) |other_raw| {
-        const other = NodeIndex.fromInt(other_raw);
-        var other_tok: ?TokenIndex = null;
-        const other_tag = p.node_tags_ptr[other.toInt()];
-        if (other_tag == .identifier) {
-            other_tok = p.node_main_token_ptr[other.toInt()];
-        } else if (other_tag == .rest_element or other_tag == .spread_element) {
-            const d = p.node_data_ptr[other.toInt()];
-            if (d.lhs != .none and p.node_tags_ptr[d.lhs.toInt()] == .identifier) {
-                other_tok = p.node_main_token_ptr[d.lhs.toInt()];
-            }
-        }
-        if (other_tok) |ot| {
-            const other_name = p.source[p.tok_starts_ptr[ot]..];
-            // Compare identifier text (up to non-ident char)
-            var len: usize = 0;
-            while (len < name.len and len < other_name.len and isIdentChar(name[len]) and isIdentChar(other_name[len])) : (len += 1) {}
-            if (len > 0 and len < name.len and !isIdentChar(name[len]) and len < other_name.len and !isIdentChar(other_name[len])) {
-                const n1 = name[0..len];
-                const n2 = other_name[0..len];
-                if (std.mem.eql(u8, n1, n2)) return true;
-            }
-        }
-    }
-    return false;
-}
-
-fn isIdentChar(c: u8) bool {
-    return switch (c) {
-        'a'...'z', 'A'...'Z', '0'...'9', '_', '$' => true,
-        else => false,
-    };
-}
-
 // ── Pattern validation ───────────────────────────────────────────────
 
 pub fn validatePattern(p: *Parser, node: NodeIndex) Error!void {
@@ -3769,14 +3699,6 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
     if (p.peek() == .arrow and !p.isOnNewLine() and p.allow_arrow) {
         const params = p.scratchSlice(scratch_top);
 
-        // Names of the parameters validated so far, for long lists only (see
-        // `arrow_dup_scan_max_params`). Filled at the end of each iteration so
-        // a parameter is checked against the earlier ones only, as the scan does.
-        const use_name_set = !p.is_ts and params.len > arrow_dup_scan_max_params;
-        var seen_names: std.StringHashMapUnmanaged(void) = .empty;
-        defer seen_names.deinit(p.gpa);
-        if (use_name_set) try seen_names.ensureTotalCapacity(p.gpa, @intCast(params.len));
-
         // Validate arrow parameters
         for (params, 0..) |node_raw, idx| {
             const param_node = NodeIndex.fromInt(node_raw);
@@ -3786,19 +3708,6 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
             }
             const param_tag = p.node_tags_ptr[param_node.toInt()];
             switch (param_tag) {
-                .identifier => {
-                    if (!p.is_ts) {
-                        const tok = p.node_main_token_ptr[param_node.toInt()];
-                        const dup = if (use_name_set)
-                            (if (arrowParamNameKey(p, tok)) |key| seen_names.contains(key) else false)
-                        else
-                            hasDuplicateParam(p, params, idx, tok);
-                        if (dup) {
-                            try p.emitError("Duplicate parameter name in arrow function");
-                            return p.makeErrorNode();
-                        }
-                    }
-                },
                 .assign, .assignment_pattern => {
                     // Recurse into LHS pattern for inner-parens validation.
                     validateArrowParam(p, param_node) catch {
@@ -3856,17 +3765,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
                                 try p.emitError("Rest parameter may not have a default initializer");
                                 return p.makeErrorNode();
                             }
-                            if (rest_tag == .identifier) {
-                                const rest_tok = p.node_main_token_ptr[rest_data.lhs.toInt()];
-                                const dup = if (use_name_set)
-                                    (if (arrowParamNameKey(p, rest_tok)) |key| seen_names.contains(key) else false)
-                                else
-                                    hasDuplicateParam(p, params, idx, rest_tok);
-                                if (dup) {
-                                    try p.emitError("Duplicate parameter name in arrow function");
-                                    return p.makeErrorNode();
-                                }
-                            } else {
+                            if (rest_tag != .identifier) {
                                 validateArrowParam(p, rest_data.lhs) catch {
                                     return p.makeErrorNode();
                                 };
@@ -3895,13 +3794,6 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
                     return p.makeErrorNode();
                 },
                 else => {},
-            }
-            // Record this parameter's name (with its tag as validated, e.g. a
-            // bare `yield` now an identifier) for the checks of later ones.
-            if (use_name_set) {
-                if (arrowParamNameTok(p, param_node)) |name_tok| {
-                    if (arrowParamNameKey(p, name_tok)) |key| seen_names.putAssumeCapacity(key, {});
-                }
             }
         }
 

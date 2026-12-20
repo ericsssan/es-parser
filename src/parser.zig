@@ -8941,6 +8941,16 @@ pub const Parser = struct {
             const p = NodeIndex.fromInt(self.extra_data.items[i]);
             try self.collectParamNames(p, names);
         }
+        // Plain names already borrow their full token text. Keep decoded names
+        // alive through both the pairwise scan and the hash-set check.
+        var decoded_names = std.heap.ArenaAllocator.init(self.gpa);
+        defer decoded_names.deinit();
+        for (names.items) |*name| {
+            if (std.mem.indexOfScalar(u8, name.*, '\\') != null) {
+                const decoded = try decoded_names.allocator().alloc(u8, name.len);
+                name.* = decoded[0..decodeIdentForCompare(name.*, decoded)];
+            }
+        }
         if (names.items.len > unique_params_scan_max) {
             // Long lists: one hash-set pass instead of comparing every pair,
             // which is quadratic in the number of parameter names.
