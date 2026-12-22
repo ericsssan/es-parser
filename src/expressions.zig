@@ -1488,7 +1488,7 @@ fn validateRegexNamedGroups(p: *Parser, body: []const u8, is_unicode: bool) Erro
     }
 }
 
-/// In u/v mode, class ranges X-Y cannot have class-escape (\\d, \\D, \\s, \\S,
+/// With the u flag, class ranges X-Y cannot have class-escape (\\d, \\D, \\s, \\S,
 /// \\w, \\W) or property-escape (\\p{...}) on either side.
 fn validateRegexClassRangesUnicode(p: *Parser, body: []const u8) Error!void {
     var i: usize = 0;
@@ -1567,6 +1567,11 @@ fn validateRegexClassRangesUnicode(p: *Parser, body: []const u8) Error!void {
                 continue;
             }
             if (ch == '-') {
+                // A hyphen immediately before the closing bracket is literal.
+                if (i + 1 < body.len and body[i + 1] == ']') {
+                    i += 1;
+                    break;
+                }
                 if (prev_is_class_escape) {
                     try p.emitError("Invalid character class range in regular expression with u/v flag");
                     return error.ParseError;
