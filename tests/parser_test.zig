@@ -28,9 +28,13 @@ fn parseSource(source: []const u8) !ast.Ast {
 }
 
 fn parseModule(source: []const u8) !ast.Ast {
+    return parseWithOptions(source, .{ .is_module = true });
+}
+
+fn parseWithOptions(source: []const u8, options: Parser.ParseOptions) !ast.Ast {
     var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .js);
     defer lr.deinit(testing.allocator);
-    return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .is_module = true }));
+    return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), options));
 }
 
 fn expectNodeTag(tree: *const ast.Ast, index: NodeIndex, expected: Node.Tag) !void {
@@ -48,6 +52,64 @@ test "empty program" {
     defer tree.deinit(testing.allocator);
     try expectNodeTag(&tree, .root, .root);
     try expectNoErrors(&tree);
+}
+
+test "private names in class methods (#96)" {
+    const sources = [_][]const u8{
+        "class A { #m; async f() { return this.#m; } }",
+        "class A { static #m; static async f() { return this.#m; } }",
+        "class A { #m; *f() { yield this.#m; } }",
+        "class A { #m; async *f() { yield this.#m; } }",
+        "class A { #m; async f() { return () => this.#m; } }",
+        "class A { #m; async f() { return this.#m?.x; } }",
+        "class A { #m; async f(obj) { return #m in obj; } }",
+        "class A { #m() {} async f() { return await this.#m(); } }",
+    };
+    for (sources) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Private-name parse failed for {s}\n", .{source});
+        try expectNoErrors(&tree);
+    }
+}
+
+test "undeclared private name in an async method is an error (#96)" {
+    var tree = try parseSource("class A { async f() { return this.#m; } }");
+    defer tree.deinit(testing.allocator);
+    for (tree.errors) |diagnostic| {
+        if (std.mem.indexOf(u8, diagnostic.message, "undeclared private name") != null) return;
+    }
+    return error.MissingUndeclaredPrivateNameDiagnostic;
+}
+
+test "global_return accepts top-level return in CommonJS (#96)" {
+    for ([_][]const u8{ "return 1;", "if (done) { return; }" }) |source| {
+        var tree = try parseWithOptions(source, .{ .global_return = true });
+        defer tree.deinit(testing.allocator);
+        try expectNoErrors(&tree);
+    }
+}
+
+test "return remains disallowed in scripts by default and in modules (#96)" {
+    const source = "return 1;";
+    var default_tree = try parseSource(source);
+    defer default_tree.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), default_tree.errors.len);
+    try testing.expectEqualStrings("'return' outside of function", default_tree.errors[0].message);
+
+    for ([_]bool{ false, true }) |global_return| {
+        var tree = try parseWithOptions(source, .{ .is_module = true, .global_return = global_return });
+        defer tree.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), tree.errors.len);
+        try testing.expectEqualStrings("'return' outside of function", tree.errors[0].message);
+    }
+}
+
+test "global_return does not allow return in class static blocks (#96)" {
+    var tree = try parseWithOptions("class A { static { return; } }", .{ .global_return = true });
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), tree.errors.len);
+    try testing.expectEqualStrings("'return' outside of function", tree.errors[0].message);
 }
 
 // ── Variable Declarations ───────────────────────────────

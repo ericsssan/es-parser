@@ -573,7 +573,8 @@ pub const Parser = struct {
     pub const ParseOptions = struct {
         language: Language = .js,
         is_module: bool = false,
-        /// parserOptions.ecmaFeatures.globalReturn (Node-CJS top-level).
+        /// Allow top-level return in script mode, as in Node.js CommonJS.
+        /// Ignored when `is_module` is true.
         global_return: bool = false,
         /// When non-null, overrides the strict mode that is otherwise implied by
         /// `is_module`. Use `false` for CommonJS/AMD/System modules that allow
@@ -3961,8 +3962,9 @@ pub const Parser = struct {
     pub fn parseReturnStatement(self: *Parser) Error!NodeIndex {
         const ret_tok = self.advance(); // eat 'return'
 
+        const allows_global_return = self.global_return and !self.is_module and !self.in_static_block;
         // TypeScript doesn't emit TS1108 for `return` inside a `with` body.
-        if (!self.in_function and !self.in_with) {
+        if (!self.in_function and !self.in_with and !allows_global_return) {
             try self.emitDiagnosticAtToken(ret_tok, "'return' outside of function", .{});
         }
 
