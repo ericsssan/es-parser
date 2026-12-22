@@ -108,6 +108,10 @@ var tree = try es.Parser.parseWithOptions(allocator, source, lr.tokens.slice(), 
 defer tree.deinit(allocator);
 ```
 
+For Node.js CommonJS sources, pass `.{ .global_return = true }` to
+`Parser.parseWithOptions` to allow top-level `return`. The option defaults to
+`false` and applies only in script mode (`.is_module = false`).
+
 JSX files (`.jsx`, `.tsx`) under the classic runtime call a factory for every
 element, so the parser adds a synthetic read reference to the import binding
 named by the factory. This keeps `import React from "react"` from looking

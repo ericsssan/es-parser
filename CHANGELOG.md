@@ -23,6 +23,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Top-level `return` in CommonJS (#96).** The existing
+  `ParseOptions.global_return` option now allows top-level `return` in script
+  mode. It defaults to `false` and has no effect in module mode.
 - **Regression test for diagnostics freed on TS speculation rollback (#124).**
   The leak reported against 0.2.14 (`<{id:number;}>(…)` and similar type
   assertions) was fixed in 0.2.15, which calls the existing
