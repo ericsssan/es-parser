@@ -23,6 +23,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Function and class names, Unicode regex classes, and private names (#139).**
+  Accept contextual names in the appropriate grammar contexts, validate Unicode
+  class hyphens and closing brackets, and resolve private names across nested
+  functions in a class.
+
 - **Top-level `return` in CommonJS (#96).** The existing
   `ParseOptions.global_return` option now allows top-level `return` in script
   mode. It defaults to `false` and has no effect in module mode.

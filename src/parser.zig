@@ -4781,35 +4781,12 @@ pub const Parser = struct {
             try self.emitDiagnostic(self.currentSpan(), "Generators are not allowed in an ambient context", .{});
         }
 
-        // Function name (required unless export default) — hoist peek to avoid
-        // re-reading the tag on every branch of this if-else chain.
-        const fn_name_tag = self.peek();
-        const name: NodeIndex = if (fn_name_tag == .identifier) blk: {
-            // Check strict-mode restrictions on function name
-            try self.checkStrictBinding(self.tokIdx());
-            break :blk try self.parseIdentifier();
-        } else if (fn_name_tag == .kw_yield and !self.in_generator and !self.in_strict and !self.is_ts) blk: {
-            break :blk try self.parseIdentifier();
-        } else if (fn_name_tag == .kw_await and
-            !self.is_module and
-            !(self.in_static_block and !self.in_function) and
-            (!self.in_async or (self.is_ts and !self.in_function and !self.is_module))) blk: {
-            break :blk try self.parseIdentifier();
-        } else if ((fn_name_tag == .kw_let or fn_name_tag == .kw_static or
-            fn_name_tag == .kw_implements or fn_name_tag == .kw_interface or
-            fn_name_tag == .kw_async) and !self.in_strict and !self.is_ts)
-        blk: {
-            break :blk try self.parseIdentifier();
-        } else if (fn_name_tag == .kw_get or fn_name_tag == .kw_set or
-            fn_name_tag == .kw_of or fn_name_tag == .kw_from or fn_name_tag == .kw_as or
-            fn_name_tag == .kw_target or fn_name_tag == .kw_meta)
-        blk: {
-            // Contextual keywords are valid binding names in any mode.
-            break :blk try self.parseIdentifier();
-        } else if (self.is_ts and (fn_name_tag.isTsContextualKeyword() or fn_name_tag == .kw_is))
-        blk: {
-            break :blk try self.parseIdentifier();
-        } else .none;
+        // Declaration names use the enclosing grammar parameters.
+        const name = try self.parseDeclarationName(
+            self.in_generator,
+            self.enclosingNameAwaitReserved(),
+            .function_declaration,
+        );
 
         if (name == .none and !self.in_export_default) {
             try self.emitDiagnostic(self.currentSpan(), "function declaration requires a name", .{});
@@ -4874,19 +4851,7 @@ pub const Parser = struct {
         defer { self.in_strict = prev_strict; self.syncYieldLex(); }
 
         if (self.in_strict and !prev_strict) {
-            // Function name must not be eval/arguments or strict-reserved in strict mode
-            if (name != .none) {
-                const fn_name_tok = self.node_main_token_ptr[name.toInt()];
-                const fn_name_text = self.tokenText(fn_name_tok);
-                if (std.mem.eql(u8, fn_name_text, "eval") or std.mem.eql(u8, fn_name_text, "arguments")) {
-                    try self.emitDiagnostic(self.currentSpan(), "'{s}' is not allowed as a function name in strict mode", .{fn_name_text});
-                    return error.ParseError;
-                }
-                if (!self.is_ts and self.isStrictReservedWord(fn_name_tok)) {
-                    try self.emitDiagnostic(self.currentSpan(), "'{s}' is not allowed as a function name in strict mode", .{fn_name_text});
-                    return error.ParseError;
-                }
-            }
+            try self.checkStrictDeclarationName(name);
             try self.checkParamsStrictMode(params);
             // ES2016+: 'use strict' directive forbidden when params are non-simple
             // (destructuring / default values / rest). In TypeScript, this is
@@ -4978,44 +4943,11 @@ pub const Parser = struct {
     pub fn parseClassDeclaration(self: *Parser) Error!NodeIndex {
         const class_tok = self.advance(); // eat 'class'
 
-        // Class name (required for declarations, optional for export default class / expressions).
-        // Class bodies are always strict mode — class name itself is also strict-mode-validated.
-        const name: NodeIndex = blk: {
-            const next = self.peek();
-            if (next == .identifier or next == .escaped_keyword) {
-                const tok_ix: u32 = self.tokIdx();
-                const id = try self.parseIdentifier();
-                // Strict reserved (let/yield/static/etc) via escape — reject.
-                if (self.isStrictReservedWord(tok_ix)) {
-                    try self.emitDiagnostic(self.currentSpan(),
-                        "'{s}' is not a valid class name in strict mode", .{self.tokenText(tok_ix)});
-                    return error.ParseError;
-                }
-                // `await` reserved in module / async function (escape form too).
-                if (self.is_module or self.in_async) {
-                    const t = self.tokenText(tok_ix);
-                    if (std.mem.indexOfScalar(u8, t, '\\') != null) {
-                        var rb: [256]u8 = undefined;
-                        if (resolveUnicodeEscapesParser(t, &rb)) |r| {
-                            if (std.mem.eql(u8, r, "await")) {
-                                try self.emitDiagnostic(self.currentSpan(),
-                                    "'await' cannot be used as identifier here", .{});
-                                return error.ParseError;
-                            }
-                        }
-                    }
-                }
-                break :blk id;
-            }
-            if (next == .kw_await and !self.in_async and !self.is_module and !(self.in_static_block and !self.in_function)) break :blk try self.parseIdentifier();
-            // Class is always strict mode — `yield` is never a valid class name.
-            if (next == .kw_yield) {
-                try self.emitDiagnostic(self.currentSpan(), "'yield' is not a valid class name in strict mode", .{});
-                return error.ParseError;
-            }
-            if (self.is_ts and next == .kw_abstract and self.peekAt(1) == .l_brace) break :blk try self.parseIdentifier();
-            break :blk .none;
-        };
+        const name = try self.parseDeclarationName(
+            self.in_generator,
+            self.enclosingNameAwaitReserved(),
+            .class,
+        );
 
         // class declaration requires a name (unless export default)
         if (name == .none and !self.in_export_default) {
@@ -8597,6 +8529,82 @@ pub const Parser = struct {
             .main_token = tok,
             .data = .{ .lhs = .none, .rhs = .none },
         });
+    }
+
+    pub fn enclosingNameAwaitReserved(self: *const Parser) bool {
+        // TypeScript permits top-level await expressions in scripts without
+        // reserving await as a binding name there.
+        return (self.in_static_block and !self.in_function) or
+            (self.in_async and (!self.is_ts or self.in_function));
+    }
+
+    /// A BindingIdentifier in a function or class header. Declaration names
+    /// inherit Yield/Await from their enclosing production, whereas function
+    /// expression names use the flags for the expression's own function kind.
+    pub fn parseDeclarationName(
+        self: *Parser,
+        yield_reserved: bool,
+        await_reserved: bool,
+        kind: enum { function_declaration, function_expression, class },
+    ) Error!NodeIndex {
+        const tok = self.tokIdx();
+        const tag = self.peek();
+        const name_tag = if (tag == .escaped_keyword) blk: {
+            var buffer: [256]u8 = undefined;
+            const text = resolveUnicodeEscapesParser(self.tokenText(tok), &buffer) orelse return .none;
+            break :blk Token.keywords.get(text) orelse .identifier;
+        } else tag;
+
+        if (self.is_ts) {
+            // Keep the TypeScript declaration restrictions and leave the
+            // implements clause available to an anonymous class.
+            if (kind == .function_declaration and
+                (name_tag == .kw_yield or name_tag == .kw_let or name_tag == .kw_static)) return .none;
+            if (kind == .class and tag == .kw_implements) return .none;
+        }
+
+        switch (name_tag) {
+            .identifier,
+            .kw_get, .kw_set, .kw_from, .kw_of, .kw_as, .kw_async,
+            .kw_target, .kw_meta,
+            .kw_let, .kw_static, .kw_interface, .kw_implements,
+            => {},
+            .kw_yield => if (yield_reserved) return .none,
+            .kw_await => if (await_reserved or self.is_module) return .none,
+            else => if (!name_tag.isTsContextualKeyword()) return .none,
+        }
+
+        if (kind == .class or self.in_strict) try self.checkStrictDeclarationNameToken(tok);
+        return self.parseIdentifier();
+    }
+
+    pub fn checkStrictDeclarationName(self: *Parser, name: NodeIndex) Error!void {
+        if (name != .none) try self.checkStrictDeclarationNameToken(self.node_main_token_ptr[name.toInt()]);
+    }
+
+    fn checkStrictDeclarationNameToken(self: *Parser, tok: TokenIndex) Error!void {
+        const text = self.tokenText(tok);
+        var buffer: [256]u8 = undefined;
+        const decoded = if (self.has_escape_ptr[tok])
+            resolveUnicodeEscapesParser(text, &buffer) orelse text
+        else
+            text;
+        if (isStrictReservedStr(decoded) or std.mem.eql(u8, decoded, "eval") or
+            std.mem.eql(u8, decoded, "arguments"))
+        {
+            try self.emitDiagnostic(self.currentSpan(), "'{s}' is not allowed as a binding name in strict mode", .{text});
+            return error.ParseError;
+        }
+    }
+
+    /// Private names are lexically scoped to the class body, including functions
+    /// that introduce their own super binding rules.
+    pub fn recordPrivateReference(self: *Parser, hash: TokenIndex) Error!void {
+        if (self.class_body_depth != 0) {
+            try self.private_refs.append(self.gpa, hash);
+        } else if (!self.is_ts) {
+            try self.emitError("Private name is only allowed inside a class body");
+        }
     }
 
     /// Check if a keyword tag is one of the "always reserved" keywords in JavaScript —
