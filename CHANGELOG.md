@@ -40,17 +40,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   symbol and reference ids can differ: an arrow's scope now comes before the
   scopes inside its parameters, and computed class methods add a scope.
   References in an arrow's parameter annotations and return type belong to the
-  arrow's scope. Duplicate parameters of a computed class method are an error.
-  With `diagnose_redeclare`, so is a `let`, `const` or `class` in the body that
-  repeats a parameter which had no binding before, or one of a computed class
-  method.
+  arrow's scope. A type there with the name of a parameter, as in
+  `type a = 1; (a: number): a => ...`, therefore resolves to the parameter, as
+  it already did in functions and methods (#150). Duplicate parameters of a
+  computed class method are an error. With `diagnose_redeclare`, so is a `let`,
+  `const` or `class` in the body that repeats a parameter which had no binding
+  before, or one of a computed class method.
 - **Rejected TypeScript readings leave no scopes or names behind (#144, #147).**
   In `(a = n < (b, c)) => a`, the parser first reads `<(b, c)` as type
   arguments. When it went back, the scope of that reading stayed open: `b` and
   `c` were declared as parameters, and the rest of the file belonged to that
   scope. The same happened with `f<<T>(a)`, `async<<T>(a)`, and, in code with
   syntax errors, with type arguments of JSX elements and decorators and with
-  JSDoc `?Type`. Reading the name of such a declaration could panic.
+  JSDoc `?Type`. Reading the name of a left-over declaration or reference could
+  panic.
 - **Computed keys in object literals inside class bodies (#141).**
   `class A { f = { [k]: 1 } }` parses, also in static blocks and computed
   member names. The object literals `{ [k] = 1 }` and, inside a class,
