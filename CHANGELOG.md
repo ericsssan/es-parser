@@ -29,6 +29,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unescaped `]` outside a class is now an error with the `u` or `v` flag, and so
   are invalid `v`-mode ranges and set operands such as `/[a-\w]/v` and
   `/[a-z&&b]/v`. Private names resolve through nested functions in a class.
+  Object methods no longer take `yield` and `await` from the outer function:
+  `async function f(){({m(){class await{}}})}` parses, and `await x` in that
+  method is an error. The heritage of a class expression is strict code.
+  Outside TypeScript ambient declarations, `eval` and `arguments` are errors
+  as class names, and a function whose body has `"use strict"` may not have a
+  strict-mode reserved name. The texts of some diagnostics changed.
 
 - **Top-level `return` in CommonJS (#96).** The existing
   `ParseOptions.global_return` option now allows top-level `return` in script
