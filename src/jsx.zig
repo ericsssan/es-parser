@@ -128,7 +128,7 @@ fn parseJsxOpeningElement(p: *Parser) Error!NodeIndex {
         {
             p.tok_i = saved_tok;
             p.truncateDiagnostics(saved_diag);
-            p.nodes.len = @intCast(saved_nodes);
+            p.truncateNodes(@intCast(saved_nodes));
             p.extra_data.shrinkRetainingCapacity(saved_extra);
             p.resetEventsTo(saved_ev);
         }

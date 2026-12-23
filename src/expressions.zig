@@ -3076,7 +3076,7 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
         p.resetEventsTo(ev_mark);
         p.tok_i = saved_tok;
         p.truncateDiagnostics(saved_diag);
-        p.nodes.len = @intCast(saved_nodes);
+        p.truncateNodes(@intCast(saved_nodes));
         p.extra_data.shrinkRetainingCapacity(saved_extra);
     }
 
@@ -3159,9 +3159,7 @@ fn parseAsyncFunctionExpression(p: *Parser, async_tok: TokenIndex) Error!NodeInd
     defer p.in_class_field = saved_cf_afe;
     defer p.in_class = saved_ic_afe;
 
-    p.emit_fn_type_params = true;
-    const async_fn_type_params = try p.parseOptionalTypeParameters();
-    p.emit_fn_type_params = false;
+    const async_fn_type_params = try p.parseFunctionTypeParameters();
     const saved_fp_afe = p.in_fn_params;
     defer p.in_fn_params = saved_fp_afe;
     const params_range = try parseFormalParameters(p);
@@ -3658,7 +3656,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
             if (saved_cc and p.peek() != .colon and can_snapshot) {
                 p.tok_i = saved_tok;
                 p.truncateDiagnostics(saved_diag_len);
-                p.nodes.len = @intCast(saved_nodes_len);
+                p.truncateNodes(@intCast(saved_nodes_len));
                 p.extra_data.shrinkRetainingCapacity(saved_extra_len);
                 p.resetEventsTo(saved_ev); // discard the speculative arrow's events
                 if (p.emit_scope_events) {
@@ -3691,7 +3689,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
             // Type didn't parse or no `=>` — backtrack the type annotation only.
             p.tok_i = saved_tok;
             p.truncateDiagnostics(saved_diag_len);
-            p.nodes.len = @intCast(saved_nodes_len);
+            p.truncateNodes(@intCast(saved_nodes_len));
             p.extra_data.shrinkRetainingCapacity(saved_extra_len);
             p.resetEventsTo(saved_ev); // discard the speculative return-type's events
         }
@@ -5029,9 +5027,7 @@ fn parseFunctionExpression(p: *Parser) Error!NodeIndex {
     p.decl_name_text = &.{};
     defer p.decl_name_text = saved_decl_name_fn;
 
-    p.emit_fn_type_params = true;
-    const fn_expr_type_params = try p.parseOptionalTypeParameters();
-    p.emit_fn_type_params = false;
+    const fn_expr_type_params = try p.parseFunctionTypeParameters();
     const params_range = try parseFormalParameters(p);
     p.in_fn_params = false; // body: yield/await valid in generator/async fn
     p.in_return_type = true;
@@ -7382,7 +7378,7 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
         p.resetEventsTo(param_ev_mark);
         p.tok_i = saved_tok;
         p.truncateDiagnostics(saved_diag);
-        p.nodes.len = @intCast(saved_nodes);
+        p.truncateNodes(@intCast(saved_nodes));
         p.extra_data.shrinkRetainingCapacity(saved_extra);
     }
 
@@ -7571,7 +7567,7 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
         p.record_tok_muts = prev_record;
         p.tok_i = saved_tok;
         p.diagnostics.shrinkRetainingCapacity(saved_diag_len);
-        p.nodes.len = @intCast(saved_nodes_len);
+        p.truncateNodes(@intCast(saved_nodes_len));
         p.extra_data.shrinkRetainingCapacity(saved_extra_len);
         p.resetEventsTo(saved_ev);
         return null;
@@ -7606,7 +7602,7 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
     p.record_tok_muts = prev_record;
     p.tok_i = saved_tok;
     p.truncateDiagnostics(saved_diag_len);
-    p.nodes.len = @intCast(saved_nodes_len);
+    p.truncateNodes(@intCast(saved_nodes_len));
     p.extra_data.shrinkRetainingCapacity(saved_extra_len);
     p.resetEventsTo(saved_ev);
     return null;

@@ -2700,3 +2700,29 @@ test "class bodies and object literals keep their own member syntax (#141)" {
         "x = { [k] = 1 };",
     }) |source| try expectIssue139Result(source, .ts, false, false);
 }
+
+test "sources that end inside a string: every token's text is in the source" {
+    for ([_][]const u8{
+        "import x from \"a\" with { \"k\\\"\": \"v\\\"\" };",
+        "export * from 'a\\'' with { 'k\\'': 'v\\'' };",
+        "x = { 'k\\'': \"v\\\"\", ['m\\'']() {} }; import('a\\'');",
+        "\"use strict\\\"\"; class A { 'k\\'' = 'v\\''; }",
+        "x = <a b=\"c\\\" d={'e\\''}>'f\\'</a>;",
+    }) |whole| {
+        for (0..whole.len + 1) |end| {
+            const source = try testing.allocator.dupe(u8, whole[0..end]);
+            defer testing.allocator.free(source);
+            for ([_]es_parser.token.Language{ .js, .jsx, .ts, .tsx }) |language| {
+                errdefer std.debug.print("{t}: {s}\n", .{ language, source });
+                var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, language);
+                defer lr.deinit(testing.allocator);
+                var tree = try Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = language, .is_module = true });
+                defer tree.deinit(testing.allocator);
+                for (lr.tokens.items(.tag), lr.tokens.items(.start), lr.tokens.items(.len), 0..) |tag, start, len, i| {
+                    if (tag == .eof) continue;
+                    try testing.expectEqualStrings(source[start..][0..len], tree.tokenText(@intCast(i)));
+                }
+            }
+        }
+    }
+}

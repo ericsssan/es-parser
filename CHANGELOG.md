@@ -23,6 +23,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Unterminated strings at the end of the file.** The token of a string
+  literal that ends the file with a backslash, as in `"k\`, now has the right
+  range: it ends where the source ends.
 - **Parameter bindings are the same for every kind of function (#144).**
   `({ a = 1 }) => a`, function expressions and object methods declared no
   binding for `a`. All functions now declare their parameters the way function
@@ -54,6 +57,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   syntax errors, with type arguments of JSX elements and decorators and with
   JSDoc `?Type`. Reading the name of a left-over declaration or reference could
   panic.
+- **Rejected TypeScript readings leave no parent links behind (#151).** In
+  `ok = n < (b = ({ c }: T) => q)`, the type reference `T` had a property of
+  the pattern as its parent instead of the type annotation.
+- **Type parameters after a rejected type parameter list (#151).** In
+  `q0 < { p: 1 < m }; class C { m<T>(v: T) {} y: T }`, the `T` of the method was
+  declared in the class scope, and `y: T` resolved to it. The same happened
+  after a syntax error in the type parameters of a function, interface or type
+  alias.
 - **Computed keys in object literals inside class bodies (#141).**
   `class A { f = { [k]: 1 } }` parses, also in static blocks and computed
   member names. The object literals `{ [k] = 1 }` and, inside a class,
