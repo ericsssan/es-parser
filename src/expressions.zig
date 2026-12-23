@@ -1523,7 +1523,7 @@ fn validateRegexClassRangesUnicode(p: *Parser, body: []const u8) Error!void {
             i += 1;
             const right_is_set = consumeUnicodeClassAtom(body, &i);
             if (left_is_set or right_is_set) {
-                try p.emitError("Invalid character class range in regular expression with u flag");
+                try p.emitError("Invalid character class range in regular expression with u/v flag");
                 return error.ParseError;
             }
         }
