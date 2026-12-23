@@ -1465,6 +1465,20 @@ pub const Parser = struct {
         }
     }
 
+    /// Cancel the declarations of `type_params`, parsed right after `mark`, for
+    /// what turned out to be type arguments. Declarations inside the arguments
+    /// that follow, as in `async<T>(x as { m<U>(): U })`, stay.
+    pub fn cancelTypeParamDeclares(self: *Parser, mark: u32, type_params: SubRange) void {
+        if (!self.emit_scope_events) return;
+        var i = type_params.start;
+        for (self.ev_ptr[mark..self.ev_len]) |*ev| {
+            if (i == type_params.end) return;
+            if (ev.kind != .declare or ev.node != self.extra_data.items[i]) continue;
+            ev.kind = .nop;
+            i += 1;
+        }
+    }
+
     /// Point `ref_event_idx` at the references in `[start, end)` after a move.
     pub fn reindexReferences(self: *Parser, start: u32, end: u32) void {
         for (self.ev_ptr[start..end], start..) |ev, i| {
@@ -5454,11 +5468,13 @@ pub const Parser = struct {
                     const saved_diag = self.diagnostics.items.len;
                     const saved_nodes = self.nodes.len;
                     const saved_extra = self.extra_data.items.len;
+                    const saved_ev = self.eventMark();
                     _ = typescript.parseTypeArguments(self) catch {
                         self.tok_i = saved_tok;
                         self.truncateDiagnostics(saved_diag);
                         self.nodes.len = @intCast(saved_nodes);
                         self.extra_data.shrinkRetainingCapacity(saved_extra);
+                        self.resetEventsTo(saved_ev);
                     };
                 }
                 // call: @dec() or @dec(args)
@@ -9560,14 +9576,15 @@ pub const Parser = struct {
 
     /// Snapshot of the mutable parse state that speculative parsing must be
     /// able to undo: token cursor plus the high-water marks of the diagnostic,
-    /// node, and extra_data buffers. Restoring rewinds the cursor and discards
-    /// anything appended since the snapshot. Used by TS type parsing to
-    /// backtrack a trial parse (e.g. conditional-type `extends`, JSDoc `?`/`!`).
+    /// node, extra_data, and scope event buffers. Restoring rewinds the cursor
+    /// and discards anything appended since the snapshot. Used by TS type
+    /// parsing to backtrack a trial parse (e.g. conditional-type `extends`, JSDoc `?`/`!`).
     pub const SpeculativeState = struct {
         tok_i: usize,
         diag_len: usize,
         nodes_len: usize,
         extra_len: usize,
+        ev_mark: u32,
     };
 
     pub fn saveSpeculative(self: *const Parser) SpeculativeState {
@@ -9576,6 +9593,7 @@ pub const Parser = struct {
             .diag_len = self.diagnostics.items.len,
             .nodes_len = self.nodes.len,
             .extra_len = self.extra_data.items.len,
+            .ev_mark = self.eventMark(),
         };
     }
 
@@ -9584,6 +9602,7 @@ pub const Parser = struct {
         self.truncateDiagnostics(s.diag_len);
         self.nodes.len = @intCast(s.nodes_len);
         self.extra_data.shrinkRetainingCapacity(s.extra_len);
+        self.resetEventsTo(s.ev_mark);
     }
 
     /// Truncate the diagnostics list to `len`, freeing the message strings of the

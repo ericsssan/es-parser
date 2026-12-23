@@ -2129,3 +2129,217 @@ test "parameter early errors apply to every function form (#144)" {
         }
     }
 }
+
+test "a computed class method is a function of its own (#144)" {
+    const source = "function f() { class A { [k](a) { var x; return; } } g(); }";
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .js);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .emit_events = true });
+    defer tree.deinit(testing.allocator);
+    var r = try semantic.SemanticAnalyzer.analyze(testing.allocator, &tree);
+    defer r.deinit(testing.allocator);
+    const a = findSymbolByKind(&r, "a", .parameter) orelse return error.SymbolNotFound;
+    const x = findSymbolByKind(&r, "x", .@"var") orelse return error.SymbolNotFound;
+    try testing.expectEqual(r.symbols.getScope(a), r.symbols.getScope(x));
+    try testing.expectEqual(es_parser.scope.ScopeKind.class, r.scopes.kind(r.scopes.parent(r.symbols.getScope(a))));
+    // The method's `return` does not end `f`.
+    for (0..r.references.count()) |i| {
+        const node = r.references.getNode(ReferenceId.fromInt(@intCast(i)));
+        if (std.mem.eql(u8, tree.nodeName(node), "g")) return testing.expect(r.node_reachable[node.toInt()] != 0);
+    }
+    return error.ReferenceNotFound;
+}
+
+// ── Rejected readings leave no scope events behind (#144, #147) ─────────────
+
+/// A TypeScript source with its tree and semantic result.
+const Analyzed = struct {
+    /// The tree borrows its tokens.
+    lexed: Lexer.TokenizeResult,
+    tree: es_parser.ast.Ast,
+    r: semantic.SemanticResult,
+
+    fn init(source: []const u8, language: Language) !Analyzed {
+        const allocator = testing.allocator;
+        var lr = try Lexer.tokenizeWithLanguage(allocator, source, language);
+        errdefer lr.deinit(allocator);
+        var tree = try Parser.parseWithOptions(allocator, source, lr.tokens.slice(), .{ .language = language, .emit_events = true });
+        errdefer tree.deinit(allocator);
+        return .{ .r = try semantic.SemanticAnalyzer.analyze(allocator, &tree), .tree = tree, .lexed = lr };
+    }
+
+    fn deinit(self: *Analyzed) void {
+        self.r.deinit(testing.allocator);
+        self.tree.deinit(testing.allocator);
+        self.lexed.deinit(testing.allocator);
+    }
+
+    /// Scopes still open at the end of the file.
+    fn openScopes(self: *const Analyzed) i64 {
+        var depth: i64 = 0;
+        for (self.tree.scope_events) |ev| switch (ev.kind) {
+            .scope_open => depth += 1,
+            .scope_close => depth -= 1,
+            else => {},
+        };
+        return depth;
+    }
+
+    fn countTag(self: *const Analyzed, tag: es_parser.ast.Node.Tag) usize {
+        return std.mem.count(es_parser.ast.Node.Tag, self.tree.nodes.items(.tag), &.{tag});
+    }
+
+    /// Read the name and span behind every symbol, reference and scope.
+    fn readAll(self: *const Analyzed) !void {
+        for (0..self.r.symbols.count()) |i| {
+            const node = self.r.symbols.getDeclNode(SymbolId.fromInt(@intCast(i)));
+            try testing.expect(node.toInt() < self.tree.nodes.len);
+            std.mem.doNotOptimizeAway(self.tree.nodeName(node).len + self.tree.nodeSpan(node).end);
+        }
+        for (0..self.r.references.count()) |i| {
+            const node = self.r.references.getNode(ReferenceId.fromInt(@intCast(i)));
+            try testing.expect(node.toInt() < self.tree.nodes.len);
+            std.mem.doNotOptimizeAway(self.tree.nodeName(node).len + self.tree.nodeSpan(node).end);
+        }
+        for (0..self.r.scopes.len()) |i| {
+            std.mem.doNotOptimizeAway(self.tree.nodeSpan(self.r.scopes.nodeId(ScopeId.fromInt(@intCast(i)))).end);
+        }
+    }
+};
+
+test "a rejected type argument reading leaves no scope or declaration (#144)" {
+    // `n < (b, c)` starts like the type arguments `n<(b, c) => T>`.
+    var failures: usize = 0;
+    for ([_][]const u8{ "(b, c)", "(b ? 1 : 2)", "(b = 1)" }) |operand| {
+        for ([_][2][]const u8{
+            .{ "const f = (a = n < ", ") => a;" },
+            .{ "const f = async (a = n < ", ") => a;" },
+            .{ "const f = ({ a = n < ", " }) => a;" },
+            .{ "function f(a = n < ", ") { return a; }" },
+            .{ "const f = function (a = n < ", ") { return a; };" },
+            .{ "class A { m(a = n < ", ") { return a; } }" },
+            .{ "const f = (a) => a; n < ", ";" },
+            .{ "if (n < ", ") { let a; }" },
+            .{ "for (let a = 0; n < ", "; a++) { a; }" },
+            .{ "while (n < ", ") { let a; }" },
+        }) |form| {
+            const source = try std.mem.concat(testing.allocator, u8, &.{ "let n = 1; ", form[0], operand, form[1], " a;" });
+            defer testing.allocator.free(source);
+            var t = try Analyzed.init(source, .ts);
+            defer t.deinit();
+            try testing.expectEqual(@as(usize, 0), t.tree.errors.len);
+            // The last `a` is outside the function or block that declares `a`.
+            var last: ReferenceId = undefined;
+            var last_start: u32 = 0;
+            for (0..t.r.references.count()) |i| {
+                const id = ReferenceId.fromInt(@intCast(i));
+                const start = t.tree.nodeSpan(t.r.references.getNode(id)).start;
+                if (start > last_start) {
+                    last = id;
+                    last_start = start;
+                }
+            }
+            try testing.expectEqual(source.len - 2, last_start);
+            if (t.openScopes() == 0 and findSymbol(&t.r, "b") == null and findSymbol(&t.r, "c") == null and
+                t.r.references.getScope(last).toInt() == 0 and !t.r.references.isResolved(last)) continue;
+            failures += 1;
+            std.debug.print("{d} open scopes: {s}\n", .{ t.openScopes(), source });
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "an async call keeps the type parameters declared in its arguments (#144)" {
+    for ([_][]const u8{
+        "async<number>(d as { m<T>(c: T): T });",
+        "async<number>(d as { <T>(c: T): T });",
+        "async<number>(d as { new <T>(c: T): T });",
+        "async<number>(d as <T>(c: T) => T);",
+        "async<number, string>(d as (e: <T>(c: T) => T) => void);",
+        "async<number>(0, d as { m<T>(c: T): T });",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var t = try Analyzed.init(source, .ts);
+        defer t.deinit();
+        try testing.expectEqual(@as(usize, 0), t.tree.errors.len);
+        const type_param = findSymbolByKind(&t.r, "T", .type_param) orelse return error.SymbolNotFound;
+        try testing.expectEqual(@as(u32, 2), t.r.symbols.getRefRange(type_param).len());
+        try testing.expectEqual(@as(?SymbolId, null), findSymbol(&t.r, "number"));
+        try testing.expectEqual(@as(?SymbolId, null), findSymbol(&t.r, "string"));
+        try testing.expectEqual(@as(i64, 0), t.openScopes());
+    }
+}
+
+test "`<<` that is not a generic function type stays a shift (#147)" {
+    for ([_][]const u8{ "f<<T>(a); let q = 1; q;", "async<<T>(a); let q = 1; q;" }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var t = try Analyzed.init(source, .ts);
+        defer t.deinit();
+        try testing.expectEqual(@as(usize, 0), t.tree.errors.len);
+        try testing.expectEqual(@as(usize, 0), t.countTag(.ts_instantiation_expr));
+        // `(f << T) > (a)`
+        const compare: u32 = @intCast(std.mem.indexOfScalar(es_parser.ast.Node.Tag, t.tree.nodes.items(.tag), .greater_than) orelse return error.NodeNotFound);
+        const operands = t.tree.nodeData(.fromInt(compare));
+        try testing.expectEqual(es_parser.ast.Node.Tag.shift_left, t.tree.nodeTag(operands.lhs));
+        try testing.expectEqual(es_parser.ast.Node.Tag.grouping_expr, t.tree.nodeTag(operands.rhs));
+        try testing.expectEqual(@as(u32, 1), t.r.scopes.len());
+        try testing.expectEqual(@as(u32, 1), t.r.symbols.count());
+        try testing.expectEqual(@as(i64, 0), t.openScopes());
+    }
+    var call = try Analyzed.init("f<<T>(a: T) => T>(b); let q = 1;", .ts);
+    defer call.deinit();
+    try testing.expectEqual(@as(usize, 0), call.tree.errors.len);
+    try testing.expectEqual(@as(usize, 1), call.countTag(.ts_instantiation_expr));
+    try testing.expectEqual(@as(usize, 1), call.countTag(.call_expr));
+    try testing.expectEqual(@as(usize, 0), call.countTag(.shift_left));
+    try expectSymbol(&call.r, "q", .let, .global);
+    try testing.expectEqual(@as(i64, 0), call.openScopes());
+}
+
+test "rejected type readings elsewhere leave no scope or declaration (#144)" {
+    for ([_]struct { source: []const u8, language: Language = .ts }{
+        .{ .source = "let a = <Foo<(b: c) => d ; e />; let q;", .language = .tsx }, // JSX type arguments
+        .{ .source = "class A { @g<(b, c)>() m() {} } let q;" }, // decorator type arguments
+        .{ .source = "let x: ?(b: c, ; let q;" }, // JSDoc `?Type`
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.source});
+        var t = try Analyzed.init(case.source, case.language);
+        defer t.deinit();
+        try testing.expect(t.tree.errors.len != 0);
+        try testing.expectEqual(@as(i64, 0), t.openScopes());
+        try testing.expectEqual(@as(u32, 0), countScopesOfKind(&t.r, .function));
+        try testing.expectEqual(@as(?SymbolId, null), findSymbolByKind(&t.r, "b", .parameter));
+        try expectSymbol(&t.r, "q", .let, .global);
+        try t.readAll();
+    }
+}
+
+test "declarations of a tree with syntax errors can be read (#144)" {
+    for ([_][]const u8{
+        "let n = 1; const f = (a = n < (b, c)) => a; a;",
+        "async<number>(d as { <T>(c: T): T; new <U>(c: U): U }, e as <V>(x: <W>(y: W) => V) => V);",
+        "class A { @g<(b: number, c) => void>() m(a) {} }",
+        "let a = <Foo<(b: c) => d> x={(e) => e} />;",
+        "let x: ?(a: B) => C;",
+        "f<<T>(a); async<<T>(a);",
+    }) |source| {
+        var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+        defer lr.deinit(testing.allocator);
+        const starts = lr.tokens.items(.start);
+        const lens = lr.tokens.items(.len);
+        for (starts, lens) |start, len| {
+            // Cut the source at each token, or replace the token.
+            for ([_]?[]const u8{ null, "", "<", "{", "(", "=>" }) |replacement| {
+                const tail = if (replacement == null) "" else source[start + len ..];
+                const broken = try std.mem.concat(testing.allocator, u8, &.{ source[0..start], " ", replacement orelse "", " ", tail });
+                defer testing.allocator.free(broken);
+                for ([_]Language{ .ts, .tsx }) |language| {
+                    errdefer std.debug.print("{t}: {s}\n", .{ language, broken });
+                    var t = try Analyzed.init(broken, language);
+                    defer t.deinit();
+                    try t.readAll();
+                }
+            }
+        }
+    }
+}

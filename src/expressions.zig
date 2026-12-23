@@ -3420,7 +3420,7 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
     }
 
     // Drop the type parameter declarations of `async<T>(args)`.
-    if (type_params.end > type_params.start) p.cancelDeclaresSince(param_ev_mark);
+    p.cancelTypeParamDeclares(param_ev_mark, type_params);
 
     // Not an arrow — `async(args)` is a call expression where `async`
     // is the callee identifier.  Args were collected speculatively with the
@@ -7547,6 +7547,8 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
     const saved_diag_len = p.diagnostics.items.len;
     const saved_nodes_len = p.nodes.len;
     const saved_extra_len = p.extra_data.items.len;
+    // Types such as `(b, c) => T` open scopes and declare names (#144).
+    const saved_ev = p.eventMark();
     // Record any in-place `>>`→`>` / `<<`→`<` token splits performed while
     // speculating, so we can undo them if we backtrack. Without this, a split
     // applied to a token past the failure point (e.g. a sibling enum member's
@@ -7571,6 +7573,7 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
         p.diagnostics.shrinkRetainingCapacity(saved_diag_len);
         p.nodes.len = @intCast(saved_nodes_len);
         p.extra_data.shrinkRetainingCapacity(saved_extra_len);
+        p.resetEventsTo(saved_ev);
         return null;
     };
 
@@ -7605,6 +7608,7 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
     p.truncateDiagnostics(saved_diag_len);
     p.nodes.len = @intCast(saved_nodes_len);
     p.extra_data.shrinkRetainingCapacity(saved_extra_len);
+    p.resetEventsTo(saved_ev);
     return null;
 }
 

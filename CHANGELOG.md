@@ -28,12 +28,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   binding for `a`. All functions now declare their parameters the way function
   declarations do. This also fixes functions inside a parameter default, whose
   own parameters could be missing and which did not see the parameters of the
-  enclosing arrow; array-pattern parameters declared twice; parameters of
-  computed class methods, declared in the class scope; and typed arrows after
-  `?` in TypeScript, which declared none. Type parameters of generic arrows
-  resolve in annotations. An arrow's scope now comes before the scopes inside
-  its parameters, so scope, symbol and reference ids can differ from 0.2.15.
-  Duplicate parameters of a computed class method are an error.
+  enclosing arrow; array-pattern parameters declared twice; and typed arrows
+  after `?` in TypeScript, which declared none. Type parameters of generic
+  arrows resolve in annotations, and a `this` parameter of an arrow is no longer
+  a symbol.
+- **Computed class methods have their own function scope (#144).** Parameters
+  of `class A { [k](a) {} }` were declared in the class scope and a `var` in the
+  body outside the class, and a `return` or `throw` in the body made the code
+  after the class unreachable.
+- **What differs from 0.2.15 for consumers of the scope tree (#144).** Scope,
+  symbol and reference ids can differ: an arrow's scope now comes before the
+  scopes inside its parameters, and computed class methods add a scope.
+  References in an arrow's parameter annotations and return type belong to the
+  arrow's scope. Duplicate parameters of a computed class method are an error.
+  With `diagnose_redeclare`, so is a `let`, `const` or `class` in the body that
+  repeats a parameter which had no binding before, or one of a computed class
+  method.
+- **Rejected TypeScript readings leave no scopes or names behind (#144, #147).**
+  In `(a = n < (b, c)) => a`, the parser first reads `<(b, c)` as type
+  arguments. When it went back, the scope of that reading stayed open: `b` and
+  `c` were declared as parameters, and the rest of the file belonged to that
+  scope. The same happened with `f<<T>(a)`, `async<<T>(a)`, and, in code with
+  syntax errors, with type arguments of JSX elements and decorators and with
+  JSDoc `?Type`. Reading the name of such a declaration could panic.
 - **Computed keys in object literals inside class bodies (#141).**
   `class A { f = { [k]: 1 } }` parses, also in static blocks and computed
   member names. The object literals `{ [k] = 1 }` and, inside a class,
