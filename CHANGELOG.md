@@ -23,6 +23,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Parameter bindings are the same for every kind of function (#144).**
+  `({ a = 1 }) => a`, function expressions and object methods declared no
+  binding for `a`. All functions now declare their parameters the way function
+  declarations do. This also fixes functions inside a parameter default, whose
+  own parameters could be missing and which did not see the parameters of the
+  enclosing arrow; array-pattern parameters declared twice; parameters of
+  computed class methods, declared in the class scope; and typed arrows after
+  `?` in TypeScript, which declared none. Type parameters of generic arrows
+  resolve in annotations. An arrow's scope now comes before the scopes inside
+  its parameters, so scope, symbol and reference ids can differ from 0.2.15.
+  Duplicate parameters of a computed class method are an error.
+- **Computed keys in object literals inside class bodies (#141).**
+  `class A { f = { [k]: 1 } }` parses, also in static blocks and computed
+  member names. The object literals `{ [k] = 1 }` and, inside a class,
+  `{ [k] }` were accepted and are now errors.
+
 - **Function and class names, Unicode regex classes, and private names (#139).**
   Contextual keywords such as `set`, `from` and `async` are accepted as function
   and class names wherever the grammar allows them. `/[-\w]/u` parses. An

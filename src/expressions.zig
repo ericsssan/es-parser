@@ -24,6 +24,7 @@ const TokenTag = Token.Tag;
 // to an opaque-pointer design with function pointers.  For now we
 // import directly.
 const parser_mod = @import("parser.zig");
+const ScopeEvent = @import("scope_events.zig").Event;
 const parent_builder = @import("parent_builder.zig");
 pub const Parser = parser_mod.Parser;
 const Error = parser_mod.Error;
@@ -3059,15 +3060,20 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
         const saved_diag = p.diagnostics.items.len;
         const saved_nodes = p.nodes.len;
         const saved_extra = p.extra_data.items.len;
+        const ev_mark = p.eventMark();
+        const prev_eftp = p.emit_fn_type_params;
+        p.emit_fn_type_params = true;
         var async_arrow_type_params = ast.SubRange{ .start = 0, .end = 0 };
         const type_params_ok = blk: {
             async_arrow_type_params = ts_mod.parseTypeParameterList(p) catch break :blk false;
             break :blk true;
         };
+        p.emit_fn_type_params = prev_eftp;
         if (type_params_ok and p.peek() == .l_paren) {
-            return parseAsyncParenArrowOrCall(p, async_tok, async_arrow_type_params);
+            return parseAsyncParenArrowOrCall(p, async_tok, async_arrow_type_params, ev_mark);
         }
         // Backtrack — not a generic arrow
+        p.resetEventsTo(ev_mark);
         p.tok_i = saved_tok;
         p.truncateDiagnostics(saved_diag);
         p.nodes.len = @intCast(saved_nodes);
@@ -3076,7 +3082,7 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
 
     // async (params) => body
     if (next_tag == .l_paren) {
-        return parseAsyncParenArrowOrCall(p, async_tok, .{ .start = 0, .end = 0 });
+        return parseAsyncParenArrowOrCall(p, async_tok, .{ .start = 0, .end = 0 }, p.eventMark());
     }
 
     // async ident => body (includes contextual keywords like `of`, `let`, etc.)
@@ -3202,26 +3208,20 @@ fn parseAsyncFunctionExpression(p: *Parser, async_tok: TokenIndex) Error!NodeInd
 
 // ── async (...) → could be arrow params or just call ─────────────
 
-fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: ast.SubRange) Error!NodeIndex {
+/// `param_ev_mark` is the event mark before the type parameters, if any: the
+/// arrow scope opens there once `=>` confirms the arrow.
+fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: ast.SubRange, param_ev_mark: u32) Error!NodeIndex {
     // Save position so we can reinterpret if needed.
     const open_paren = p.advance(); // consume `(`
-    // Mark the event stream so arrow-param default references emitted during the
-    // cover-grammar parse can be re-homed into the arrow scope once confirmed (#56).
-    const param_ev_mark = p.eventMark();
+    errdefer p.cancelDeclaresSince(param_ev_mark);
 
     // TS: if params look typed, parse as formal parameters directly
     if (p.is_ts and (p.peek() == .r_paren or looksLikeTsArrowParams(p))) {
-        // Params may go into the outer or the arrow's scope depending on `=>`.
-        // Suppress declare emission during parse; we'll replay declares into
-        // the arrow's scope once confirmed.
         // Set in_async=true so `await` in parameter defaults is treated as a
         // keyword (TS1109: "Expression expected" if no operand follows).
-        const saved_suppress = p.suppress_param_declares;
         const saved_async_pre = p.in_async;
-        p.suppress_param_declares = true;
         p.in_async = true;
         const params_range = try parseFormalParameters_inner(p, open_paren);
-        p.suppress_param_declares = saved_suppress;
         p.in_async = saved_async_pre;
         p.in_return_type = true;
         const async_typed_arrow_return_type = try p.parseOptionalTypeAnnotation();
@@ -3235,9 +3235,7 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
             p.in_async = true;
             defer p.in_function = saved_fn;
             defer p.in_async = saved_async;
-            const arrow_scope_ev = try p.emitScopeOpen(.arrow_function, .none);
-            try p.emitParamDeclaresFromRange(params_range);
-            try p.rehomeParamRefs(param_ev_mark, arrow_scope_ev);
+            const arrow_scope_ev = try p.openArrowScope(param_ev_mark, null);
             const body = try parseArrowBody(p);
             try p.emitScopeClose(.none);
             const extra = try p.addExtra(ast.ArrowData, .{
@@ -3257,6 +3255,7 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
             return arrow_node;
         }
         // Not an arrow — fallback to call
+        p.cancelDeclaresSince(param_ev_mark);
         if (params_range.end > params_range.start) {
             const callee = try p.addNode(.{ .tag = .identifier, .main_token = async_tok, .data = .{ .lhs = .none, .rhs = .none } });
             const range_extra = try p.addExtra(SubRange, .{ .start = params_range.start, .end = params_range.end });
@@ -3397,9 +3396,7 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
         // missing it, unlike the TS path and the regular paren-arrow path —
         // so async-arrow params were absent from the scope tree, breaking
         // scope-aware analyses like redeclaration / no-shadow / no-unused).
-        const arrow_scope_ev = try p.emitScopeOpen(.arrow_function, .none);
-        try p.emitParamDeclaresFromRange(params_range);
-        try p.rehomeParamRefs(param_ev_mark, arrow_scope_ev);
+        const arrow_scope_ev = try p.openArrowScope(param_ev_mark, params_range);
         const body = if (p.peek() == .l_brace)
             try parseBlockBodyWithStrictChecks(p, params_range, .none)
         else
@@ -3421,6 +3418,9 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
         p.patchScopeOpenNode(arrow_scope_ev, arrow_node);
         return arrow_node;
     }
+
+    // Drop the type parameter declarations of `async<T>(args)`.
+    if (type_params.end > type_params.start) p.cancelDeclaresSince(param_ev_mark);
 
     // Not an arrow — `async(args)` is a call expression where `async`
     // is the callee identifier.  Args were collected speculatively with the
@@ -3454,8 +3454,8 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
 
 fn parseParenthesized(p: *Parser) Error!NodeIndex {
     const open_paren = p.advance(); // consume `(`
-    // Mark the event stream so arrow-param default references emitted during the
-    // cover-grammar parse can be re-homed into the arrow scope once confirmed (#56).
+    // The arrow scope opens here in the event stream once `=>` confirms that
+    // these are parameters.
     const param_ev_mark = p.eventMark();
     // `in` is always allowed inside `(...)` (even in for-in init)
     const saved_allow_in_paren = p.allow_in;
@@ -3477,7 +3477,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
             p.in_async = false;
             defer p.in_function = saved_fn2;
             defer p.in_async = saved_async2;
-            const empty_arrow_ev = try p.emitScopeOpen(.arrow_function, .none);
+            const empty_arrow_ev = try p.openArrowScope(param_ev_mark, null);
             // ConciseBody[?In]: restore outer allow_in before parsing body.
             p.allow_in = saved_allow_in_paren;
             const body = try parseArrowBody(p);
@@ -3505,10 +3505,8 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
     // TS arrow function fast path: if `(identifier :` or `(this :` or `(...` or `({` or `([`
     // followed by `:`, parse as typed arrow parameters.
     if (p.is_ts and looksLikeTsArrowParams(p)) {
-        const saved_suppress2 = p.suppress_param_declares;
-        p.suppress_param_declares = true;
+        errdefer p.cancelDeclaresSince(param_ev_mark);
         const params_range = try parseFormalParameters_inner(p, open_paren);
-        p.suppress_param_declares = saved_suppress2;
         p.in_return_type = true;
         const typed_arrow_return_type = try p.parseOptionalTypeAnnotation(); // return type
         p.in_return_type = false;
@@ -3520,9 +3518,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
             p.in_async = false;
             defer p.in_function = saved_fn;
             defer p.in_async = saved_async_ts;
-            const typed_arrow_ev = try p.emitScopeOpen(.arrow_function, .none);
-            try p.emitParamDeclaresFromRange(params_range);
-            try p.rehomeParamRefs(param_ev_mark, typed_arrow_ev);
+            const typed_arrow_ev = try p.openArrowScope(param_ev_mark, null);
             // ConciseBody[?In]: restore outer allow_in before parsing body.
             p.allow_in = saved_allow_in_paren;
             const body = try parseArrowBody(p);
@@ -3543,6 +3539,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
         }
         // Not an arrow — parsed params but no `=>`.  This is an error or a parenthesized expr.
         // Fall through to error or return first param as expression.
+        p.cancelDeclaresSince(param_ev_mark);
         if (params_range.end > params_range.start) {
             const first_param = NodeIndex.fromInt(p.extra_data.items[params_range.start]);
             return first_param;
@@ -3642,19 +3639,14 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
             // conditionals inside the body should NOT re-trigger our backtrack.
             const saved_cc = p.in_conditional_consequent;
             p.in_conditional_consequent = false;
-            // Open the arrow scope and declare the parameters into it (#60) — like
-            // every other arrow path — so the body parses inside the scope and refs
-            // to params resolve. Without this `(a, b): T => body` declared no params.
-            // Skip it when a conditional-consequent backtrack is still possible
-            // (saved_cc): emitting scope events here would orphan them on the
-            // backtrack below, so that rare ambiguous case keeps its prior behavior.
-            const emit_arrow_scope = !saved_cc;
-            var arrow_scope_ev: u32 = 0;
-            if (emit_arrow_scope) {
-                arrow_scope_ev = try p.emitScopeOpen(.arrow_function, .none);
-                try p.emitParamDeclaresFromRange(params_range);
-                try p.rehomeParamRefs(param_ev_mark, arrow_scope_ev);
-            }
+            // Declaring the parameters rewrites the events since `param_ev_mark`,
+            // so keep a copy while the backtrack below is still possible.
+            const saved_param_events: []ScopeEvent = if (saved_cc and can_snapshot)
+                try p.gpa.dupe(ScopeEvent, p.ev_ptr[param_ev_mark..saved_ev])
+            else
+                &.{};
+            defer p.gpa.free(saved_param_events);
+            const arrow_scope_ev = try p.openArrowScope(param_ev_mark, params_range);
             const body = if (p.peek() == .l_brace)
                 try parseBlockBodyWithStrictChecks(p, params_range, .none)
             else
@@ -3668,16 +3660,19 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
                 p.truncateDiagnostics(saved_diag_len);
                 p.nodes.len = @intCast(saved_nodes_len);
                 p.extra_data.shrinkRetainingCapacity(saved_extra_len);
-                p.resetEventsTo(saved_ev); // discard the speculative return-type's events
+                p.resetEventsTo(saved_ev); // discard the speculative arrow's events
+                if (p.emit_scope_events) {
+                    @memcpy(p.ev_ptr[param_ev_mark..saved_ev], saved_param_events);
+                    p.reindexReferences(param_ev_mark, saved_ev);
+                }
                 // Restore scratch contents (scratchPop above truncated to scratch_top).
                 p.scratch.shrinkRetainingCapacity(scratch_top);
                 for (params_snapshot[0..params_count]) |raw| {
                     try p.scratch.append(p.gpa, raw);
                 }
                 // Fall through to the bare-paren interpretation below.
-                // (emit_arrow_scope is false here, so no arrow-scope events were emitted.)
             } else {
-                if (emit_arrow_scope) try p.emitScopeClose(.none);
+                try p.emitScopeClose(.none);
                 const extra = try p.addExtra(ast.ArrowData, .{
                     .params_start = params_range.start,
                     .params_end = params_range.end,
@@ -3689,7 +3684,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
                     .main_token = open_paren,
                     .data = .{ .lhs = NodeIndex.fromInt(extra), .rhs = .none },
                 });
-                if (emit_arrow_scope) p.patchScopeOpenNode(arrow_scope_ev, arrow_node);
+                p.patchScopeOpenNode(arrow_scope_ev, arrow_node);
                 return arrow_node;
             }
         } else {
@@ -3841,13 +3836,8 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
         defer { p.in_generator = saved_gen3; p.syncYieldLex(); }
         defer p.in_async = saved_async3;
 
-        // Arrow scope — params were parsed as expression identifiers and emitted
-        // reference events into the enclosing scope. Param-name refs are cancelled
-        // by emitParamDeclaresFromRange; default-initializer refs are re-homed into
-        // the arrow scope by rehomeParamRefs so they can see the params (#56).
-        const paren_arrow_ev = try p.emitScopeOpen(.arrow_function, .none);
-        try p.emitParamDeclaresFromRange(params_range);
-        try p.rehomeParamRefs(param_ev_mark, paren_arrow_ev);
+        // The params were parsed as expressions; this declares them.
+        const paren_arrow_ev = try p.openArrowScope(param_ev_mark, params_range);
 
         // Arrow params: spec rejects duplicate parameter names always.
         try p.checkUniqueParams(params_range);
@@ -4457,7 +4447,9 @@ fn parseGetterSetter(p: *Parser) Error!NodeIndex {
             try p.scratchPush(this_node);
         }
 
-        const param = try parseBindingElement(p);
+        const prev_list = p.beginParamList();
+        defer p.endParamList(prev_list);
+        const param = try parseBindingElement(p, .parameter);
         const param_tag = p.node_tags_ptr[param.toInt()];
         // Setter param must not be rest
         if (param_tag == .rest_element) {
@@ -4495,9 +4487,10 @@ fn parseGetterSetter(p: *Parser) Error!NodeIndex {
             while (p.peek() == .comma) {
                 _ = p.advance();
                 if (p.peek() == .r_paren) break;
-                _ = try parseBindingElement(p);
+                _ = try parseBindingElement(p, .parameter);
             }
         }
+        try p.finishParamList();
         const params = p.scratchSlice(scratch_top);
         const range = try p.addSlice(params);
         p.scratchPop(scratch_top);
@@ -4725,45 +4718,15 @@ fn parseComputedProperty(p: *Parser) Error!NodeIndex {
         return comp_method_node;
     }
 
-    // Computed property: [expr]: value (only valid in object literals, not class bodies)
-    // In TS class bodies, [expr]: Type is valid (computed field with type annotation)
-    // When inside a function/method body (in_function=true), we are NOT at class-body level
-    // even if in_class is still set — so [expr]: val in object literals is valid.
+    // Computed property: [expr]: value. Class members never get here: they are
+    // parsed by `parseClassMember` (#141).
     if (p.peek() == .colon) {
-        if (p.in_class and !p.in_function and !p.is_ts) {
-            try p.emitError("Unexpected ':' in class body (use '=' for field initializers)");
-            return error.ParseError;
-        }
         _ = p.advance();
         const value = try parseAssignmentExpression(p);
         return p.addNode(.{
             .tag = .computed_property,
             .main_token = open,
             .data = .{ .lhs = key_expr, .rhs = value },
-        });
-    }
-
-    // Computed field with initializer (class body)
-    if (p.peek() == .equal) {
-        _ = p.advance();
-        const value = try parseAssignmentExpression(p);
-        _ = p.eat(.semicolon);
-        const comp_extra = try p.addExtra(ast.PropertyData, .{ .value = value, .type_annotation = .none });
-        return p.addNode(.{
-            .tag = .computed_property_def,
-            .main_token = open,
-            .data = .{ .lhs = key_expr, .rhs = NodeIndex.fromInt(comp_extra) },
-        });
-    }
-
-    // Computed field without initializer (class body)
-    if (p.in_class) {
-        _ = p.eat(.semicolon);
-        const comp_extra_empty = try p.addExtra(ast.PropertyData, .{});
-        return p.addNode(.{
-            .tag = .computed_property_def,
-            .main_token = open,
-            .data = .{ .lhs = key_expr, .rhs = NodeIndex.fromInt(comp_extra_empty) },
         });
     }
 
@@ -6602,11 +6565,13 @@ fn parseFormalParameters(p: *Parser) Error!SubRange {
     const prev_fp_params = p.in_fn_params;
     p.in_fn_params = true;
     defer p.in_fn_params = prev_fp_params;
+    const prev_list = p.beginParamList();
+    defer p.endParamList(prev_list);
     const scratch_top = p.scratchLen();
     errdefer p.scratchPop(scratch_top);
 
     while (p.peek() != .r_paren and p.peek() != .eof) {
-        const param = try parseBindingElement(p);
+        const param = try parseBindingElement(p, .parameter);
         try p.scratchPush(param);
 
         // Check: rest parameter cannot have trailing comma
@@ -6624,6 +6589,7 @@ fn parseFormalParameters(p: *Parser) Error!SubRange {
     }
 
     _ = try p.expect(.r_paren);
+    try p.finishParamList();
 
     const params = p.scratchSlice(scratch_top);
 
@@ -6643,17 +6609,22 @@ fn parseFormalParameters(p: *Parser) Error!SubRange {
     return range;
 }
 
-/// Parse a single binding element (parameter).
+const BindingPosition = enum { parameter, nested };
+
+/// Parse a single binding element: a parameter, or an element nested in a
+/// parameter's pattern. Only the parameter declares: that covers the bindings
+/// of the whole pattern.
 /// Handles: identifier, { pattern }, [ pattern ], ...rest, param = default
-fn parseBindingElement(p: *Parser) Error!NodeIndex {
+fn parseBindingElement(p: *Parser, comptime position: BindingPosition) Error!NodeIndex {
     // Rest element
     if (p.peek() == .ellipsis) {
         const tok = p.advance();
         const arg = try parseBindingPattern(p);
         // Declare AFTER the type annotation: a parameter is not in scope for its
         // own type annotation, so its identifiers resolve in the enclosing scope (#53).
+        const annotation_mark = p.eventMark();
         const type_ann = try p.parseOptionalTypeAnnotation();
-        if (!p.suppress_param_declares) try p.emitDeclaresFromPattern(arg, .parameter);
+        if (position == .parameter) try p.declareParam(arg, annotation_mark);
         return p.addNode(.{
             .tag = .rest_element,
             .main_token = tok,
@@ -6730,6 +6701,7 @@ fn parseBindingElement(p: *Parser) Error!NodeIndex {
 
     const binding_main_tok = p.tok_i;
     var node = try parseBindingPattern(p);
+    const annotation_mark = p.eventMark();
 
     // TS optional parameter marker and type annotation
     if (p.is_ts) {
@@ -6781,7 +6753,7 @@ fn parseBindingElement(p: *Parser) Error!NodeIndex {
     // Declare AFTER the type annotation (parsed above): a parameter is not in scope
     // for its own type annotation, so its identifiers resolve in the enclosing scope.
     // The default initializer below IS evaluated in the parameter scope (#53).
-    if (!p.suppress_param_declares) try p.emitDeclaresFromPattern(node, .parameter);
+    if (position == .parameter) try p.declareParam(node, annotation_mark);
 
     // Default initializer
     if (p.peek() == .equal) {
@@ -6966,19 +6938,7 @@ fn parseBindingProperty(p: *Parser) Error!NodeIndex {
         const key_expr = try parseAssignmentExpression(p);
         _ = try p.expect(.r_bracket);
         _ = try p.expect(.colon);
-        // The outer object-pattern walk in emitDeclaresFromPatternImpl
-        // recurses into computed_property.rhs to emit binding declares.
-        // parseBindingElement also emits declares for its parsed pattern,
-        // so calling it here unsuppressed double-emits — same name, same
-        // decl_node, two distinct symbol IDs in the same scope. Suppress
-        // the inner emit and let the outer walker own it.
-        const saved_s1 = p.suppress_param_declares;
-        p.suppress_param_declares = true;
-        const value = parseBindingElement(p) catch |err| {
-            p.suppress_param_declares = saved_s1;
-            return err;
-        };
-        p.suppress_param_declares = saved_s1;
+        const value = try parseBindingElement(p, .nested);
         return p.addNode(.{
             .tag = .computed_property,
             .main_token = key_tok,
@@ -6988,16 +6948,10 @@ fn parseBindingProperty(p: *Parser) Error!NodeIndex {
 
     const key = try parsePropertyName(p);
 
-    // key: pattern — same double-emit reason as the computed-key branch.
+    // key: pattern
     if (p.peek() == .colon) {
         _ = p.advance();
-        const saved_s2 = p.suppress_param_declares;
-        p.suppress_param_declares = true;
-        const value = parseBindingElement(p) catch |err| {
-            p.suppress_param_declares = saved_s2;
-            return err;
-        };
-        p.suppress_param_declares = saved_s2;
+        const value = try parseBindingElement(p, .nested);
         return p.addNode(.{
             .tag = .property,
             .main_token = key_tok,
@@ -7069,7 +7023,7 @@ fn parseArrayBindingPattern(p: *Parser) Error!NodeIndex {
             continue;
         }
 
-        const elem = try parseBindingElement(p);
+        const elem = try parseBindingElement(p, .nested);
         try p.scratchPush(elem);
 
         if (p.peek() == .comma) {
@@ -7360,31 +7314,24 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
         const prev_record = p.record_tok_muts;
         p.record_tok_muts = true;
 
+        // The arrow scope opens here once the arrow is confirmed.
+        const param_ev_mark = p.eventMark();
         var generic_arrow_type_params = ast.SubRange{ .start = 0, .end = 0 };
+        const prev_eftp = p.emit_fn_type_params;
+        p.emit_fn_type_params = true;
         const type_params_ok = blk: {
             generic_arrow_type_params = ts_mod.parseTypeParameterList(p) catch break :blk false;
             break :blk true;
         };
+        p.emit_fn_type_params = prev_eftp;
 
         if (type_params_ok and p.peek() == .l_paren) {
             // Speculatively try generic arrow: <T>(params) => body.
-            // Suppress declare emission during speculative params parse; replayed into the
-            // arrow's function scope below (same pattern as typed non-generic arrows).
             var params_range = ast.SubRange{ .start = 0, .end = 0 };
             var generic_arrow_return_type: ast.NodeIndex = .none;
-            // Mark the event stream so param default references can be re-homed
-            // into the arrow scope once the arrow is confirmed (#56).
-            const param_ev_mark = p.eventMark();
             const arrow_ok = blk: {
                 _ = p.advance(); // consume `(`
-                const saved_suppress = p.suppress_param_declares;
-                p.suppress_param_declares = true;
-                const pr = parseFormalParameters_inner(p, saved_tok) catch {
-                    p.suppress_param_declares = saved_suppress;
-                    break :blk false;
-                };
-                p.suppress_param_declares = saved_suppress;
-                params_range = pr;
+                params_range = parseFormalParameters_inner(p, saved_tok) catch break :blk false;
                 p.in_return_type = true;
                 generic_arrow_return_type = p.parseOptionalTypeAnnotation() catch { p.in_return_type = false; break :blk false; };
                 p.in_return_type = false;
@@ -7404,15 +7351,7 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
                 p.in_async = false;
                 defer p.in_function = saved_fn;
                 defer p.in_async = saved_async_ts2;
-                const generic_arrow_ev = try p.emitScopeOpen(.arrow_function, .none);
-                // Emit type parameter declares into the arrow scope.
-                var k = generic_arrow_type_params.start;
-                while (k < generic_arrow_type_params.end) : (k += 1) {
-                    const tp_node: @import("ast.zig").NodeIndex = @enumFromInt(p.extra_data.items[k]);
-                    try p.emitDeclare(.type_param, tp_node);
-                }
-                try p.emitParamDeclaresFromRange(params_range);
-                try p.rehomeParamRefs(param_ev_mark, generic_arrow_ev);
+                const generic_arrow_ev = try p.openArrowScope(param_ev_mark, null);
                 const body = try parseArrowBody(p);
                 try p.emitScopeClose(.none);
                 const extra = try p.addExtra(ast.ArrowData, .{
@@ -7440,6 +7379,7 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
         p.tok_mut_end = saved_mut_end;
         p.record_tok_muts = prev_record;
         p.noteSpeculationFailed(&p.ts_failed_generic_arrows, frame, 0);
+        p.resetEventsTo(param_ev_mark);
         p.tok_i = saved_tok;
         p.truncateDiagnostics(saved_diag);
         p.nodes.len = @intCast(saved_nodes);
@@ -7818,11 +7758,13 @@ fn looksLikeTsArrowParams(p: *Parser) bool {
 
 /// Parse formal parameters after `(` was already consumed.
 fn parseFormalParameters_inner(p: *Parser, _: u32) Error!SubRange {
+    const prev_list = p.beginParamList();
+    defer p.endParamList(prev_list);
     const scratch_top = p.scratchLen();
     errdefer p.scratchPop(scratch_top);
 
     while (p.peek() != .r_paren and p.peek() != .eof) {
-        const param = try parseBindingElement(p);
+        const param = try parseBindingElement(p, .parameter);
         try p.scratchPush(param);
 
         if (p.peek() == .comma) {
@@ -7833,6 +7775,7 @@ fn parseFormalParameters_inner(p: *Parser, _: u32) Error!SubRange {
     }
 
     _ = try p.expect(.r_paren);
+    try p.finishParamList();
 
     const params = p.scratchSlice(scratch_top);
     const range = try p.addSlice(params);

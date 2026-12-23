@@ -286,12 +286,13 @@ pub const Parser = struct {
     /// Per-node end token: last consumed token index at addNode time.
     /// Parallel to nodes; pre-allocated to estimated_node_count in parseInternal.
     node_end_toks: []u32 = &.{},
-    /// Suppression flag for param-declare emission while we're speculatively
-    /// parsing parenthesized content that MIGHT be an arrow's parameter list.
-    /// When the arrow is confirmed we walk the params SubRange and emit
-    /// declares into the fresh arrow scope.  When not, no declares are
-    /// emitted for the expression form.
-    suppress_param_declares: bool = false,
+    /// Event bookkeeping for the parameter list being parsed (`beginParamList`).
+    param_list: ParamList = .{},
+    /// Declaration segments that `finishParamList` has to move, for all open
+    /// parameter lists; each list owns the entries from its `segments_base`.
+    param_segments: std.ArrayList(ParamSegment) = .empty,
+    /// Scratch for the events `finishParamList` moves.
+    param_event_scratch: std.ArrayList(ScopeEvent) = .empty,
     /// Current declarator's binding name — set by parseDeclaratorConst
     /// around its init expression parse.  Used by parseFunctionExpression
     /// (and parseClassExpression) to emit `.fn_expr_name` instead of
@@ -811,6 +812,8 @@ pub const Parser = struct {
         defer p.pending_export_local_toks.deinit(allocator);
         defer p.proto_check_nodes.deinit(allocator);
         defer p.param_names_scratch.deinit(allocator);
+        defer p.param_segments.deinit(allocator);
+        defer p.param_event_scratch.deinit(allocator);
         defer if (p.ts_label_stack.len > 0) allocator.free(p.ts_label_stack);
         // Note: diagnostics ownership transfers to the returned Ast,
         // but we need a defer in case of early error.
@@ -1302,7 +1305,7 @@ pub const Parser = struct {
             .assignment_pattern => try self.emitWriteInitsFromPattern(data.lhs),
             .rest_element => try self.emitWriteInitsFromPattern(data.lhs),
             .ts_parameter_property => try self.emitWriteInitsFromPattern(data.lhs),
-            .array_pattern => {
+            .array_pattern, .object_pattern => {
                 const start = @intFromEnum(data.lhs);
                 const end = @intFromEnum(data.rhs);
                 if (start <= end and end <= self.extra_data.items.len) {
@@ -1312,26 +1315,8 @@ pub const Parser = struct {
                     }
                 }
             },
-            .object_pattern => {
-                const start = @intFromEnum(data.lhs);
-                const end = @intFromEnum(data.rhs);
-                if (start <= end and end <= self.extra_data.items.len) {
-                    for (self.extra_data.items[start..end]) |raw| {
-                        const prop_node: NodeIndex = @enumFromInt(raw);
-                        if (prop_node == .none) continue;
-                        const pidx = @intFromEnum(prop_node);
-                        if (pidx >= self.nodes.len) continue;
-                        const ptag = self.node_tags_ptr[pidx];
-                        const pdata = self.node_data_ptr[pidx];
-                        switch (ptag) {
-                            .property, .computed_property => try self.emitWriteInitsFromPattern(pdata.rhs),
-                            .shorthand_property => try self.emitWriteInitsFromPattern(pdata.lhs),
-                            .rest_element => try self.emitWriteInitsFromPattern(pdata.lhs),
-                            else => {},
-                        }
-                    }
-                }
-            },
+            .property, .computed_property => try self.emitWriteInitsFromPattern(data.rhs),
+            .shorthand_property => try self.emitWriteInitsFromPattern(data.lhs),
             else => {},
         }
     }
@@ -1344,22 +1329,7 @@ pub const Parser = struct {
         try emitDeclaresFromPatternImpl(self, node, kind);
     }
 
-    /// Emit declare events for every binding in a parameter SubRange.
-    /// Used when params were already parsed into a SubRange (e.g. method
-    /// bodies, arrow functions) and we now open their scope retroactively.
-    pub fn emitParamDeclaresFromRange(self: *Parser, range: SubRange) std.mem.Allocator.Error!void {
-        if (!self.emit_scope_events) return;
-        if (range.end <= range.start) return;
-        const end = range.end;
-        var i: u32 = range.start;
-        while (i < end) : (i += 1) {
-            const raw = self.extra_data.items[i];
-            const param: NodeIndex = @enumFromInt(raw);
-            try emitDeclaresFromPatternImpl(self, param, .parameter);
-        }
-    }
-
-    /// The current scope-event high-water mark. Paired with `rehomeParamRefs`
+    /// The current scope-event high-water mark. Paired with `openArrowScope`
     /// to bracket the events emitted while parsing an arrow's parameter list,
     /// or with `resetEventsTo` to discard events emitted during a speculative
     /// parse that is later backtracked.
@@ -1378,49 +1348,127 @@ pub const Parser = struct {
         if (mark < self.ev_len) self.ev_len = mark;
     }
 
-    /// Re-home parameter default-initializer (and computed-key) references from
-    /// the enclosing scope into the just-opened arrow/parameter scope.
-    ///
-    /// Arrow parameters are parsed via the cover grammar BEFORE the arrow scope
-    /// exists, so references inside parameter defaults land in the enclosing
-    /// scope. A default is evaluated in the parameter scope, so those references
-    /// must be able to see the parameters. After the arrow scope is opened and
-    /// the parameters declared, scan the events emitted while parsing the list —
-    /// `[mark, scope_ev)` — and re-home the eligible references:
-    ///   - depth-0 only: a reference nested inside a default's own
-    ///     function/arrow belongs to that inner scope (depth tracking skips it);
-    ///   - value reads/writes only: `type_read`/`type_of` annotation and
-    ///     type-query references stay in the enclosing scope, matching
-    ///     TypeScript — a parameter is not in scope for its own type annotation
-    ///     (see #53);
-    ///   - parameter-name references are already cancelled to `.nop` by
-    ///     `emitParamDeclaresFromRange`, so they are skipped.
-    ///
-    /// Re-homing is safe because the arrow scope is a child of the enclosing
-    /// scope: a re-homed reference still resolves up to the enclosing binding
-    /// when no parameter shadows it, and resolves to the parameter when one does.
-    pub fn rehomeParamRefs(self: *Parser, mark: u32, scope_ev: u32) std.mem.Allocator.Error!void {
+    // ── Parameter bindings ─────────────────────────────────────────
+    //
+    // Every function ends up with the same event order, whatever syntax its
+    // parameters were parsed from:
+    //
+    //   scope_open, declarations, values
+    //
+    // `declarations` holds, per parameter, the events of its type annotation
+    // and then its `declare`s: a parameter is not in scope for its own
+    // annotation, but is for those of later parameters (#53). `values` holds
+    // the events of defaults and computed keys, which see every parameter, also
+    // from inside a nested function (#56, #144).
+
+    const ParamList = struct {
+        start: u32 = 0,
+        /// Length of the declarations already at the front of the list.
+        prefix: u32 = 0,
+        segments_base: u32 = 0,
+    };
+    const ParamSegment = struct { start: u32, end: u32 };
+
+    /// Start a parameter list whose parameters are declared as they are parsed.
+    /// Restore the returned value with `defer`, and call `finishParamList` once
+    /// the list is complete.
+    pub fn beginParamList(self: *Parser) ParamList {
+        const prev = self.param_list;
+        self.param_list = .{
+            .start = self.eventMark(),
+            .segments_base = @intCast(self.param_segments.items.len),
+        };
+        return prev;
+    }
+
+    pub fn endParamList(self: *Parser, prev: ParamList) void {
+        self.param_segments.shrinkRetainingCapacity(self.param_list.segments_base);
+        self.param_list = prev;
+    }
+
+    /// Declare the bindings of one parameter. `annotation_mark` is the event
+    /// mark between its pattern and its type annotation.
+    pub fn declareParam(self: *Parser, pattern: NodeIndex, annotation_mark: u32) std.mem.Allocator.Error!void {
+        if (!self.emit_scope_events) return;
+        try emitDeclaresFromPatternImpl(self, pattern, .parameter);
+        const end = self.eventMark();
+        const list = &self.param_list;
+        if (annotation_mark == list.start + list.prefix) {
+            list.prefix = end - list.start;
+        } else if (end > annotation_mark) {
+            try self.param_segments.append(self.gpa, .{ .start = annotation_mark, .end = end });
+        }
+    }
+
+    /// Move the declarations that follow a value to the front of the list.
+    pub fn finishParamList(self: *Parser) std.mem.Allocator.Error!void {
+        if (!self.emit_scope_events) return;
+        const segments = self.param_segments.items[self.param_list.segments_base..];
+        if (segments.len == 0) return;
+        const scratch = &self.param_event_scratch;
+        scratch.clearRetainingCapacity();
+        for (segments) |seg| try scratch.appendSlice(self.gpa, self.ev_ptr[seg.start..seg.end]);
+
+        const first = self.param_list.start + self.param_list.prefix;
+        // Shift the values between the segments to the end, last one first.
+        var dst: u32 = segments[segments.len - 1].end;
+        var n = segments.len;
+        while (n > 0) {
+            n -= 1;
+            const from = if (n == 0) first else segments[n - 1].end;
+            const len = segments[n].start - from;
+            dst -= len;
+            std.mem.copyBackwards(ScopeEvent, self.ev_ptr[dst..][0..len], self.ev_ptr[from..][0..len]);
+        }
+        @memcpy(self.ev_ptr[first..dst], scratch.items);
+        self.reindexReferences(first, segments[segments.len - 1].end);
+    }
+
+    /// Open the scope of an arrow function whose parameters are already parsed.
+    /// `mark` is the event mark before the parameters (and type parameters).
+    /// With `cover_params` the parameters were parsed as expressions and are
+    /// declared here; otherwise `declareParam` has done it.
+    pub fn openArrowScope(self: *Parser, mark: u32, cover_params: ?SubRange) std.mem.Allocator.Error!u32 {
+        if (!self.emit_scope_events) return 0;
+        const tail = self.eventMark();
+        _ = try self.emitScopeOpen(.arrow_function, .none);
+        if (cover_params) |range| {
+            var i = range.start;
+            while (i < range.end) : (i += 1) {
+                try emitDeclaresFromPatternImpl(self, @enumFromInt(self.extra_data.items[i]), .parameter);
+            }
+        }
+        // Plain parameter names leave only cancelled references behind.
+        for (self.ev_ptr[mark..tail]) |ev| {
+            if (ev.kind != .nop) break;
+        } else return tail;
+        const end = self.eventMark();
+        std.mem.rotate(ScopeEvent, self.ev_ptr[mark..end], tail - mark);
+        self.reindexReferences(mark, end);
+        return mark;
+    }
+
+    /// Cancel the declarations made since `mark` for what turned out not to be
+    /// a parameter list.
+    pub fn cancelDeclaresSince(self: *Parser, mark: u32) void {
         if (!self.emit_scope_events) return;
         var depth: i32 = 0;
-        var i: u32 = mark;
-        while (i < scope_ev) : (i += 1) {
-            const ekind = self.ev_ptr[i].kind;
-            if (ekind == .scope_open) {
-                depth += 1;
-                continue;
+        for (self.ev_ptr[mark..self.ev_len]) |*ev| {
+            switch (ev.kind) {
+                .scope_open => depth += 1,
+                .scope_close => depth -= 1,
+                .declare => if (depth == 0) {
+                    ev.kind = .nop;
+                },
+                else => {},
             }
-            if (ekind == .scope_close) {
-                depth -= 1;
-                continue;
-            }
-            if (ekind != .reference or depth != 0) continue;
-            const rk: ReferenceKindU8 = @enumFromInt(self.ev_ptr[i].aux);
-            if (rk == .type_read or rk == .type_of) continue;
-            const node_raw = self.ev_ptr[i].node;
-            // Cancel the original (enclosing-scope) reference, then re-emit it at
-            // the current position — inside the arrow scope, after the declares.
-            self.ev_ptr[i].kind = .nop;
-            try self.emitReference(rk, @enumFromInt(node_raw));
+        }
+    }
+
+    /// Point `ref_event_idx` at the references in `[start, end)` after a move.
+    pub fn reindexReferences(self: *Parser, start: u32, end: u32) void {
+        for (self.ev_ptr[start..end], start..) |ev, i| {
+            if (ev.kind == .reference) self.ref_event_idx[ev.node] = @intCast(i + 1);
         }
     }
 
@@ -1443,8 +1491,8 @@ pub const Parser = struct {
             // We don't care about the annotation, just recurse into lhs.
             // TS parameter property wraps a real param — recurse.
             .ts_parameter_property => try emitDeclaresFromPatternImpl(self, data.lhs, kind),
-            // Array pattern: elements are stored in extra_data[lhs..rhs].
-            .array_pattern => {
+            // Elements and properties are stored in extra_data[lhs..rhs].
+            .array_pattern, .object_pattern => {
                 const start = @intFromEnum(data.lhs);
                 const end = @intFromEnum(data.rhs);
                 if (start <= end and end <= self.extra_data.items.len) {
@@ -1454,29 +1502,10 @@ pub const Parser = struct {
                     }
                 }
             },
-            // Object pattern: properties in extra_data[lhs..rhs].  Each is a
-            // `property` (or `shorthand_property` / `computed_property`) whose
-            // VALUE is the binding target.
-            .object_pattern => {
-                const start = @intFromEnum(data.lhs);
-                const end = @intFromEnum(data.rhs);
-                if (start <= end and end <= self.extra_data.items.len) {
-                    for (self.extra_data.items[start..end]) |raw| {
-                        const prop_node: NodeIndex = @enumFromInt(raw);
-                        if (prop_node == .none) continue;
-                        const pidx = @intFromEnum(prop_node);
-                        if (pidx >= self.nodes.len) continue;
-                        const ptag = self.node_tags_ptr[pidx];
-                        const pdata = self.node_data_ptr[pidx];
-                        switch (ptag) {
-                            .property, .computed_property => try emitDeclaresFromPatternImpl(self, pdata.rhs, kind),
-                            .shorthand_property => try emitDeclaresFromPatternImpl(self, pdata.lhs, kind),
-                            .rest_element => try emitDeclaresFromPatternImpl(self, pdata.lhs, kind),
-                            else => {},
-                        }
-                    }
-                }
-            },
+            // Object pattern members: the VALUE is the binding target. The cover
+            // grammar stores `{ a = 1 }` as a bare `assignment_pattern` member.
+            .property, .computed_property => try emitDeclaresFromPatternImpl(self, data.rhs, kind),
+            .shorthand_property => try emitDeclaresFromPatternImpl(self, data.lhs, kind),
             else => {}, // unknown — skip
         }
     }
@@ -5671,6 +5700,7 @@ pub const Parser = struct {
                 defer self.in_method = prev_in_method;
                 defer self.in_generator = prev_in_generator;
                 defer self.in_async = prev_in_async;
+                const method_scope_ev = try self.emitScopeOpen(.function, .none);
                 const params = try self.parseFormalParameters();
 
                 // TS return type annotation
@@ -5696,14 +5726,21 @@ pub const Parser = struct {
                         .computed_setter_def
                     else
                         .computed_method_def;
-                    return self.addNode(.{
+                    try self.emitScopeClose(.none);
+                    const no_body_node = try self.addNode(.{
                         .tag = computed_no_body_tag,
                         .main_token = computed_main_tok,
                         .data = .{ .lhs = key_expr, .rhs = NodeIndex.fromInt(computed_no_body_extra) },
                     });
+                    self.patchScopeOpenNode(method_scope_ev, no_body_node);
+                    return no_body_node;
                 }
 
-                        const body = try self.parseBlockStatement();
+                const body = try self.parseBlockStatement();
+                try self.emitScopeClose(.none);
+
+                // Methods always reject duplicate params.
+                try self.checkUniqueParams(params);
 
                 const method_extra = try self.addExtra(ast.MethodData, .{
                     .params_start = params.start,
@@ -5722,7 +5759,7 @@ pub const Parser = struct {
                 else
                     .computed_method_def;
 
-                return self.addNode(.{
+                const method_node = try self.addNode(.{
                     .tag = node_tag,
                     .main_token = computed_main_tok,
                     .data = .{
@@ -5730,6 +5767,8 @@ pub const Parser = struct {
                         .rhs = NodeIndex.fromInt(method_extra),
                     },
                 });
+                self.patchScopeOpenNode(method_scope_ev, method_node);
+                return method_node;
             }
 
             // TS1206: Decorators are not valid on computed class fields with experimental decorators.
@@ -6351,6 +6390,8 @@ pub const Parser = struct {
         const prev_fp = self.in_fn_params;
         self.in_fn_params = true;
         defer self.in_fn_params = prev_fp;
+        const prev_list = self.beginParamList();
+        defer self.endParamList(prev_list);
 
         const scratch_top = self.scratch.items.len;
         defer self.scratch.shrinkRetainingCapacity(scratch_top);
@@ -6383,6 +6424,7 @@ pub const Parser = struct {
         }
 
         _ = try self.expect(.r_paren);
+        try self.finishParamList();
 
         const params = self.scratch.items[scratch_top..];
 
@@ -6457,8 +6499,9 @@ pub const Parser = struct {
             const binding = try self.parseBindingPattern();
             // Declare AFTER the type annotation: a parameter is not in scope for its
             // own type annotation, so its identifiers resolve in the enclosing scope (#53).
+            const annotation_mark = self.eventMark();
             const rest_type_annotation = try self.parseOptionalTypeAnnotation();
-            if (!self.suppress_param_declares) try self.emitDeclaresFromPattern(binding, .parameter);
+            try self.declareParam(binding, annotation_mark);
             return self.addNode(.{
                 .tag = .rest_element,
                 .main_token = ellipsis_tok,
@@ -6533,8 +6576,9 @@ pub const Parser = struct {
         // (e.g. `foo` in `foo: foo.Foo`) resolve in the enclosing scope. The default
         // value, parsed below, IS in the parameter scope — so the declare sits
         // between them (#53).
+        const annotation_mark = self.eventMark();
         const param_type_annotation = try self.parseOptionalTypeAnnotation();
-        if (!self.suppress_param_declares) try self.emitDeclaresFromPattern(binding, .parameter);
+        try self.declareParam(binding, annotation_mark);
 
         // Attach type annotation and optional flag to identifier binding.
         const binding_tag = self.node_tags_ptr[binding.toInt()];
@@ -8984,7 +9028,7 @@ pub const Parser = struct {
 
     /// The parser flags that can steer a speculative parse, packed into one
     /// word for the failure-memo keys (`ts_failed_type_args`). Flags that only
-    /// gate what gets emitted (e.g. `suppress_param_declares`) are left out.
+    /// gate what gets emitted (e.g. `emit_fn_type_params`) are left out.
     pub fn speculationContext(self: *const Parser) u32 {
         const flags = [_]bool{
             // Bits 0 and 1: `spec_infer_flags`.

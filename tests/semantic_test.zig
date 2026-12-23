@@ -1769,3 +1769,363 @@ test "jsx_fragment_name references the fragment import only for fragments (#88)"
         try testing.expect(try symHasRead(&r, "Frag"));
     }
 }
+
+// ── Parameter bindings do not depend on the function's syntax (#144) ────────
+
+const Language = es_parser.token.Language;
+
+/// A function around the parameter list `(…)`: `before ( … ) mid E after`.
+/// `mid` has the same width in every form, so that offsets are comparable.
+const FnForm = struct {
+    before: []const u8,
+    mid: []const u8 = "    { return ",
+    after: []const u8 = " }",
+    /// The form takes exactly one, non-rest parameter.
+    single: bool = false,
+    ts_only: bool = false,
+    /// TypeScript return types are allowed.
+    returns: bool = true,
+};
+
+const fn_decl_form: FnForm = .{ .before = "function m" };
+const arrow_mid = " => { return ";
+const concise_mid = " =>          ";
+const fn_forms = [_]FnForm{
+    .{ .before = "async function m" },
+    .{ .before = "function* m" },
+    .{ .before = "async function* m" },
+    .{ .before = "export default function " },
+    .{ .before = "z = function ", .after = " };" },
+    .{ .before = "z = function m", .after = " };" },
+    .{ .before = "z = function* ", .after = " };" },
+    .{ .before = "z = async function ", .after = " };" },
+    .{ .before = "z = async function* ", .after = " };" },
+    .{ .before = "z = ", .mid = arrow_mid, .after = " };" },
+    .{ .before = "z = ", .mid = concise_mid, .after = ";" },
+    .{ .before = "z = async ", .mid = arrow_mid, .after = " };" },
+    .{ .before = "z = async ", .mid = concise_mid, .after = ";" },
+    .{ .before = "g(1, ", .mid = concise_mid, .after = ");" },
+    .{ .before = "z = z ? ", .mid = concise_mid, .after = " : 0;" },
+    .{ .before = "z = z ? ", .mid = arrow_mid, .after = " } : 0;" },
+    .{ .before = "z = z ? 0 : ", .mid = concise_mid, .after = ";" },
+    .{ .before = "z = { m", .after = " } };" },
+    .{ .before = "z = { async m", .after = " } };" },
+    .{ .before = "z = { *m", .after = " } };" },
+    .{ .before = "z = { async *m", .after = " } };" },
+    .{ .before = "z = { [k]", .after = " } };" },
+    .{ .before = "z = { async [k]", .after = " } };" },
+    .{ .before = "z = { set m", .after = " } };", .single = true, .returns = false },
+    .{ .before = "z = { set [k]", .after = " } };", .single = true, .returns = false },
+    .{ .before = "class A { m", .after = " } }" },
+    .{ .before = "class A { static m", .after = " } }" },
+    .{ .before = "class A { #m", .after = " } }" },
+    .{ .before = "class A { async m", .after = " } }" },
+    .{ .before = "class A { *m", .after = " } }" },
+    .{ .before = "class A { async *m", .after = " } }" },
+    .{ .before = "class A { [k]", .after = " } }" },
+    .{ .before = "class A { static async *[k]", .after = " } }" },
+    .{ .before = "class A { set m", .after = " } }", .single = true, .returns = false },
+    .{ .before = "class A { set [k]", .after = " } }", .single = true, .returns = false },
+    .{ .before = "class A { constructor", .after = " } }", .returns = false },
+    .{ .before = "class A { f = ", .mid = concise_mid, .after = " }" },
+    .{ .before = "z = class { m", .after = " } };" },
+    .{ .before = "z = class { constructor", .after = " } };", .returns = false },
+};
+
+const ParamCase = struct {
+    params: []const u8,
+    /// Expression in the function body.
+    body: []const u8 = "[a, b]",
+    returns: []const u8 = "",
+    single: bool = false,
+    ts_only: bool = false,
+    /// Facts of the function declaration, one per line; offsets count from `(`.
+    want: ?[]const u8 = null,
+};
+
+const param_cases = [_]ParamCase{
+    .{ .params = "{ a = 1 }", .body = "a", .single = true, .want =
+    \\3 decl a parameter fn read
+    \\24 a read fn -> 3
+    \\
+    },
+    .{ .params = "{ a }", .body = "a", .single = true },
+    .{ .params = "{ a = 1 } = {}", .body = "a" },
+    .{ .params = "{ a = 1, b = a }", .single = true, .want =
+    \\3 decl a parameter fn read
+    \\10 decl b parameter fn read
+    \\14 a read fn -> 3
+    \\32 a read fn -> 3
+    \\35 b read fn -> 10
+    \\
+    },
+    .{ .params = "{ a: { b = 1 } }", .body = "b", .single = true },
+    .{ .params = "{ x: { y: { a = 1 } = {} } = {} }", .body = "a", .single = true },
+    .{ .params = "{ x: a = 1, y: b = a }", .single = true },
+    .{ .params = "{ [k]: a = 1 }", .body = "a", .single = true },
+    .{ .params = "{ [k]: { a = k } }", .body = "a", .single = true },
+    .{ .params = "{ 'x': a = 1, 0: b }", .single = true },
+    .{ .params = "[a]", .body = "a", .single = true },
+    .{ .params = "[a = 1, , b]", .single = true },
+    .{ .params = "[{ a = 1 }, [b = a]]", .single = true },
+    .{ .params = "[{ a = 1 } = {}, ...[b]]", .single = true },
+    .{ .params = "{ a = 1, ...b }", .single = true },
+    .{ .params = "[a, ...b]", .single = true },
+    .{ .params = "...a", .body = "a" },
+    .{ .params = "...[a, { b = 1 }]" },
+    .{ .params = "...{ a = 1 }", .body = "a" },
+    .{ .params = "a, b" },
+    .{ .params = "a, { b = a }" },
+    .{ .params = "{ a = 1 }, b = a" },
+    .{ .params = "a = b, b" },
+    .{ .params = "a, b = (a = 1)", .want =
+    \\1 decl a parameter fn read written
+    \\4 decl b parameter fn read
+    \\9 a write fn -> 1
+    \\30 a read fn -> 1
+    \\33 b read fn -> 4
+    \\
+    },
+    .{ .params = "{ a = 1, b = { a } = {} }", .single = true },
+    .{ .params = "{ a = 1, b = { a = 2 } = {} }", .single = true },
+    // Defaults that contain functions.
+    .{ .params = "a, b = () => a", .want =
+    \\1 decl a parameter fn read
+    \\4 decl b parameter fn read
+    \\14 a read fn/arrow_function@8 -> 1
+    \\30 a read fn -> 1
+    \\33 b read fn -> 4
+    \\
+    },
+    .{ .params = "a = () => b, b" },
+    .{ .params = "{ a = () => b, b }", .single = true },
+    .{ .params = "{ a = function (v) { return v; } }", .body = "a", .single = true },
+    .{ .params = "{ a = ({ v = 1 }) => v, b = a }", .single = true },
+    .{ .params = "{ x: a = function ({ v = 1 }) { return v + a; } }", .body = "a", .single = true },
+    .{ .params = "{ [function (v) { return v; }]: a }", .body = "a", .single = true },
+    .{ .params = "a, b = { m({ v = a }) { return v; } }" },
+    .{ .params = "a, b = class { m(v = a) { let w = v; } }" },
+    .{ .params = "a = k && k.v, b = k ? a : k" },
+    // TypeScript.
+    .{ .params = "a: number, b?: string", .ts_only = true },
+    .{ .params = "a?, b?", .ts_only = true },
+    .{ .params = "{ a = 1 }: { a?: number }", .body = "a", .single = true, .ts_only = true },
+    .{ .params = "{ a = 1, b = a }: T", .single = true, .ts_only = true },
+    .{ .params = "[a = 1, b]: T", .single = true, .ts_only = true },
+    .{ .params = "...a: T[]", .body = "a", .ts_only = true },
+    .{ .params = "a: number = b, b: number", .ts_only = true },
+    .{ .params = "a = b, b: typeof a", .ts_only = true },
+    // An annotation sees the outer binding of its own parameter's name.
+    .{ .params = "a: typeof a = a", .body = "a", .ts_only = true, .want =
+    \\1 decl a parameter fn read
+    \\11 a type_read fn -> outer
+    \\15 a read fn -> 1
+    \\30 a read fn -> 1
+    \\
+    },
+    .{ .params = "a = () => b, b: (v: T) => void", .ts_only = true },
+    .{ .params = "a: T = function (v) { return v; }, b = (v: T) => v", .ts_only = true },
+    .{ .params = "{ x: a = function (v) { return v; } }: T", .body = "a", .single = true, .ts_only = true },
+    .{ .params = "this: T, a", .body = "a", .ts_only = true },
+    .{ .params = "this: T, { a = 1 }: T", .body = "a", .ts_only = true },
+    .{ .params = "{ a = 1 }", .body = "a", .returns = ": T", .ts_only = true },
+    .{ .params = "a, b = () => a", .returns = ": T", .ts_only = true },
+    .{ .params = "a: T, { b = a }: T", .returns = ": typeof a", .ts_only = true },
+    .{ .params = "", .body = "k", .returns = ": T", .ts_only = true },
+};
+
+const param_test_prefix = "let a = 0, b = 0, k = 0, v = 0, z = 0; ";
+
+fn writeScopePath(out: *std.Io.Writer, r: *const semantic.SemanticResult, tree: *const es_parser.ast.Ast, id: ScopeId, open: u32) !void {
+    const kind = r.scopes.kind(id);
+    const start = tree.nodeSpan(r.scopes.nodeId(id)).start;
+    const is_fn = kind == .function or kind == .arrow_function;
+    if (is_fn and start <= open) return out.writeAll("fn");
+    const parent = r.scopes.parent(id);
+    if (!parent.isValid()) return out.writeAll("OUTSIDE");
+    try writeScopePath(out, r, tree, parent, open);
+    // The function's own body block is not comparable with a concise body.
+    if (kind == .block) return;
+    try out.print("/{t}", .{kind});
+    if (start > open) try out.print("@{d}", .{start - open});
+}
+
+/// Describe the bindings and references of one function in source order.
+fn paramFacts(form: FnForm, case: ParamCase, language: Language) ![]u8 {
+    const allocator = testing.allocator;
+    const head = try std.mem.concat(allocator, u8, &.{ param_test_prefix, form.before });
+    defer allocator.free(head);
+    const source = try std.mem.concat(allocator, u8, &.{ head, "(", case.params, ")", case.returns, form.mid, case.body, form.after });
+    defer allocator.free(source);
+    errdefer std.debug.print("{t}: {s}\n", .{ language, source });
+    const open: u32 = @intCast(head.len);
+    const end: u32 = @intCast(source.len - form.after.len);
+
+    var lr = try Lexer.tokenizeWithLanguage(allocator, source, language);
+    defer lr.deinit(allocator);
+    const is_module = std.mem.startsWith(u8, form.before, "export");
+    var tree = try Parser.parseWithOptions(allocator, source, lr.tokens.slice(), .{
+        .language = language,
+        .is_module = is_module,
+        .emit_events = true,
+    });
+    defer tree.deinit(allocator);
+    for (tree.errors) |d| {
+        std.debug.print("unexpected diagnostic: {s}\n", .{d.message});
+        return error.UnexpectedDiagnostic;
+    }
+    var r = try semantic.SemanticAnalyzer.analyzeModule(allocator, &tree, is_module);
+    defer r.deinit(allocator);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var pos = open;
+    while (pos < end) : (pos += 1) {
+        var s: u32 = 0;
+        while (s < r.symbols.count()) : (s += 1) {
+            const id = SymbolId.fromInt(s);
+            if (tree.nodeSpan(r.symbols.getDeclNode(id)).start != pos) continue;
+            try out.writer.print("{d} decl {s} {t} ", .{ pos - open, r.symbols.getName(id), r.symbols.getBindingKind(id) });
+            try writeScopePath(&out.writer, &r, &tree, r.symbols.getScope(id), open);
+            const flags = r.symbols.getFlags(id);
+            if (flags.is_read) try out.writer.writeAll(" read");
+            if (flags.is_written) try out.writer.writeAll(" written");
+            try out.writer.writeAll("\n");
+        }
+        var i: u32 = 0;
+        while (i < r.references.count()) : (i += 1) {
+            const id = ReferenceId.fromInt(i);
+            const node = r.references.getNode(id);
+            if (tree.nodeSpan(node).start != pos) continue;
+            try out.writer.print("{d} {s} {t} ", .{ pos - open, tree.nodeName(node), r.references.getKind(id) });
+            try writeScopePath(&out.writer, &r, &tree, r.references.getScope(id), open);
+            if (r.references.isResolved(id)) {
+                const decl = tree.nodeSpan(r.symbols.getDeclNode(r.references.getSymbol(id))).start;
+                if (decl > open) try out.writer.print(" -> {d}\n", .{decl - open}) else try out.writer.writeAll(" -> outer\n");
+            } else try out.writer.writeAll(" -> unresolved\n");
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+test "parameter bindings match those of a function declaration (#144)" {
+    var failures: usize = 0;
+    for ([_]Language{ .js, .jsx, .ts, .tsx }) |language| {
+        const is_ts = language == .ts or language == .tsx;
+        for (param_cases) |case| {
+            if (case.ts_only and !is_ts) continue;
+            const expected = try paramFacts(fn_decl_form, case, language);
+            defer testing.allocator.free(expected);
+            if (case.want) |want| try testing.expectEqualStrings(want, expected);
+            for (fn_forms) |form| {
+                if (form.single and (!case.single or case.returns.len != 0)) continue;
+                if (!form.returns and case.returns.len != 0) continue;
+                const actual = paramFacts(form, case, language) catch |err| {
+                    std.debug.print("  {t}\n", .{err});
+                    failures += 1;
+                    continue;
+                };
+                defer testing.allocator.free(actual);
+                if (std.mem.eql(u8, expected, actual)) continue;
+                failures += 1;
+                std.debug.print("{t}: {s}({s}){s}\n--- function declaration\n{s}--- this form\n{s}", .{ language, form.before, case.params, case.returns, expected, actual });
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "a destructuring assignment writes a reference and declares nothing (#144)" {
+    for ([_]Language{ .js, .jsx, .ts, .tsx }) |language| {
+        for ([_][]const u8{
+            "let a; ({ a = 1 } = x);",
+            "let a; [{ a = 1 }] = x;",
+            "let a; ({ x: { a = 1 } = {} } = x);",
+            "let a; for ({ a = 1 } of x);",
+            "let a; z(({ a = 1 } = x));",
+            "let a; (v, { a = 1 } = x);",
+        }) |source| {
+            errdefer std.debug.print("{t}: {s}\n", .{ language, source });
+            var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, language);
+            defer lr.deinit(testing.allocator);
+            var tree = try Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = language, .emit_events = true });
+            defer tree.deinit(testing.allocator);
+            try testing.expectEqual(@as(usize, 0), tree.errors.len);
+            var r = try semantic.SemanticAnalyzer.analyze(testing.allocator, &tree);
+            defer r.deinit(testing.allocator);
+            try testing.expectEqual(@as(u32, 1), r.symbols.count());
+            const a = findSymbolByKind(&r, "a", .let) orelse return error.SymbolNotFound;
+            try testing.expectEqual(@as(u32, 1), r.symbols.getRefRange(a).len());
+            try testing.expect(r.symbols.getFlags(a).is_written);
+        }
+    }
+}
+
+test "a rejected arrow reading declares no parameters (#144)" {
+    // The `: b => a` after the parentheses is read as a return type first.
+    var r = try analyzeTsSource("let a, b, c; c ? (a) : b => a;");
+    defer r.deinit(testing.allocator);
+    const a = findSymbolByKind(&r, "a", .let) orelse return error.SymbolNotFound;
+    try testing.expectEqual(@as(u32, 2), r.symbols.getRefRange(a).len());
+    try testing.expectEqual(@as(u32, 1), countScopesOfKind(&r, .arrow_function));
+    try testing.expectEqual(@as(?SymbolId, null), findSymbolByKind(&r, "a", .parameter));
+    // `async<T>(a)` is a call: neither `T` nor `a` is declared.
+    var call = try analyzeTsSource("async<T>(a);");
+    defer call.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), call.symbols.count());
+}
+
+test "type parameters of generic arrows resolve like those of functions (#144)" {
+    for ([_][]const u8{
+        "function f<T, U extends T>(a: T, { b = a }: U): T { return b; }",
+        "const f = <T, U extends T>(a: T, { b = a }: U): T => { return b; };",
+        "const f = async <T, U extends T>(a: T, { b = a }: U): T => { return b; };",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var r = try analyzeTsSource(source);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 0), r.references.unresolvedCount());
+        const t = findSymbolByKind(&r, "T", .type_param) orelse return error.SymbolNotFound;
+        try testing.expectEqual(@as(u32, 3), r.symbols.getRefRange(t).len());
+        try testing.expect(findSymbolByKind(&r, "b", .parameter) != null);
+    }
+}
+
+/// Parser errors plus redeclaration diagnostics.
+fn earlyErrorCount(source: []const u8) !usize {
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .js);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .emit_events = true });
+    defer tree.deinit(testing.allocator);
+    return tree.errors.len + try redeclareDiagCount(source, false);
+}
+
+test "parameter early errors apply to every function form (#144)" {
+    for ([_]FnForm{fn_decl_form} ++ fn_forms) |form| {
+        if (std.mem.startsWith(u8, form.before, "export")) continue; // module only
+        const concise = std.mem.eql(u8, form.mid, concise_mid);
+        for ([_]struct { params: []const u8, body: []const u8, valid: bool, single: bool = false }{
+            .{ .params = "{ a = 1, x: a }", .body = "", .valid = false, .single = true },
+            .{ .params = "{ a = 1 }, a", .body = "", .valid = false },
+            .{ .params = "[a, { a = 1 }]", .body = "", .valid = false, .single = true },
+            .{ .params = "{ a = 1 }, ...a", .body = "", .valid = false },
+            .{ .params = "{ a = 1 }, { x: [b] }", .body = "", .valid = true },
+            .{ .params = "{ a = 1 }", .body = "let a;", .valid = false, .single = true },
+            .{ .params = "{ a = 1 }", .body = "const a = 1;", .valid = false, .single = true },
+            .{ .params = "{ a = 1 }", .body = "class a {}", .valid = false, .single = true },
+            .{ .params = "{ x: { a = 1 } }", .body = "let a;", .valid = false, .single = true },
+            .{ .params = "{ a = 1 }", .body = "var a;", .valid = true, .single = true },
+            .{ .params = "{ a = 1 }", .body = "{ let a; }", .valid = true, .single = true },
+            .{ .params = "{ a = 1 }", .body = "let b;", .valid = true, .single = true },
+        }) |case| {
+            if (form.single and !case.single) continue;
+            if (concise and case.body.len != 0) continue;
+            const body = if (concise) "0" else case.body;
+            const mid = if (concise) form.mid else if (std.mem.eql(u8, form.mid, arrow_mid)) " => { " else " { ";
+            const source = try std.mem.concat(testing.allocator, u8, &.{ form.before, "(", case.params, ")", mid, body, form.after });
+            defer testing.allocator.free(source);
+            errdefer std.debug.print("{s}\n", .{source});
+            try testing.expectEqual(case.valid, try earlyErrorCount(source) == 0);
+        }
+    }
+}
