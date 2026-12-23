@@ -520,3 +520,73 @@ test "JSX text: expression-container nesting spills the frame stack (#61)" {
     }
     try testing.expectEqual(@as(usize, 1), k); // only "T"
 }
+
+// ── Token ranges at the end of the file ──────────────────
+
+test "an unterminated string ends with the source" {
+    for ([_][]const u8{ "\"", "\"k", "\"k\\", "'\\", "'k\\\\\\", "\"k\\\r", "\"k\\\xE2\x80" }) |source| {
+        for ([_]Token.Language{ .js, .jsx, .ts, .tsx }) |language| {
+            errdefer std.debug.print("{t}: {s}\n", .{ language, source });
+            var result = try Lexer.tokenizeWithLanguage(testing.allocator, source, language);
+            defer result.deinit(testing.allocator);
+            try testing.expectEqual(Tag.string_literal, result.tokens.items(.tag)[0]);
+            try testing.expectEqual(@as(u32, @intCast(source.len)), result.tokens.items(.len)[0]);
+            try testing.expectEqual(Tag.eof, result.tokens.items(.tag)[1]);
+        }
+    }
+}
+
+test "no token or comment ends after the source, wherever it is cut" {
+    const sources = [_][]const u8{
+        // strings
+        "x = \"a\\\"b\\\\\"; y = 'a\\'\\u{61}\\x41\\\r\n\\\u{2028}\\\u{e9}\\\u{1f600}';",
+        "import x from \"a\" with { \"k\\\"\": \"v\\\\\" };",
+        "<a b=\"c\\\" d='e\\'>\"f\\\" 'g\\' \\ h{\"i\\\"\"}</a>;",
+        "<a b={'c\\''} d=\"\r\n\\\">\u{e9} \\\u{1f600}</a>;",
+        // templates
+        "`a\\`b\\\\${`c\\${d}\\u{61}`}e\\`${1}\\\u{1f600}`;",
+        "`0123456789abcde\\`0123456789abcdef\\\\${1}0123456789abcde\\``;",
+        // regular expressions
+        "x = /a\\/[/\\]\\\\]\\u{61}\\\u{e9}/giu; y = /=\\\u{1f600}/;",
+        // identifiers
+        "\\u0061b\\u{63}\\u{000064}e; a\\u0062\\u{10FFFF}; \u{e9}\\u{e9}\u{1f600}\u{5b57}\\u0041; \\x; \\u{110000};",
+        "class A { #\\u0061; \\u{63}\u{e9}; v\\u0061r; #\u{5b57} }",
+        // numbers
+        "0x1F; 0b10n; 0o17; 1_0.5_0e+1_0; .5E-3; 017; 089.5; 1n; 3\\u0061; 0x; 1e;",
+        // comments and hashbang
+        "#!a\\\u{2028}/* b\\*/ // c\\\r\n<!-- d\\\n--> e\\\n/*\u{2029}*/",
+        "<a>// b\\</a>; /* c\\ */ <a>/* d\\</a>;",
+        // operators
+        "a?.b ??= c >>>= d **= e !== f ... g => h &&= i @ # \x01 \u{feff}\u{3000}\u{2028}",
+    };
+    for (sources) |source| {
+        for (0..source.len + 1) |end| {
+            // Once with a buffer of its own, and once with more bytes behind it.
+            const own = try testing.allocator.dupe(u8, source[0..end]);
+            defer testing.allocator.free(own);
+            for ([_]Token.Language{ .js, .jsx, .ts, .tsx }) |language| {
+                for ([_]bool{ false, true }) |is_module| {
+                    errdefer std.debug.print("{t}, module {}: {s}\n", .{ language, is_module, own });
+                    var alone = try Lexer.tokenizeWithOptions(testing.allocator, own, language, is_module);
+                    defer alone.deinit(testing.allocator);
+                    var part = try Lexer.tokenizeWithOptions(testing.allocator, source[0..end], language, is_module);
+                    defer part.deinit(testing.allocator);
+                    for ([_]*const Lexer.TokenizeResult{ &alone, &part }) |result| {
+                        var last: u32 = 0;
+                        for (result.tokens.items(.start), result.tokens.items(.len)) |start, len| {
+                            try testing.expect(start >= last);
+                            last = start + len;
+                        }
+                        try testing.expectEqual(@as(u32, @intCast(end)), last); // the eof token
+                        for (result.comment_starts, result.comment_ends) |start, stop| {
+                            try testing.expect(start <= stop and stop <= end);
+                        }
+                    }
+                    try testing.expectEqualSlices(Tag, alone.tokens.items(.tag), part.tokens.items(.tag));
+                    try testing.expectEqualSlices(u32, alone.tokens.items(.start), part.tokens.items(.start));
+                    try testing.expectEqualSlices(u32, alone.tokens.items(.len), part.tokens.items(.len));
+                }
+            }
+        }
+    }
+}

@@ -23,6 +23,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Unterminated strings at the end of the file.** The token of a string
+  literal that ends the file with a backslash, as in `"k\`, now has the right
+  range: it ends where the source ends.
 - **Parameter bindings are the same for every kind of function (#144).**
   `({ a = 1 }) => a`, function expressions and object methods declared no
   binding for `a`. All functions now declare their parameters the way function

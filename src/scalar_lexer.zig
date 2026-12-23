@@ -60,9 +60,9 @@ fn scanStringJsx(src: []const u8, open: u32, n: u32, is_jsx: bool, jsx_no_escape
         if (c == '\n' or c == '\r') return i;
         i += 1;
     }
-    // An escape near EOF can advance `i` past `n`; the bitmap scanner reports
-    // the same overshoot, so match it rather than clamping to `n`.
-    return @max(i, n);
+    // Unterminated: the token ends with the source, also when its last byte is a
+    // backslash and `i` is past `n`.
+    return n;
 }
 
 inline fn isPropertyAccess(t: Tag) bool {
