@@ -1887,8 +1887,8 @@ pub fn parseInterfaceDeclaration(p: *Parser) Error!NodeIndex {
         iface_scope_ev = try p.emitScopeOpen(.block, .none);
         const prev_eftp = p.emit_fn_type_params;
         p.emit_fn_type_params = true;
+        defer p.emit_fn_type_params = prev_eftp;
         type_params_range = try parseTypeParameterListNoConst(p);
-        p.emit_fn_type_params = prev_eftp;
     }
 
     // Optional extends clause: `extends A, B`
@@ -2022,8 +2022,8 @@ pub fn parseTypeAliasDeclaration(p: *Parser) Error!NodeIndex {
         ta_scope_ev = try p.emitScopeOpen(.block, .none);
         const prev_eftp = p.emit_fn_type_params;
         p.emit_fn_type_params = true;
+        defer p.emit_fn_type_params = prev_eftp;
         type_params_range = try parseTypeParameterListNoConst(p);
-        p.emit_fn_type_params = prev_eftp;
     }
 
     // Expect `=`
@@ -2525,8 +2525,8 @@ pub fn parseInterfaceMember(p: *Parser) Error!NodeIndex {
         if (p.peek() == .less_than) {
             const prev_eftp = p.emit_fn_type_params;
             p.emit_fn_type_params = true;
+            defer p.emit_fn_type_params = prev_eftp;
             type_params_range = try parseTypeParameterList(p);
-            p.emit_fn_type_params = prev_eftp;
         }
 
         const method_scope_ev: u32 = try p.emitScopeOpen(.function, .none);
@@ -2608,8 +2608,8 @@ fn parseCallOrConstructSignature(p: *Parser, member_tok: TokenIndex, is_construc
     if (p.peek() == .less_than) {
         const prev_eftp = p.emit_fn_type_params;
         p.emit_fn_type_params = true;
+        defer p.emit_fn_type_params = prev_eftp;
         sig_type_params_range = try parseTypeParameterList(p);
-        p.emit_fn_type_params = prev_eftp;
     }
 
     const sig_scope_ev: u32 = try p.emitScopeOpen(.function, .none);

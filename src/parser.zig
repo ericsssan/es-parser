@@ -4880,9 +4880,7 @@ pub const Parser = struct {
             self.syncYieldLex();
         }
 
-        self.emit_fn_type_params = true;
-        const fn_type_params = try self.parseOptionalTypeParameters();
-        self.emit_fn_type_params = false;
+        const fn_type_params = try self.parseFunctionTypeParameters();
         const params = try self.parseFormalParameters();
         self.in_return_type = true;
         const fn_return_type = try self.parseOptionalTypeAnnotation();
@@ -5472,7 +5470,7 @@ pub const Parser = struct {
                     _ = typescript.parseTypeArguments(self) catch {
                         self.tok_i = saved_tok;
                         self.truncateDiagnostics(saved_diag);
-                        self.nodes.len = @intCast(saved_nodes);
+                        self.truncateNodes(@intCast(saved_nodes));
                         self.extra_data.shrinkRetainingCapacity(saved_extra);
                         self.resetEventsTo(saved_ev);
                     };
@@ -9569,6 +9567,15 @@ pub const Parser = struct {
         return typescript.parseTypeParameterList(self);
     }
 
+    /// Parse the optional type parameters of a function and declare them in the
+    /// current scope.
+    pub fn parseFunctionTypeParameters(self: *Parser) Error!ast.SubRange {
+        const prev_eftp = self.emit_fn_type_params;
+        self.emit_fn_type_params = true;
+        defer self.emit_fn_type_params = prev_eftp;
+        return self.parseOptionalTypeParameters();
+    }
+
     /// Checkpoint: save current parser position for speculative parsing.
     pub fn checkpoint(self: *const Parser) u32 {
         return self.tokIdx();
@@ -9600,9 +9607,22 @@ pub const Parser = struct {
     pub fn restoreSpeculative(self: *Parser, s: SpeculativeState) void {
         self.tok_i = s.tok_i;
         self.truncateDiagnostics(s.diag_len);
-        self.nodes.len = @intCast(s.nodes_len);
+        self.truncateNodes(@intCast(s.nodes_len));
         self.extra_data.shrinkRetainingCapacity(s.extra_len);
         self.resetEventsTo(s.ev_mark);
+    }
+
+    /// Go back to `len` nodes, dropping the parent links of the discarded ones.
+    /// A link is recorded right after the later of its two nodes was added, so
+    /// the links to drop are the last ones.
+    pub fn truncateNodes(self: *Parser, len: u32) void {
+        self.nodes.len = len;
+        const links = &self.parent_fixups;
+        while (links.items.len >= 2) {
+            const child, const parent = links.items[links.items.len - 2 ..][0..2].*;
+            if (@max(child, parent) < len) break;
+            links.shrinkRetainingCapacity(links.items.len - 2);
+        }
     }
 
     /// Truncate the diagnostics list to `len`, freeing the message strings of the

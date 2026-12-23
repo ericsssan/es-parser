@@ -2343,3 +2343,106 @@ test "declarations of a tree with syntax errors can be read (#144)" {
         }
     }
 }
+
+/// Every recorded parent link of `tree` must join a live annotation to its pattern.
+fn expectParentLinks(tree: *const es_parser.ast.Ast) !void {
+    const links = tree.parent_fixups;
+    const tags = tree.nodes.items(.tag);
+    var i: usize = 0;
+    while (i < links.len) : (i += 2) {
+        try testing.expect(links[i] < tags.len and links[i + 1] < tags.len);
+        if (tags[links[i + 1]] == .import_decl) continue; // `import a = require("b")`
+        try testing.expectEqual(es_parser.ast.Node.Tag.ts_type_annotation, tags[links[i]]);
+        try testing.expect(tags[links[i + 1]] == .object_pattern or tags[links[i + 1]] == .array_pattern);
+    }
+}
+
+test "every node has the same parent as in a parse that does not go back (#151)" {
+    // Each pair has the same nodes; only the first source is read twice.
+    for ([_]struct { source: []const u8, direct: []const u8, language: Language = .ts }{
+        // `<(b = …)` as type arguments
+        .{ .source = "ok = n < (b = ({ c }: T) => q);", .direct = "ok = n > (b = ({ c }: T) => q);" },
+        .{ .source = "ok = n < (b = ([c]: T) => q);", .direct = "ok = n > (b = ([c]: T) => q);" },
+        .{ .source = "ok = n < (b = ({ c }: T, [d]: U) => ({ e }: V) => q);", .direct = "ok = n > (b = ({ c }: T, [d]: U) => ({ e }: V) => q);" },
+        .{ .source = "for (; n < (b = ({ c }: T) => q); ) ({ d }: U) => q;", .direct = "for (; n > (b = ({ c }: T) => q); ) ({ d }: U) => q;" },
+        // A link before the rejected reading stays.
+        .{ .source = "({ a }: S) => n < (b = ({ c }: T) => q);", .direct = "({ a }: S) => n > (b = ({ c }: T) => q);" },
+        .{ .source = "f = ({ a }: S, n = m < (b = ({ c }: T) => q)) => a;", .direct = "f = ({ a }: S, n = m > (b = ({ c }: T) => q)) => a;" },
+        // `(a): b => …` as an arrow with a return type
+        .{ .source = "ok ? (a) : b => ({ c }: T) => q;", .direct = "ok ? [a] : b => ({ c }: T) => q;" },
+        .{ .source = "ok ? (a) : ({ b }: T) => ({ c }: U) => q;", .direct = "ok ? [a] : ({ b }: T) => ({ c }: U) => q;" },
+        .{ .source = "ok = n < (b = ({ c }: T) => q);", .direct = "ok = n > (b = ({ c }: T) => q);", .language = .tsx },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.source});
+        var t = try Analyzed.init(case.source, case.language);
+        defer t.deinit();
+        var direct = try Analyzed.init(case.direct, case.language);
+        defer direct.deinit();
+        try testing.expectEqual(@as(usize, 0), t.tree.errors.len);
+        try testing.expectEqual(@as(usize, 0), direct.tree.errors.len);
+        try testing.expectEqualSlices(u32, direct.tree.nodes.items(.main_token), t.tree.nodes.items(.main_token));
+        const parents = try es_parser.parent_builder.buildParentsOnly(&t.tree, testing.allocator);
+        defer testing.allocator.free(parents);
+        const expected = try es_parser.parent_builder.buildParentsOnly(&direct.tree, testing.allocator);
+        defer testing.allocator.free(expected);
+        try testing.expectEqualSlices(u32, expected, parents);
+        try testing.expectEqualSlices(u32, direct.tree.parent_fixups, t.tree.parent_fixups);
+        try expectParentLinks(&t.tree);
+    }
+}
+
+test "every place that goes back drops the parent links of its nodes (#151)" {
+    // The rejected reading has the arrow `({ c }: X) => q` in a parameter
+    // default, which records a parent link.
+    for ([_]struct { source: []const u8, language: Language = .ts }{
+        .{ .source = "x = async<T = (b = ({ c }: X) => q) => V>; [a, b, c, d, e];" }, // async arrow
+        .{ .source = "x = (a): ((b = ({ c }: X) => q) => V) ; [a, b, c, d, e];" }, // return type
+        .{ .source = "x = ok ? (a) : (b = ({ c }: X) => q) => V; [a, b, c, d, e];" }, // arrow in `?:`
+        .{ .source = "x = <T extends (b = ({ c }: X) => q) => V>a; [a, b, c, d, e];" }, // constraint
+        .{ .source = "x = <T = (b = ({ c }: X) => q) => V>a; [a, b, c, d, e];" }, // generic arrow
+        .{ .source = "n < ((b = ({ c }: X) => q) => V) - 1; [a, b, c, d, e];" }, // type arguments, no `>`
+        .{ .source = "n < ((b = ({ c }: X) => q) => V)> 1; [a, b, c, d, e];" }, // type arguments, then an operand
+        .{ .source = "x = <Foo<((b = ({ c }: X) => q) => V) ; e />; [a, b, c, d, e];", .language = .tsx }, // JSX
+        .{ .source = "class A { @g<((b = ({ c }: X) => q) => V) ; >() m() {} } [a, b, c, d, e];" }, // decorator
+        .{ .source = "let x: ?((b = ({ c }: X) => q) => V, ; [a, b, c, d, e];" }, // JSDoc `?Type`
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.source});
+        var t = try Analyzed.init(case.source, case.language);
+        defer t.deinit();
+        try expectParentLinks(&t.tree);
+        try t.readAll();
+    }
+}
+
+test "a rejected type parameter list does not make later ones declare names (#151)" {
+    const class = " class C { m<T>(v: T) {} y: T } type T = 1;";
+    for ([_]struct { head: []const u8, valid: bool = false }{
+        .{ .head = "q0 < { p: 1 < m };", .valid = true }, // call signature
+        .{ .head = "q0 < { m < 1 };" }, // method signature
+        .{ .head = "let x: { m<m 1>(): void };" },
+        .{ .head = "let x: { <m 1>(): void };" },
+        .{ .head = "let x: { new <m 1>(): void };" },
+        .{ .head = "interface I<m 1> {}" },
+        .{ .head = "type A<m 1> = 0;" },
+        .{ .head = "function f<m 1>() {}" },
+        .{ .head = "x = function <m 1>() {};" },
+        .{ .head = "x = async function <m 1>() {};" },
+    }) |case| {
+        const source = try std.mem.concat(testing.allocator, u8, &.{ case.head, class });
+        defer testing.allocator.free(source);
+        errdefer std.debug.print("{s}\n", .{source});
+        var t = try Analyzed.init(source, .ts);
+        defer t.deinit();
+        try testing.expectEqual(case.valid, t.tree.errors.len == 0);
+        try testing.expectEqual(@as(?SymbolId, null), findSymbolByKind(&t.r, "T", .type_param));
+        const alias = findSymbolByKind(&t.r, "T", .type_decl) orelse return error.SymbolNotFound;
+        // `y: T` is the last reference to `T`.
+        const at: u32 = @intCast(std.mem.indexOf(u8, source, "y: T").? + 3);
+        for (0..t.r.references.count()) |i| {
+            const id = ReferenceId.fromInt(@intCast(i));
+            if (t.tree.nodeSpan(t.r.references.getNode(id)).start != at) continue;
+            try testing.expectEqual(alias, t.r.references.getSymbol(id));
+            break;
+        } else return error.ReferenceNotFound;
+    }
+}
