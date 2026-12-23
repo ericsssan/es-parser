@@ -96,8 +96,8 @@ pub const EventKind = enum(u8) {
     if_alt,
     if_close,
     /// Cancelled event — no-op in all resolvers.  Used to neutralise
-    /// orphan reference events that were speculatively emitted for arrow
-    /// function parameters and later superseded by proper declare events.
+    /// reference events of names that turned out to be arrow function
+    /// parameters, and declare events of what turned out not to be parameters.
     nop,
 };
 

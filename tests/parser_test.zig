@@ -2637,3 +2637,66 @@ test "issue #139 class heritage is strict code" {
     // Strictness ends with the class.
     try expectIssue139Parse("(class extends B {}); (function let(){}); with (a) {}", true);
 }
+
+test "computed keys in object literals inside class bodies (#141)" {
+    const literals = [_][]const u8{
+        "{ [k]: 1 }",
+        "{ [k]: { [k]: { [k]: 1 } } }",
+        "{ a: { b: { [k]: 1 } } }",
+        "{ [k]: 1, [k + 1]: 2, c, ...d }",
+        "{ [k]() {} }",
+        "{ [k]() { return { [k]: 1 }; } }",
+        "{ async [k]() {}, *[k + 1]() {}, async *[k + 2]() {} }",
+        "{ get [k]() { return 1; }, set [k](v) {} }",
+        "[{ [k]: 1 }]",
+        "() => ({ [k]: 1 })",
+        "g({ [k]: 1 })",
+        "class { f = { [k]: 1 } }",
+    };
+    const places = [_][2][]const u8{
+        .{ "class A { f = ", " }" },
+        .{ "class A { static f = ", "; g }" },
+        .{ "class A { #f = ", " }" },
+        .{ "class A { [k] = ", " }" },
+        .{ "class A { static { x = ", "; } }" },
+        .{ "class A { static { x = [", "]; } }" },
+        .{ "class A { [g(", ")]() {} }" },
+        .{ "class A { [g(", ")] = 1 }" },
+        .{ "class A { static get [g(", ")]() {} }" },
+        .{ "(class { f = ", " });" },
+        .{ "(class { static { x = ", "; } });" },
+        .{ "(class { [g(", ")]() {} });" },
+        .{ "class A extends B { f = ", " }" },
+    };
+    for ([_]es_parser.token.Language{ .js, .jsx, .ts, .tsx }) |language| {
+        for (places) |place| for (literals) |literal| {
+            const source = try std.mem.concat(testing.allocator, u8, &.{ place[0], literal, place[1] });
+            defer testing.allocator.free(source);
+            try expectIssue139Result(source, language, false, true);
+        };
+    }
+    try expectIssue139Parse("class A { static { ({ [k]: x } = y); } }", true);
+}
+
+test "class bodies and object literals keep their own member syntax (#141)" {
+    for ([_][]const u8{
+        "class A { [k]: 1 }",
+        "class A { f: 1 }",
+        "class A { static [k]: 1 }",
+        "(class { [k]: 1 });",
+        "class A { [k]() {}, g() {} }",
+        "class A { f = { [k] } }",
+        "class A { f = { [k] = 1 } }",
+        "class A { f = { [k]; } }",
+        "class A { static { x = { [k] }; } }",
+        "class A { [{ [k] }]() {} }",
+        "x = { [k] };",
+        "x = { [k] = 1 };",
+        "x = { [k]: };",
+    }) |source| try expectIssue139Parse(source, false);
+    for ([_][]const u8{
+        "class A { f = { [k] } }",
+        "class A { f = { [k] = 1 } }",
+        "x = { [k] = 1 };",
+    }) |source| try expectIssue139Result(source, .ts, false, false);
+}

@@ -143,7 +143,6 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
     if (p.peek() == .kw_extends and !(try p.extendsKnownToFail(&p.ts_failed_conditional_extends, p.tok_i))) {
         const frame = p.beginSpecFrame(p.speculationKey(p.tok_i));
         const snap = p.saveSpeculative();
-        const ev_mark = p.eventMark();
         const mj = beginMutJournal(p);
 
         const extends_tok = p.advance(); // consume `extends`
@@ -164,7 +163,6 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
             // Backtrack if extends clause fails to parse
             p.restoreSpeculative(snap);
             undoMutJournal(p, mj);
-            p.resetEventsTo(ev_mark);
             p.noteSpeculationFailed(&p.ts_failed_conditional_extends, frame, 0);
             return result;
         };
@@ -173,7 +171,6 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
             // Not a conditional type — backtrack
             p.restoreSpeculative(snap);
             undoMutJournal(p, mj);
-            p.resetEventsTo(ev_mark);
             p.noteSpeculationFailed(&p.ts_failed_conditional_extends, frame, 0);
             return result;
         }
@@ -432,7 +429,6 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
             if (p.peek() == .kw_extends and !(try p.extendsKnownToFail(&p.ts_failed_infer_constraints, p.tok_i))) {
                 const frame = p.beginSpecFrame(p.speculationKey(p.tok_i));
                 const snap = p.saveSpeculative();
-                const ev_mark = p.eventMark();
                 const mj = beginMutJournal(p);
                 _ = p.advance(); // consume `extends`
                 const prev_bail = p.ts_type_literal_bail;
@@ -447,8 +443,6 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
                     // where conditional types are allowed (not in extends check type)
                     p.restoreSpeculative(snap);
                     undoMutJournal(p, mj);
-                    // The re-read emits the scope events again.
-                    p.resetEventsTo(ev_mark);
                     constraint = .none;
                     p.noteSpeculationFailed(&p.ts_failed_infer_constraints, frame, 0);
                 } else keepMutJournal(p, mj);

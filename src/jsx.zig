@@ -113,6 +113,7 @@ fn parseJsxOpeningElement(p: *Parser) Error!NodeIndex {
         const saved_diag = p.diagnostics.items.len;
         const saved_nodes = p.nodes.len;
         const saved_extra = p.extra_data.items.len;
+        const saved_ev = p.eventMark();
         const typescript = @import("typescript.zig");
         const ok = blk: {
             _ = typescript.parseTypeArguments(p) catch break :blk false;
@@ -129,6 +130,7 @@ fn parseJsxOpeningElement(p: *Parser) Error!NodeIndex {
             p.truncateDiagnostics(saved_diag);
             p.nodes.len = @intCast(saved_nodes);
             p.extra_data.shrinkRetainingCapacity(saved_extra);
+            p.resetEventsTo(saved_ev);
         }
     }
 
