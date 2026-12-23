@@ -2341,3 +2341,299 @@ test "TS: rolled-back generic-arrow speculation frees its diagnostics (#124)" {
     defer tree.deinit(testing.allocator);
     try expectNoErrors(&tree);
 }
+
+test "issue #139 contextual names by function kind and strictness" {
+    const words = [_]struct { names: []const u8, rule: enum { contextual, strict, yield, await, reserved } }{
+        .{ .names = "get set from of as async target meta using accessor", .rule = .contextual },
+        .{ .names = "type declare namespace abstract readonly keyof infer is asserts override satisfies module unique", .rule = .contextual },
+        .{ .names = "let static implements interface package private protected public eval arguments", .rule = .strict },
+        .{ .names = "yield y\\u0069eld", .rule = .yield },
+        .{ .names = "await aw\\u0061it", .rule = .await },
+        .{ .names = "enum break null br\\u0065ak", .rule = .reserved },
+    };
+    const forms = [_]struct { prefix: []const u8, suffix: []const u8, kind: enum { declaration, expression, generator, async_fn, async_generator, class } }{
+        .{ .prefix = "function ", .suffix = "() {}", .kind = .declaration },
+        .{ .prefix = "(function ", .suffix = "() {});", .kind = .expression },
+        .{ .prefix = "function* ", .suffix = "() {}", .kind = .declaration },
+        .{ .prefix = "(function* ", .suffix = "() {});", .kind = .generator },
+        .{ .prefix = "async function ", .suffix = "() {}", .kind = .declaration },
+        .{ .prefix = "(async function ", .suffix = "() {});", .kind = .async_fn },
+        .{ .prefix = "async function* ", .suffix = "() {}", .kind = .declaration },
+        .{ .prefix = "(async function* ", .suffix = "() {});", .kind = .async_generator },
+        .{ .prefix = "class ", .suffix = " {}", .kind = .class },
+        .{ .prefix = "(class ", .suffix = " {});", .kind = .class },
+    };
+    for ([_]es_parser.token.Language{ .js, .ts }) |language| {
+        for ([_]enum { sloppy, strict, module }{ .sloppy, .strict, .module }) |mode| {
+            for (words) |row| {
+                var names = std.mem.tokenizeScalar(u8, row.names, ' ');
+                while (names.next()) |name| {
+                    for (forms) |form| {
+                        const strict = mode != .sloppy or form.kind == .class;
+                        // The TypeScript parser reserves these in declaration
+                        // names even when the ECMAScript script grammar permits them.
+                        const ts_reserved = language == .ts and form.kind == .declaration and
+                            (std.mem.eql(u8, name, "let") or std.mem.eql(u8, name, "static") or row.rule == .yield);
+                        const accepted = !ts_reserved and switch (row.rule) {
+                            .contextual => true,
+                            .strict => !strict,
+                            .yield => !strict and form.kind != .generator and form.kind != .async_generator,
+                            .await => mode != .module and form.kind != .async_fn and form.kind != .async_generator,
+                            .reserved => false,
+                        };
+                        var buffer: [128]u8 = undefined;
+                        const directive = if (mode == .strict) "'use strict'; " else "";
+                        const source = try std.fmt.bufPrint(&buffer, "{s}{s}{s}{s}", .{ directive, form.prefix, name, form.suffix });
+                        var lexer = try Lexer.tokenizeWithLanguage(testing.allocator, source, language);
+                        defer lexer.deinit(testing.allocator);
+                        var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, source, lexer.tokens.slice(), .{
+                            .language = language,
+                            .is_module = mode == .module,
+                        }));
+                        defer tree.deinit(testing.allocator);
+                        errdefer std.debug.print("Name grammar ({s}, {s}): {s}\n", .{ @tagName(language), @tagName(mode), source });
+                        try testing.expectEqual(accepted, tree.errors.len == 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn expectIssue139Parse(source: []const u8, accepted: bool) !void {
+    var tree = try parseSource(source);
+    defer tree.deinit(testing.allocator);
+    errdefer std.debug.print("Unexpected parse result: {s}\n", .{source});
+    try testing.expectEqual(accepted, tree.errors.len == 0);
+}
+
+test "issue #139 TypeScript class implements without a name" {
+    const source = "const C = class implements A {};";
+    var lexer = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+    defer lexer.deinit(testing.allocator);
+    var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, source, lexer.tokens.slice(), .{ .language = .ts }));
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+}
+
+test "issue #139 function names use the correct enclosing and body flags" {
+    for ([_][]const u8{
+        "const f = function set() {};",
+        "const f = function from() {};",
+        "const f = function async() {};",
+        "async function outer() { (function await() {}); }",
+        "function* outer() { (function yield() {}); }",
+        "function a() { class await {} }",
+    }) |source| try expectIssue139Parse(source, true);
+    for ([_][]const u8{
+        "async function outer() { function await() {} }",
+        "function* outer() { function yield() {} }",
+        "async function outer() { class await {} }",
+        "function eval() { 'use strict'; }",
+        "(function l\\u0065t() { 'use strict'; });",
+        "(async function argum\\u0065nts() { 'use strict'; });",
+    }) |source| try expectIssue139Parse(source, false);
+
+    var tree = try parseModule("function await() {}");
+    defer tree.deinit(testing.allocator);
+    try testing.expect(tree.errors.len != 0);
+}
+
+test "issue #139 Unicode regex class hyphens" {
+    for ([_][]const u8{
+        "/[-\\w]/u", "/[^-\\w]/u", "/[\\w-]/u", "/[a-b-\\w]/u",
+        "/[\\w\\-a]/u", "/[\\w-a]/", "/[[]/u",
+        "/[\\-\\w]/v", "/[\\w\\-]/v", "/[a-z]/v", "/[\\w--a]/v", "/[[a-z]--[aeiou]]/v",
+    }) |source| try expectIssue139Parse(source, true);
+    for ([_][]const u8{
+        "/[\\w-a]/u", "/[a-\\w]/u", "/[--\\w]/u", "/[a-\\p{ASCII}]/u",
+        "/[-\\w]/v", "/[\\w-]/v", "/[\\w-a]/v", "/[a-\\w]/v", "/[a-[b]]/v",
+        "/[--a]/v", "/[a--]/v", "/[a-z--b]/v", "/[a--b-c]/v", "/[a&&b--c]/v",
+    }) |source| try expectIssue139Parse(source, false);
+}
+
+test "issue #139 unescaped brackets outside Unicode regex classes" {
+    for ([_][]const u8{
+        "/[]]/", "/[a]]/", "/{/", "/}/", "/\\]/u", "/[a]\\]/v", "/a{2}/u",
+    }) |source| try expectIssue139Parse(source, true);
+    for ([_][]const u8{
+        "/[]]/u", "/[a]]/u", "/[]]/v", "/[a]]/v", "/{/u", "/}/u", "/{/v", "/}/v",
+    }) |source| try expectIssue139Parse(source, false);
+}
+
+test "issue #139 private names follow the enclosing class through nested functions" {
+    for ([_][]const u8{
+        "class A { #m; f() { return function () { return this.#m; }; } }",
+        "class A { f() { function g(obj) { return #m in obj && obj.#m; } return g; } #m; }",
+        "class A { f() { return async function* (obj) { yield obj.#m; }; } #m; }",
+        "class A { f() { return () => () => this.#m; } #m; }",
+        "class A { f() { return class B { f(obj) { return obj.#m; } }; } #m; }",
+        "(class A { f() { class B { f(obj) { return obj.#m; } } } #m; });",
+        "class A { f() { return { method(obj) { return function () { return obj.#m; }; } }; } #m; }",
+        "class A { [(function (obj) { return obj.#m; })(null)]() {} #m; }",
+        "class A { f(obj) { return class B extends obj.#m {}; } #m; }",
+        "class A { f() { return function (obj) { return obj?.#m ?? new obj.#m(); }; } #m; }",
+    }) |source| try expectIssue139Parse(source, true);
+    for ([_][]const u8{
+        "class A { #m; f() { return function () { return this.#other; }; } }",
+        "class A { f() { return () => () => this.#m; } }",
+        "class A { f() { return class B { f(obj) { return obj.#m; } }; } }",
+        "class A { f() { return { method(obj) { return obj.#m; } }; } }",
+        "class A { [(function (obj) { return obj.#m; })(null)]() {} }",
+        "class A { f(obj) { return class B extends obj.#m { #m; }; } }",
+        "class A extends obj.#m { #m; }",
+        "function f(obj) { return obj?.#m; }",
+        "function f(obj) { return new obj.#m(); }",
+    }) |source| try expectIssue139Parse(source, false);
+}
+
+fn parseIssue139(source: []const u8, language: es_parser.token.Language, is_module: bool) !ast.Ast {
+    var lexer = try Lexer.tokenizeWithLanguage(testing.allocator, source, language);
+    defer lexer.deinit(testing.allocator);
+    return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lexer.tokens.slice(), .{
+        .language = language,
+        .is_module = is_module,
+    }));
+}
+
+fn expectIssue139Result(source: []const u8, language: es_parser.token.Language, is_module: bool, accepted: bool) !void {
+    var tree = try parseIssue139(source, language, is_module);
+    defer tree.deinit(testing.allocator);
+    errdefer std.debug.print("Unexpected parse result ({s}): {s}\n", .{ @tagName(language), source });
+    try testing.expectEqual(accepted, tree.errors.len == 0);
+}
+
+fn expectIssue139Message(source: []const u8, message: []const u8) !void {
+    var tree = try parseIssue139(source, .js, false);
+    defer tree.deinit(testing.allocator);
+    errdefer std.debug.print("Expected \"{s}\" for: {s}\n", .{ message, source });
+    try testing.expect(tree.errors.len != 0);
+    try testing.expectEqualStrings(message, tree.errors[0].message);
+}
+
+test "issue #139 TypeScript ambient declarations may use strict-mode reserved names" {
+    const function_templates = [_][2][]const u8{
+        .{ "export {}; declare function ", "(x: string): any;" },
+        .{ "declare global { function ", "(): void; } export {};" },
+        .{ "declare module \"m\" { export function ", "(): void; }" },
+        .{ "export declare namespace N { function ", "(): void; }" },
+        .{ "export declare function ", "(x: string): any;" },
+    };
+    const class_templates = [_][2][]const u8{
+        .{ "declare class ", " {}" },
+        .{ "export declare class ", " {}" },
+        .{ "declare namespace N { class ", " {} }" },
+    };
+    for ([_]es_parser.token.Language{ .ts, .dts }) |language| {
+        for ([_][]const u8{
+            "eval", "arguments", "implements", "interface", "package", "private", "protected", "public",
+        }) |name| {
+            for (function_templates) |template| {
+                const source = try std.mem.concat(testing.allocator, u8, &.{ template[0], name, template[1] });
+                defer testing.allocator.free(source);
+                try expectIssue139Result(source, language, true, true);
+            }
+        }
+        for ([_][]const u8{ "eval", "arguments", "static", "let", "public" }) |name| {
+            for (class_templates) |template| {
+                const source = try std.mem.concat(testing.allocator, u8, &.{ template[0], name, template[1] });
+                defer testing.allocator.free(source);
+                try expectIssue139Result(source, language, true, true);
+            }
+        }
+    }
+}
+
+test "issue #139 TypeScript code outside ambient contexts keeps the strict name rules" {
+    for ([_][]const u8{
+        "class eval {}",
+        "class arguments {}",
+        "(class eval {});",
+        "(class arguments {});",
+        "function package() { \"use strict\" }",
+        "(function package() { \"use strict\" });",
+        "declare class A {} class eval {}",
+    }) |source| try expectIssue139Result(source, .ts, false, false);
+    try expectIssue139Result("function package() {}", .ts, false, true);
+    try expectIssue139Result("export {}; function eval() {}", .ts, true, false);
+}
+
+test "issue #139 escaped surrogate pairs are one class atom" {
+    for ([_][]const u8{
+        "/[\\uD83D\\uDE00--a]/v",
+        "/[\\uD83D\\uDE00&&\\p{L}]/v",
+        "/[\\w--\\uD83D\\uDE00]/v",
+        "/[\\uD83D\\uDE00-\\uD83D\\uDE01]/v",
+        "/[a-\\uD83D\\uDE00]/v",
+        "/[a-\\ud83d\\ude00-\\w]/u",
+        "/[\\ud83d\\ude00-\\ud83d\\ude00-\\w]/u",
+        // Lone surrogates are atoms of their own.
+        "/[\\uD83D--a]/v",
+        "/[\\uDE00--a]/v",
+        "/[\\w--\\uD83D]/v",
+        "/[\\w--\\uDE00]/v",
+        "/[a-\\ud83d-\\w]/u",
+        "/[a-\\ude00-\\w]/u",
+    }) |source| try expectIssue139Parse(source, true);
+    for ([_][]const u8{
+        // Two atoms: low before high, two highs, and a high before a letter.
+        "/[\\uDE00\\uD83D--a]/v",
+        "/[\\uD83D\\uD83D--a]/v",
+        "/[\\uD83D\\u0061--a]/v",
+        "/[\\w--\\uD83D\\u{DE00}]/v",
+        "/[\\uD83D\\uDE00-\\w]/v",
+        "/[\\uD83D\\uDE00-\\w]/u",
+        // Pairs cut off at the end of the class or of the input.
+        "/[\\uD83D\\uDE0]/v",
+        "/[\\uD83D\\uDE0]/u",
+        "/[\\uD83D\\uDE0/v",
+        "/[\\uD83D\\uDE00/v",
+        "/[\\uD83D\\u/u",
+        "/[\\uD83D\\uDE0",
+        "/[\\uD83D\\uDE00",
+    }) |source| try expectIssue139Parse(source, false);
+}
+
+test "issue #139 diagnostics name the class and set operand rules" {
+    const yield_message = "'yield' is not a valid class name in strict mode";
+    try expectIssue139Message("function* g() { class yield {} }", yield_message);
+    try expectIssue139Message("function* g() { (class yield {}); }", yield_message);
+    try expectIssue139Message("class yield {}", yield_message);
+    const range_message = "A range cannot be a set operand in v-mode character class";
+    try expectIssue139Message("/[a&&b-c]/v", range_message);
+    try expectIssue139Message("/[a--b-c]/v", range_message);
+    try expectIssue139Message("/[a-z&&b]/v", range_message);
+}
+
+test "issue #139 object methods use their own yield and await context" {
+    for ([_][]const u8{
+        "async function f(){({m(){class await{}}})}",
+        "async function f(){({[m](){class await{}}})}",
+        "async function f(){({*m(){class await{}}})}",
+        "function* f(){({m(){function yield(){}}})}",
+        "function* f(){({[m](){function yield(){}}})}",
+    }) |source| try expectIssue139Parse(source, true);
+    for ([_][]const u8{
+        "async function f(){({async m(){class await{}}})}",
+        "function* f(){({*m(){function yield(){}}})}",
+        "async function f(){({m(){await x}})}",
+        "function* f(){({m(){yield x}})}",
+        // A computed key and the code after the method keep the outer context.
+        "async function f(){({[class await{}](){}})}",
+        "async function f(){({m(){}}); class await{}}",
+        "function* f(){({m(){}}); function yield(){}}",
+    }) |source| try expectIssue139Parse(source, false);
+    try expectIssue139Parse("async function f(){({[await x](){}, m(){}}); await x}", true);
+    try expectIssue139Parse("function* f(){({[yield x](){}, m(){}}); yield x}", true);
+}
+
+test "issue #139 class heritage is strict code" {
+    for ([_][]const u8{
+        "(class extends (function let(){}) {})",
+        "(class A extends (function(){ with (a) {} }) {})",
+        "class A extends (function let(){}) {}",
+    }) |source| try expectIssue139Parse(source, false);
+    try expectIssue139Result("(class extends (function let(){}) {})", .ts, false, false);
+    // Strictness ends with the class.
+    try expectIssue139Parse("(class extends B {}); (function let(){}); with (a) {}", true);
+}

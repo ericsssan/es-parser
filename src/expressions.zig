@@ -1060,9 +1060,57 @@ fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!vo
     const negated = (i < body.len and body[i] == '^');
     if (negated) i += 1;
     var prev_punct: u8 = 0;
-    var atom_count: u32 = 0; // count of atoms seen at this nesting level
+    var atom_count: u32 = 0;
+    var set_operator: u8 = 0;
+    var has_range = false;
+    var range_left = false;
+    var range_pending = false;
     while (i < body.len and body[i] != ']') {
         const ch = body[i];
+        if ((ch == '-' or ch == '&') and i + 1 < body.len and body[i + 1] == ch) {
+            // Intersection and subtraction take single set operands. A
+            // range or a union can be used as an operand in a nested class.
+            if (has_range) {
+                try p.emitError("A range cannot be a set operand in v-mode character class");
+                return error.ParseError;
+            }
+            if (atom_count != 1 or (set_operator != 0 and set_operator != ch) or
+                (ch == '&' and i + 2 < body.len and body[i + 2] == '&'))
+            {
+                try p.emitError("Invalid set operator or operand in v-mode character class");
+                return error.ParseError;
+            }
+            i += 2;
+            set_operator = ch;
+            atom_count = 0;
+            range_left = false;
+            prev_punct = 0;
+            continue;
+        }
+        if (ch == '-') {
+            if (!range_left or i + 1 >= body.len or body[i + 1] == ']') {
+                try p.emitError("Unescaped '-' must form a range in v-mode character class");
+                return error.ParseError;
+            }
+            if (set_operator != 0) {
+                try p.emitError("A range cannot be a set operand in v-mode character class");
+                return error.ParseError;
+            }
+            has_range = true;
+            range_pending = true;
+            range_left = false;
+            prev_punct = 0;
+            i += 1;
+            continue;
+        }
+        const is_set = ch == '[' or (ch == '\\' and i + 1 < body.len and
+            (isRegexClassEscape(body[i + 1]) or body[i + 1] == 'q'));
+        if (range_pending and is_set) {
+            try p.emitError("Invalid character class range in regular expression with v flag");
+            return error.ParseError;
+        }
+        range_left = !range_pending and !is_set;
+        range_pending = false;
         if (ch == '\\' and i + 1 < body.len) {
             const e = body[i + 1];
             // Property-of-strings inside negated class is invalid.
@@ -1081,16 +1129,21 @@ fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!vo
                     }
                 }
             }
+            const escape_start = i;
             i += 2;
-            // For \p{...}, \P{...}, \u{...} skip past the brace body.
+            // For \p{...}, \P{...} skip past the brace body.
             // For \q{...}, its content is a ClassStringDisjunction that may
             // itself contain \u{...} escapes — use a nested-escape-aware skip
             // so the inner `}` isn't mistaken for the closing brace of \q{}.
             // Same for \k<name>.
-            if ((e == 'p' or e == 'P' or e == 'u') and i < body.len and body[i] == '{') {
+            if (e == 'u') {
+                i = skipUnicodeEscape(body, escape_start);
+            } else if ((e == 'p' or e == 'P') and i < body.len and body[i] == '{') {
                 i += 1;
                 while (i < body.len and body[i] != '}') : (i += 1) {}
                 if (i < body.len) i += 1;
+            } else if (e == 'x' or e == 'c') {
+                i = @min(body.len, i + @as(usize, if (e == 'x') 2 else 1));
             } else if (e == 'q' and i < body.len and body[i] == '{') {
                 i += 1; // skip {
                 while (i < body.len and body[i] != '}') {
@@ -1126,29 +1179,6 @@ fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!vo
             try p.emitError("Reserved double-punctuator in v-mode character class");
             return error.ParseError;
         }
-        // && and -- are set operators. They must have non-empty operands
-        // on both sides. `[&&...]` (empty left) or `[...&&]` (empty right)
-        // is invalid.
-        if (ch == prev_punct and (ch == '&' or ch == '-')) {
-            // Check left operand: there must have been at least one atom
-            // before the operator. atom_count is incremented after each
-            // atom; the previous char (the first &/-) was just punct.
-            // We require atom_count >= 1 here.
-            if (atom_count == 0) {
-                try p.emitError("Set operator at start of v-mode character class");
-                return error.ParseError;
-            }
-            // Check right operand by peeking past the operator.
-            i += 1;
-            var rp = i;
-            while (rp < body.len and (body[rp] == ' ' or body[rp] == '\t')) : (rp += 1) {}
-            if (rp >= body.len or body[rp] == ']') {
-                try p.emitError("Set operator with empty right operand in v-mode character class");
-                return error.ParseError;
-            }
-            prev_punct = 0;
-            continue;
-        }
         prev_punct = ch;
         // Class syntax characters that must be escaped in v-mode.
         switch (ch) {
@@ -1156,24 +1186,19 @@ fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!vo
                 try p.emitError("Unescaped class syntax character in v-mode character class");
                 return error.ParseError;
             },
-            '-' => {
-                // `-` between two ClassSetCharacters is a range; standalone is invalid.
-                // Heuristic: if no atom preceded OR next char is `]`, error.
-                const next_idx = i + 1;
-                if (atom_count == 0 or (next_idx < body.len and body[next_idx] == ']')) {
-                    try p.emitError("Unescaped '-' must form a range in v-mode character class");
-                    return error.ParseError;
-                }
-            },
             else => {},
         }
-        i += 1;
+        i += std.unicode.utf8ByteSequenceLength(ch) catch 1;
         atom_count += 1;
     }
     if (i >= body.len) {
         // Outer `[` was never closed — in v-mode this is a SyntaxError because
         // nested class syntax gives `[` a special meaning that requires matching `]`.
         try p.emitError("Unterminated character class in v-mode regular expression");
+        return error.ParseError;
+    }
+    if (set_operator != 0 and atom_count != 1) {
+        try p.emitError("Invalid right operand for set operator in v-mode character class");
         return error.ParseError;
     }
     i += 1; // consume ]
@@ -1493,100 +1518,79 @@ fn validateRegexNamedGroups(p: *Parser, body: []const u8, is_unicode: bool) Erro
 fn validateRegexClassRangesUnicode(p: *Parser, body: []const u8) Error!void {
     var i: usize = 0;
     while (i < body.len) {
-        if (body[i] == '\\' and i + 1 < body.len) { i += 2; continue; }
+        if (body[i] == '\\') { i += 2; continue; }
         if (body[i] != '[') { i += 1; continue; }
         i += 1;
-        // Walk character class. Track each "atom" — single char or class-escape.
-        // ClassEscape := \d \D \s \S \w \W \p{...} \P{...}
-        // When we see `atom1 - atom2`, if either is class-escape, error.
-        // We track is_class_escape flag for the most recent atom.
-        var prev_is_class_escape = false;
-        var pending_dash = false;
+        if (i < body.len and body[i] == '^') i += 1;
         while (i < body.len and body[i] != ']') {
-            const ch = body[i];
-            var atom_is_class_escape = false;
-            if (ch == '\\' and i + 1 < body.len) {
-                const e = body[i + 1];
-                switch (e) {
-                    'd', 'D', 's', 'S', 'w', 'W' => atom_is_class_escape = true,
-                    'p', 'P' => {
-                        atom_is_class_escape = true;
-                        // skip `\p{...}` body
-                        i += 2;
-                        if (i < body.len and body[i] == '{') {
-                            i += 1;
-                            while (i < body.len and body[i] != '}') : (i += 1) {}
-                            if (i < body.len) i += 1;
-                        }
-                        if (pending_dash) {
-                            try p.emitError("Invalid character class range in regular expression with u/v flag");
-                            return error.ParseError;
-                        }
-                        prev_is_class_escape = atom_is_class_escape;
-                        pending_dash = false;
-                        continue;
-                    },
-                    'q' => {
-                        // \q{...} v-flag string literal
-                        i += 2;
-                        if (i < body.len and body[i] == '{') {
-                            i += 1;
-                            var qd: u32 = 1;
-                            while (i < body.len and qd > 0) : (i += 1) {
-                                if (body[i] == '\\' and i + 1 < body.len) { i += 1; continue; }
-                                if (body[i] == '{') qd += 1
-                                else if (body[i] == '}') qd -= 1;
-                            }
-                        }
-                        prev_is_class_escape = false;
-                        pending_dash = false;
-                        continue;
-                    },
-                    else => {},
-                }
-                if (pending_dash and atom_is_class_escape) {
-                    try p.emitError("Invalid character class range in regular expression with u/v flag");
-                    return error.ParseError;
-                }
-                i += 2;
-                prev_is_class_escape = atom_is_class_escape;
-                pending_dash = false;
-                continue;
-            }
-            if (ch == '[') {
-                // Nested class (v-flag). Recurse-like: find matching ]. Skip.
-                var depth: u32 = 1;
-                i += 1;
-                while (i < body.len and depth > 0) : (i += 1) {
-                    if (body[i] == '\\' and i + 1 < body.len) { i += 1; continue; }
-                    if (body[i] == '[') depth += 1
-                    else if (body[i] == ']') depth -= 1;
-                }
-                prev_is_class_escape = false;
-                pending_dash = false;
-                continue;
-            }
-            if (ch == '-') {
-                // A hyphen immediately before the closing bracket is literal.
-                if (i + 1 < body.len and body[i + 1] == ']') {
-                    i += 1;
-                    break;
-                }
-                if (prev_is_class_escape) {
-                    try p.emitError("Invalid character class range in regular expression with u/v flag");
-                    return error.ParseError;
-                }
-                pending_dash = true;
-                i += 1;
-                continue;
-            }
-            // Plain char.
-            if (pending_dash) pending_dash = false;
-            prev_is_class_escape = false;
+            const left_is_set = consumeUnicodeClassAtom(body, &i);
+            // A hyphen starts a range only between atoms. After consuming
+            // the range, its endpoint cannot start another range.
+            if (i + 1 >= body.len or body[i] != '-' or body[i + 1] == ']') continue;
             i += 1;
+            const right_is_set = consumeUnicodeClassAtom(body, &i);
+            if (left_is_set or right_is_set) {
+                try p.emitError("Invalid character class range in regular expression with u/v flag");
+                return error.ParseError;
+            }
         }
-        if (i < body.len) i += 1; // consume ]
+        if (i < body.len) i += 1;
     }
+}
+
+/// Consume one class atom and report whether it represents a set of characters.
+fn consumeUnicodeClassAtom(body: []const u8, i: *usize) bool {
+    if (body[i.*] != '\\' or i.* + 1 >= body.len) {
+        i.* += @max(@as(usize, 1), std.unicode.utf8ByteSequenceLength(body[i.*]) catch 1);
+        return false;
+    }
+    const escape = body[i.* + 1];
+    if (escape == 'u') {
+        i.* = skipUnicodeEscape(body, i.*);
+        return false;
+    }
+    i.* += 2;
+    switch (escape) {
+        'p', 'P' => {
+            if (i.* < body.len and body[i.*] == '{') {
+                i.* += 1;
+                while (i.* < body.len and body[i.*] != '}') : (i.* += 1) {}
+                if (i.* < body.len) i.* += 1;
+            }
+        },
+        'x' => i.* = @min(i.* + 2, body.len),
+        'c' => i.* = @min(i.* + 1, body.len),
+        else => {},
+    }
+    return isRegexClassEscape(escape);
+}
+
+/// Return the index after the `\u` escape whose backslash is at `start`. With
+/// the u or v flag, an escaped surrogate pair is a single character.
+fn skipUnicodeEscape(body: []const u8, start: usize) usize {
+    if (start + 2 < body.len and body[start + 2] == '{') {
+        const close = std.mem.indexOfScalarPos(u8, body, start + 3, '}') orelse return body.len;
+        return close + 1;
+    }
+    if (start + 12 <= body.len and
+        isEscapedSurrogate(body[start..][0..6], "89abAB") and
+        isEscapedSurrogate(body[start + 6 ..][0..6], "cdefCDEF")) return start + 12;
+    return @min(start + 6, body.len);
+}
+
+/// Match `\uDXHH` where X, the digit that tells high from low, is in `third`.
+fn isEscapedSurrogate(escape: *const [6]u8, third: []const u8) bool {
+    return escape[0] == '\\' and escape[1] == 'u' and
+        (escape[2] == 'd' or escape[2] == 'D') and
+        std.mem.indexOfScalar(u8, third, escape[3]) != null and
+        isHexDigit(escape[4]) and isHexDigit(escape[5]);
+}
+
+fn isRegexClassEscape(escape: u8) bool {
+    return switch (escape) {
+        'd', 'D', 's', 'S', 'w', 'W', 'p', 'P' => true,
+        else => false,
+    };
 }
 
 /// Reject quantifier (?, *, +, {N,M}) as the first atom of a Disjunction
@@ -1879,8 +1883,20 @@ fn validateRegexBodyUnicode(p: *Parser, body: []const u8, v_mode: bool) Error!vo
             return error.ParseError;
         }
         const c = body[i];
-        if (c == '[') { class_depth += 1; i += 1; continue; }
-        if (c == ']') { if (class_depth > 0) class_depth -= 1; i += 1; continue; }
+        if (c == '[') {
+            if (v_mode or class_depth == 0) class_depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == ']') {
+            if (class_depth == 0) {
+                try p.emitError("Unescaped ']' in regular expression with u/v flag");
+                return error.ParseError;
+            }
+            class_depth -= 1;
+            i += 1;
+            continue;
+        }
         if (c != '\\') { i += 1; continue; }
         // Backslash escape.
         i += 1;
@@ -2724,10 +2740,6 @@ pub fn parsePrimaryExpression(p: *Parser) Error!NodeIndex {
             // #identifier — private brand check. Only valid as LHS of `in`,
             // which means: caller is at relational precedence (or below) AND
             // `#x` is followed immediately by `in`.
-            if (!p.in_class and !p.is_ts) {
-                try p.emitError("Private name '#...' is not allowed outside a class body");
-                return error.ParseError;
-            }
             if (!p.is_ts and !p.private_in_lhs_allowed) {
                 try p.emitError("Private name '#...' must be the left operand of 'in'");
                 return error.ParseError;
@@ -2738,7 +2750,7 @@ pub fn parsePrimaryExpression(p: *Parser) Error!NodeIndex {
                 try p.emitError("Private name '#...' must be the left operand of 'in'");
                 return error.ParseError;
             }
-            try p.private_refs.append(p.gpa, hash_tok);
+            try p.recordPrivateReference(hash_tok);
             break :blk try p.addNode(.{
                 .tag = .identifier,
                 .main_token = hash_tok,
@@ -3110,17 +3122,7 @@ fn parseAsyncFunctionExpression(p: *Parser, async_tok: TokenIndex) Error!NodeInd
     const is_generator = p.peek() == .asterisk;
     if (is_generator) _ = p.advance();
 
-    // Optional name — for named function expressions (`async function foo() {}`)
-    // the name binds only inside the function's own scope (ESLint: fn-expr-name scope).
-    const name_node: NodeIndex = if (p.peek() == .identifier) blk: {
-        try p.checkStrictBinding(p.tokIdx());
-        const name_tok = p.advance();
-        break :blk try p.addNode(.{
-            .tag = .identifier,
-            .main_token = name_tok,
-            .data = .{ .lhs = .none, .rhs = .none },
-        });
-    } else .none;
+    const name_node = try p.parseDeclarationName(is_generator, true, .function_expression);
 
     // Open the function scope BEFORE parsing params so parameter declarations
     // land inside the function scope, not the enclosing (module/block) scope.
@@ -4618,10 +4620,12 @@ fn parseGeneratorMethod(p: *Parser) Error!NodeIndex {
 
     // Set flags BEFORE parsing params
     const saved_fn = p.in_function;
+    const saved_async = p.in_async;
     const saved_gen = p.in_generator;
     const saved_method = p.in_method;
     const saved_cf_gm = p.in_class_field;
     p.in_function = true;
+    p.in_async = false;
     p.in_generator = true;
     p.in_method = true;
     const _saved_nta_x = p.new_target_allowed;
@@ -4630,6 +4634,7 @@ fn parseGeneratorMethod(p: *Parser) Error!NodeIndex {
     p.in_class_field = false;
     p.syncYieldLex();
     defer p.in_function = saved_fn;
+    defer p.in_async = saved_async;
     defer { p.in_generator = saved_gen; p.syncYieldLex(); }
     defer p.in_method = saved_method;
     defer p.in_class_field = saved_cf_gm;
@@ -4681,13 +4686,21 @@ fn parseComputedProperty(p: *Parser) Error!NodeIndex {
     if (p.peek() == .l_paren) {
         const saved_fn = p.in_function;
         const saved_method = p.in_method;
+        const saved_async = p.in_async;
+        const saved_gen = p.in_generator;
         p.in_function = true;
         p.in_method = true;
+        // An ordinary method does not inherit yield or await from its outer function.
+        p.in_async = false;
+        p.in_generator = false;
+        p.syncYieldLex();
         const _saved_nta_x = p.new_target_allowed;
         p.new_target_allowed = true;
         defer p.new_target_allowed = _saved_nta_x;
         defer p.in_function = saved_fn;
         defer p.in_method = saved_method;
+        defer p.in_async = saved_async;
+        defer { p.in_generator = saved_gen; p.syncYieldLex(); }
         const comp_method_scope_ev = try p.emitScopeOpen(.function, .none);
         const params_range = try parseFormalParameters(p);
         p.in_return_type = true;
@@ -4773,13 +4786,21 @@ fn parseRegularProperty(p: *Parser) Error!NodeIndex {
         // Set method flags BEFORE parsing params so super.prop works in defaults
         const saved_fn = p.in_function;
         const saved_method = p.in_method;
+        const saved_async = p.in_async;
+        const saved_gen = p.in_generator;
         p.in_function = true;
         p.in_method = true;
+        // An ordinary method does not inherit yield or await from its outer function.
+        p.in_async = false;
+        p.in_generator = false;
+        p.syncYieldLex();
         const _saved_nta_x = p.new_target_allowed;
         p.new_target_allowed = true;
         defer p.new_target_allowed = _saved_nta_x;
         defer p.in_function = saved_fn;
         defer p.in_method = saved_method;
+        defer p.in_async = saved_async;
+        defer { p.in_generator = saved_gen; p.syncYieldLex(); }
         const method_scope_ev = try p.emitScopeOpen(.function, .none);
         const params_range = try parseFormalParameters(p);
         p.in_return_type = true;
@@ -4995,18 +5016,7 @@ fn parseFunctionExpression(p: *Parser) Error!NodeIndex {
     const is_generator = p.peek() == .asterisk;
     if (is_generator) _ = p.advance();
 
-    // Optional name (includes get and, where allowed, yield/await).
-    // Per spec, FunctionExpression uses BindingIdentifier[~Yield, ~Await], so
-    // yield/await are only reserved when this function itself is a generator/async,
-    // NOT when the enclosing function is.
-    const name_tag = p.peek();
-    const can_be_name = name_tag == .identifier or name_tag == .escaped_keyword or name_tag == .kw_get or
-        (name_tag == .kw_yield and !is_generator and !p.in_strict) or
-        (name_tag == .kw_await and !p.is_module);
-    const name_node: NodeIndex = if (can_be_name) blk: {
-        try p.checkStrictBinding(p.tokIdx());
-        break :blk try parseIdentifier(p);
-    } else .none;
+    const name_node = try p.parseDeclarationName(is_generator, false, .function_expression);
 
     // Set generator flag BEFORE parsing params — yield is reserved in generator params
     const saved_fn = p.in_function;
@@ -5120,46 +5130,14 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
             std.mem.eql(u8, txt, "readonly") or std.mem.eql(u8, txt, "override") or
             std.mem.eql(u8, txt, "declare");
     };
-    const next_is_class_continuation = blk: {
-        const nx = p.peekAt(1);
-        break :blk nx == .l_brace or nx == .less_than or nx == .kw_extends or nx == .kw_implements;
+    const can_name = !peek_is_ts_modifier or switch (p.peekAt(1)) {
+        .l_brace, .less_than, .kw_extends, .kw_implements => true,
+        else => false,
     };
-    // Class bodies are always strict mode — `yield` is never a valid class name.
-    if (p.peek() == .kw_yield) {
-        try p.emitDiagnostic(p.currentSpan(), "'yield' is not a valid class name in strict mode", .{});
-        return error.ParseError;
-    }
-    const can_name = (p.peek() == .identifier or p.peek() == .escaped_keyword or
-        (p.peek() == .kw_await and !p.in_async and !p.is_module and !(p.in_static_block and !p.in_function))) and
-        (!peek_is_ts_modifier or next_is_class_continuation);
-    const name_node: NodeIndex = if (can_name) blk: {
-        const name_tok = p.advance();
-        // Class bodies are always strict mode — reject strict-reserved identifiers.
-        if (p.isStrictReservedWord(name_tok)) {
-            try p.emitDiagnostic(p.currentSpan(),
-                "'{s}' is not a valid class name in strict mode", .{p.tokenText(name_tok)});
-            return error.ParseError;
-        }
-        // `await` reserved in module / async function (escape form too).
-        if (p.is_module or p.in_async) {
-            const t = p.tokenText(name_tok);
-            if (std.mem.indexOfScalar(u8, t, '\\') != null) {
-                var rb: [256]u8 = undefined;
-                if (parser_mod.resolveUnicodeEscapesParser(t, &rb)) |r| {
-                    if (std.mem.eql(u8, r, "await")) {
-                        try p.emitDiagnostic(p.currentSpan(),
-                            "'await' cannot be used as identifier here", .{});
-                        return error.ParseError;
-                    }
-                }
-            }
-        }
-        break :blk try p.addNode(.{
-            .tag = .identifier,
-            .main_token = name_tok,
-            .data = .{ .lhs = .none, .rhs = .none },
-        });
-    } else .none;
+    const name_node = if (can_name)
+        try p.parseDeclarationName(p.in_generator, p.enclosingNameAwaitReserved(), .class)
+    else
+        .none;
 
     // TS type parameters: class<T> or class Foo<T, U>
     const class_expr_type_params: ast.SubRange = if (p.is_ts and p.peek() == .less_than) blk: {
@@ -5175,6 +5153,12 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     // resolves to the class-expr-name binding.
     const class_expr_scope_ev = try p.emitScopeOpen(.class, .none);
     if (name_node != .none) try p.emitDeclare(.class_expr_name, name_node);
+
+    // All parts of a class, including the heritage, are strict mode code.
+    const prev_strict = p.in_strict;
+    p.in_strict = true;
+    p.syncYieldLex();
+    defer { p.in_strict = prev_strict; p.syncYieldLex(); }
 
     // Optional extends.
     var had_extends = false;
@@ -5239,18 +5223,14 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     }
     const l_brace_tok = try p.expect(.l_brace);
     const prev_in_class = p.in_class;
-    const prev_strict = p.in_strict;
     const prev_heritage = p.class_has_heritage;
     const prev_in_static_block_ce = p.in_static_block;
     p.class_has_heritage = had_extends;
     defer p.class_has_heritage = prev_heritage;
     p.in_class = true;
-    p.in_strict = true;
     p.in_static_block = false; // nested class resets static-block context
-    p.syncYieldLex();
     defer p.in_class = prev_in_class;
     defer p.in_static_block = prev_in_static_block_ce;
-    defer { p.in_strict = prev_strict; p.syncYieldLex(); }
 
     // AllPrivateNamesValid: snapshot stacks for this class expression body.
     const private_decls_start_ce = p.private_decls.items.len;
@@ -5519,7 +5499,7 @@ fn parseNewExpression(p: *Parser) Error!NodeIndex {
                     hash_tok = p.advance(); // save '#', don't discard
                     // keywords are valid private names: obj.#await, obj.#static, etc.
                     { const ppr = p.peek(); if (ppr == .identifier or ppr.isKeyword() or ppr == .escaped_keyword) _ = p.advance(); }
-                    try p.private_refs.append(p.gpa, hash_tok.?);
+                    try p.recordPrivateReference(hash_tok.?);
                 }
                 // Accept identifier, keyword, or escaped keyword after `.`
                 const ppt = p.peek();
@@ -6427,9 +6407,6 @@ fn parseMemberAccess(p: *Parser, object: NodeIndex) Error!NodeIndex {
     const prop_tok = if (pt.isKeyword() or pt == .identifier or pt == .escaped_keyword)
         p.advance()
     else if (pt == .hash) blk: {
-        if (!p.in_class and !p.is_ts) {
-            try p.emitError("Private field access is only allowed inside a class");
-        }
         // Spec: super.#x is invalid — private fields cannot be accessed via super.
         if (object != .none and p.node_tags_ptr[object.toInt()] == .super_expr) {
             try p.emitError("Private fields cannot be accessed via 'super'");
@@ -6449,7 +6426,7 @@ fn parseMemberAccess(p: *Parser, object: NodeIndex) Error!NodeIndex {
             try p.emitError("Expected identifier after `#`");
         }
         // Track for AllPrivateNamesValid validation.
-        try p.private_refs.append(p.gpa, hash);
+        try p.recordPrivateReference(hash);
         break :blk hash;
     } else blk: {
         try p.emitError("Expected property name after '.'");
@@ -6555,7 +6532,7 @@ fn parseOptionalChain(p: *Parser, object: NodeIndex) Error!NodeIndex {
             if (p.peek() == .hash) {
                 const hash_tok = p.advance();
                 { const ph5 = p.peek(); if (ph5 == .identifier or ph5.isKeyword() or ph5 == .escaped_keyword) _ = p.advance(); }
-                try p.private_refs.append(p.gpa, hash_tok);
+                try p.recordPrivateReference(hash_tok);
                 const prop_node = try p.addNode(.{
                     .tag = .identifier,
                     .main_token = hash_tok,
@@ -7193,19 +7170,7 @@ fn parseBlockBodyWithStrictChecks(p: *Parser, params: ?SubRange, name: NodeIndex
             // Check params for eval/arguments
             try p.checkParamsStrictMode(pr);
         }
-        // Function name must not be eval/arguments or strict-reserved in strict mode
-        if (name != .none) {
-            const fn_name_tok = p.node_main_token_ptr[name.toInt()];
-            const fn_name_text = p.tokenText(fn_name_tok);
-            if (std.mem.eql(u8, fn_name_text, "eval") or std.mem.eql(u8, fn_name_text, "arguments")) {
-                try p.emitError("Unexpected eval or arguments in strict mode");
-                return error.ParseError;
-            }
-            if (!p.is_ts and p.isStrictReservedWord(fn_name_tok)) {
-                try p.emitError("Function name is a reserved word in strict mode");
-                return error.ParseError;
-            }
-        }
+        try p.checkStrictDeclarationName(name);
     }
 
     const body = try p.parseBlock();
