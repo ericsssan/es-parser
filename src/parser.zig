@@ -8532,11 +8532,14 @@ pub const Parser = struct {
     }
 
     pub fn enclosingNameAwaitReserved(self: *const Parser) bool {
-        // TypeScript permits top-level await expressions in scripts without
-        // reserving await as a binding name there.
+        // Modules are handled in parseDeclarationName, which reserves await
+        // for every kind of name there. TypeScript permits top-level await
+        // expressions in scripts without reserving await as a binding name.
         return (self.in_static_block and !self.in_function) or
             (self.in_async and (!self.is_ts or self.in_function));
     }
+
+    const DeclarationNameKind = enum { function_declaration, function_expression, class };
 
     /// A BindingIdentifier in a function or class header. Declaration names
     /// inherit Yield/Await from their enclosing production, whereas function
@@ -8545,7 +8548,7 @@ pub const Parser = struct {
         self: *Parser,
         yield_reserved: bool,
         await_reserved: bool,
-        kind: enum { function_declaration, function_expression, class },
+        kind: DeclarationNameKind,
     ) Error!NodeIndex {
         const tok = self.tokIdx();
         const tag = self.peek();
@@ -8563,26 +8566,33 @@ pub const Parser = struct {
             if (kind == .class and tag == .kw_implements) return .none;
         }
 
+        // Class code is always strict. TypeScript does not apply the strict name
+        // rules in ambient contexts.
+        const ambient = self.is_ts and self.in_ts_ambient;
+        const strict_name = !ambient and (kind == .class or self.in_strict);
+
         switch (name_tag) {
             .identifier,
             .kw_get, .kw_set, .kw_from, .kw_of, .kw_as, .kw_async,
             .kw_target, .kw_meta,
             .kw_let, .kw_static, .kw_interface, .kw_implements,
             => {},
-            .kw_yield => if (yield_reserved) return .none,
+            // A strict class name gets the more specific diagnostic below.
+            .kw_yield => if (yield_reserved and !(strict_name and kind == .class)) return .none,
             .kw_await => if (await_reserved or self.is_module) return .none,
             else => if (!name_tag.isTsContextualKeyword()) return .none,
         }
 
-        if (kind == .class or self.in_strict) try self.checkStrictDeclarationNameToken(tok);
+        if (strict_name) try self.checkStrictDeclarationNameToken(tok, kind);
         return self.parseIdentifier();
     }
 
+    /// Recheck a function name after its body turned out to be strict.
     pub fn checkStrictDeclarationName(self: *Parser, name: NodeIndex) Error!void {
-        if (name != .none) try self.checkStrictDeclarationNameToken(self.node_main_token_ptr[name.toInt()]);
+        if (name != .none) try self.checkStrictDeclarationNameToken(self.node_main_token_ptr[name.toInt()], .function_declaration);
     }
 
-    fn checkStrictDeclarationNameToken(self: *Parser, tok: TokenIndex) Error!void {
+    fn checkStrictDeclarationNameToken(self: *Parser, tok: TokenIndex, kind: DeclarationNameKind) Error!void {
         const text = self.tokenText(tok);
         var buffer: [256]u8 = undefined;
         const decoded = if (self.has_escape_ptr[tok])
@@ -8592,7 +8602,11 @@ pub const Parser = struct {
         if (isStrictReservedStr(decoded) or std.mem.eql(u8, decoded, "eval") or
             std.mem.eql(u8, decoded, "arguments"))
         {
-            try self.emitDiagnostic(self.currentSpan(), "'{s}' is not allowed as a binding name in strict mode", .{text});
+            if (kind == .class) {
+                try self.emitDiagnostic(self.currentSpan(), "'{s}' is not a valid class name in strict mode", .{text});
+            } else {
+                try self.emitDiagnostic(self.currentSpan(), "'{s}' is not allowed as a binding name in strict mode", .{text});
+            }
             return error.ParseError;
         }
     }

@@ -1070,7 +1070,11 @@ fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!vo
         if ((ch == '-' or ch == '&') and i + 1 < body.len and body[i + 1] == ch) {
             // Intersection and subtraction take single set operands. A
             // range or a union can be used as an operand in a nested class.
-            if (atom_count != 1 or has_range or (set_operator != 0 and set_operator != ch) or
+            if (has_range) {
+                try p.emitError("A range cannot be a set operand in v-mode character class");
+                return error.ParseError;
+            }
+            if (atom_count != 1 or (set_operator != 0 and set_operator != ch) or
                 (ch == '&' and i + 2 < body.len and body[i + 2] == '&'))
             {
                 try p.emitError("Invalid set operator or operand in v-mode character class");
@@ -1084,8 +1088,12 @@ fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!vo
             continue;
         }
         if (ch == '-') {
-            if (set_operator != 0 or !range_left or i + 1 >= body.len or body[i + 1] == ']') {
+            if (!range_left or i + 1 >= body.len or body[i + 1] == ']') {
                 try p.emitError("Unescaped '-' must form a range in v-mode character class");
+                return error.ParseError;
+            }
+            if (set_operator != 0) {
+                try p.emitError("A range cannot be a set operand in v-mode character class");
                 return error.ParseError;
             }
             has_range = true;
@@ -1121,22 +1129,21 @@ fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!vo
                     }
                 }
             }
+            const escape_start = i;
             i += 2;
-            // For \p{...}, \P{...}, \u{...} skip past the brace body.
+            // For \p{...}, \P{...} skip past the brace body.
             // For \q{...}, its content is a ClassStringDisjunction that may
             // itself contain \u{...} escapes — use a nested-escape-aware skip
             // so the inner `}` isn't mistaken for the closing brace of \q{}.
             // Same for \k<name>.
-            if ((e == 'p' or e == 'P' or e == 'u') and i < body.len and body[i] == '{') {
+            if (e == 'u') {
+                i = skipUnicodeEscape(body, escape_start);
+            } else if ((e == 'p' or e == 'P') and i < body.len and body[i] == '{') {
                 i += 1;
                 while (i < body.len and body[i] != '}') : (i += 1) {}
                 if (i < body.len) i += 1;
-            } else if (e == 'u' or e == 'x' or e == 'c') {
-                i = @min(body.len, i + @as(usize, switch (e) {
-                    'u' => 4,
-                    'x' => 2,
-                    else => 1,
-                }));
+            } else if (e == 'x' or e == 'c') {
+                i = @min(body.len, i + @as(usize, if (e == 'x') 2 else 1));
             } else if (e == 'q' and i < body.len and body[i] == '{') {
                 i += 1; // skip {
                 while (i < body.len and body[i] != '}') {
@@ -1538,15 +1545,17 @@ fn consumeUnicodeClassAtom(body: []const u8, i: *usize) bool {
         return false;
     }
     const escape = body[i.* + 1];
+    if (escape == 'u') {
+        i.* = skipUnicodeEscape(body, i.*);
+        return false;
+    }
     i.* += 2;
     switch (escape) {
-        'p', 'P', 'u' => {
+        'p', 'P' => {
             if (i.* < body.len and body[i.*] == '{') {
                 i.* += 1;
                 while (i.* < body.len and body[i.*] != '}') : (i.* += 1) {}
                 if (i.* < body.len) i.* += 1;
-            } else if (escape == 'u') {
-                i.* = @min(i.* + 4, body.len);
             }
         },
         'x' => i.* = @min(i.* + 2, body.len),
@@ -1554,6 +1563,27 @@ fn consumeUnicodeClassAtom(body: []const u8, i: *usize) bool {
         else => {},
     }
     return isRegexClassEscape(escape);
+}
+
+/// Return the index after the `\u` escape whose backslash is at `start`. With
+/// the u or v flag, an escaped surrogate pair is a single character.
+fn skipUnicodeEscape(body: []const u8, start: usize) usize {
+    if (start + 2 < body.len and body[start + 2] == '{') {
+        const close = std.mem.indexOfScalarPos(u8, body, start + 3, '}') orelse return body.len;
+        return close + 1;
+    }
+    if (start + 12 <= body.len and
+        isEscapedSurrogate(body[start..][0..6], "89abAB") and
+        isEscapedSurrogate(body[start + 6 ..][0..6], "cdefCDEF")) return start + 12;
+    return @min(start + 6, body.len);
+}
+
+/// Match `\uDXHH` where X, the digit that tells high from low, is in `third`.
+fn isEscapedSurrogate(escape: *const [6]u8, third: []const u8) bool {
+    return escape[0] == '\\' and escape[1] == 'u' and
+        (escape[2] == 'd' or escape[2] == 'D') and
+        std.mem.indexOfScalar(u8, third, escape[3]) != null and
+        isHexDigit(escape[4]) and isHexDigit(escape[5]);
 }
 
 fn isRegexClassEscape(escape: u8) bool {
@@ -4590,10 +4620,12 @@ fn parseGeneratorMethod(p: *Parser) Error!NodeIndex {
 
     // Set flags BEFORE parsing params
     const saved_fn = p.in_function;
+    const saved_async = p.in_async;
     const saved_gen = p.in_generator;
     const saved_method = p.in_method;
     const saved_cf_gm = p.in_class_field;
     p.in_function = true;
+    p.in_async = false;
     p.in_generator = true;
     p.in_method = true;
     const _saved_nta_x = p.new_target_allowed;
@@ -4602,6 +4634,7 @@ fn parseGeneratorMethod(p: *Parser) Error!NodeIndex {
     p.in_class_field = false;
     p.syncYieldLex();
     defer p.in_function = saved_fn;
+    defer p.in_async = saved_async;
     defer { p.in_generator = saved_gen; p.syncYieldLex(); }
     defer p.in_method = saved_method;
     defer p.in_class_field = saved_cf_gm;
@@ -4653,13 +4686,21 @@ fn parseComputedProperty(p: *Parser) Error!NodeIndex {
     if (p.peek() == .l_paren) {
         const saved_fn = p.in_function;
         const saved_method = p.in_method;
+        const saved_async = p.in_async;
+        const saved_gen = p.in_generator;
         p.in_function = true;
         p.in_method = true;
+        // An ordinary method does not inherit yield or await from its outer function.
+        p.in_async = false;
+        p.in_generator = false;
+        p.syncYieldLex();
         const _saved_nta_x = p.new_target_allowed;
         p.new_target_allowed = true;
         defer p.new_target_allowed = _saved_nta_x;
         defer p.in_function = saved_fn;
         defer p.in_method = saved_method;
+        defer p.in_async = saved_async;
+        defer { p.in_generator = saved_gen; p.syncYieldLex(); }
         const comp_method_scope_ev = try p.emitScopeOpen(.function, .none);
         const params_range = try parseFormalParameters(p);
         p.in_return_type = true;
@@ -4745,13 +4786,21 @@ fn parseRegularProperty(p: *Parser) Error!NodeIndex {
         // Set method flags BEFORE parsing params so super.prop works in defaults
         const saved_fn = p.in_function;
         const saved_method = p.in_method;
+        const saved_async = p.in_async;
+        const saved_gen = p.in_generator;
         p.in_function = true;
         p.in_method = true;
+        // An ordinary method does not inherit yield or await from its outer function.
+        p.in_async = false;
+        p.in_generator = false;
+        p.syncYieldLex();
         const _saved_nta_x = p.new_target_allowed;
         p.new_target_allowed = true;
         defer p.new_target_allowed = _saved_nta_x;
         defer p.in_function = saved_fn;
         defer p.in_method = saved_method;
+        defer p.in_async = saved_async;
+        defer { p.in_generator = saved_gen; p.syncYieldLex(); }
         const method_scope_ev = try p.emitScopeOpen(.function, .none);
         const params_range = try parseFormalParameters(p);
         p.in_return_type = true;
@@ -5105,6 +5154,12 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     const class_expr_scope_ev = try p.emitScopeOpen(.class, .none);
     if (name_node != .none) try p.emitDeclare(.class_expr_name, name_node);
 
+    // All parts of a class, including the heritage, are strict mode code.
+    const prev_strict = p.in_strict;
+    p.in_strict = true;
+    p.syncYieldLex();
+    defer { p.in_strict = prev_strict; p.syncYieldLex(); }
+
     // Optional extends.
     var had_extends = false;
     const super_node: NodeIndex = if (p.eat(.kw_extends)) |_| blk: {
@@ -5168,18 +5223,14 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     }
     const l_brace_tok = try p.expect(.l_brace);
     const prev_in_class = p.in_class;
-    const prev_strict = p.in_strict;
     const prev_heritage = p.class_has_heritage;
     const prev_in_static_block_ce = p.in_static_block;
     p.class_has_heritage = had_extends;
     defer p.class_has_heritage = prev_heritage;
     p.in_class = true;
-    p.in_strict = true;
     p.in_static_block = false; // nested class resets static-block context
-    p.syncYieldLex();
     defer p.in_class = prev_in_class;
     defer p.in_static_block = prev_in_static_block_ce;
-    defer { p.in_strict = prev_strict; p.syncYieldLex(); }
 
     // AllPrivateNamesValid: snapshot stacks for this class expression body.
     const private_decls_start_ce = p.private_decls.items.len;

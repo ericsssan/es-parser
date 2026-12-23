@@ -24,9 +24,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - **Function and class names, Unicode regex classes, and private names (#139).**
-  Accept contextual names in the appropriate grammar contexts, validate Unicode
-  class hyphens and closing brackets, and resolve private names across nested
-  functions in a class.
+  Contextual keywords such as `set`, `from` and `async` are accepted as function
+  and class names wherever the grammar allows them. `/[-\w]/u` parses. An
+  unescaped `]` outside a class is now an error with the `u` or `v` flag, and so
+  are invalid `v`-mode ranges and set operands such as `/[a-\w]/v` and
+  `/[a-z&&b]/v`. Private names resolve through nested functions in a class.
 
 - **Top-level `return` in CommonJS (#96).** The existing
   `ParseOptions.global_return` option now allows top-level `return` in script
