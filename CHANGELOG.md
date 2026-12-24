@@ -23,6 +23,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`[...a,]` and `{...a,}` have one list entry.** A comma after a last spread
+  no longer adds a `.none` entry to `array_literal` and `object_literal`, so
+  `.none` in an array means a hole. Used as a pattern, both still report that
+  the rest element must be last, including in arrow parameters such as
+  `({ ...a, }) => 1`.
 - **Valid code around arrows and class fields was rejected (#152).** In
   TypeScript, `x ? async (b) : (c) => q` reads `async (b)` as a call, and
   `x ? ({ a: 1 }) : b => c` no longer reads the object as parameters. An arrow

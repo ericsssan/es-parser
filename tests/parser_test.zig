@@ -2909,3 +2909,73 @@ test "a computed accessor cannot be optional (#152)" {
     try expectIssue152("class A { set [x]?(v) {} }", .ts, false);
     try expectIssue152("class A { [x]?() {} get [y]() {} }", .ts, true);
 }
+
+test "a comma after a last spread adds no list entry" {
+    const cases = [_]struct { source: []const u8, len: u32 }{
+        .{ .source = "x = [...a,];", .len = 1 },
+        .{ .source = "x = {...a,};", .len = 1 },
+        .{ .source = "x = [...a,,];", .len = 2 },
+    };
+    for (cases) |case| {
+        for ([_]es_parser.token.Language{ .js, .ts }) |language| {
+            errdefer std.debug.print("{t}: {s}\n", .{ language, case.source });
+            var tree = try parseLanguage(case.source, language);
+            defer tree.deinit(testing.allocator);
+            try expectNoErrors(&tree);
+            var found = false;
+            for (0..tree.nodes.len) |i| {
+                const node = NodeIndex.fromInt(@intCast(i));
+                const tag = tree.nodeTag(node);
+                if (tag != .array_literal and tag != .object_literal) continue;
+                const data = tree.nodeData(node);
+                try testing.expectEqual(case.len, data.rhs.toInt() - data.lhs.toInt());
+                found = true;
+            }
+            try testing.expect(found);
+        }
+    }
+}
+
+test "a pattern rejects a comma after its rest element" {
+    const sources = [_][]const u8{
+        "[...a,] = b;",
+        "({...a,} = b);",
+        "[[...a,]] = b;",
+        "({x: {...a,}} = b);",
+        "for ([...a,] of b);",
+        "f = ([...a, ]) => 1;",
+        "f = ({...a, }) => 1;",
+        "f = ([{...a, }]) => 1;",
+        "export const f = ({ ...a, }) => 1;",
+        "export const f = ([{...a, }]) => 1;",
+    };
+    for (sources) |source| {
+        for ([_]es_parser.token.Language{ .js, .ts }) |language| {
+            errdefer std.debug.print("{t}: {s}\n", .{ language, source });
+            var tree = try parseLanguage(source, language);
+            defer tree.deinit(testing.allocator);
+            try testing.expect(tree.errors.len > 0);
+            // Object rests are reported once.
+            if (std.mem.indexOf(u8, source, "{...") != null or std.mem.indexOf(u8, source, "{ ...") != null)
+                try testing.expectEqual(@as(usize, 1), tree.errors.len);
+        }
+    }
+}
+
+test "a discarded parse leaves no comma-after-spread mark" {
+    for ([_][]const u8{
+        "x = a ? ([...b,]) : c => d; [e, ...f] = g;",
+        "x = a ? ({...b,}) : c => d; ({e, ...f} = g);",
+    }) |source| {
+        var tree = try parseTs(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{source});
+        try expectNoErrors(&tree);
+    }
+}
+
+fn parseLanguage(source: []const u8, language: es_parser.token.Language) !ast.Ast {
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, language);
+    defer lr.deinit(testing.allocator);
+    return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = language, .is_module = true }));
+}
