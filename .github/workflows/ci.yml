@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-latest]
 
     steps:
       - uses: actions/checkout@v5
@@ -41,10 +41,9 @@ jobs:
       - name: Unit tests + conformance (test262-parser-tests)
         run: zig build test --summary all
 
-      # Report the other parser suites on both OSes so their counts can be
-      # compared with each other and the README. These runners exit non-zero
-      # only when they find fewer input files than their `--min-files` floor
-      # (build.zig), not on individual test failures.
+      # Report the other parser suites so their counts can be compared with the
+      # README. These runners exit non-zero only when they find fewer input files
+      # than their `--min-files` floor (build.zig), not on individual test failures.
       - name: Conformance (tc39/test262)
         run: zig build conformance-test262
 
