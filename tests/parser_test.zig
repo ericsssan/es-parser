@@ -2726,3 +2726,142 @@ test "sources that end inside a string: every token's text is in the source" {
         }
     }
 }
+
+fn expectIssue152(source: []const u8, language: es_parser.token.Language, accepted: bool) !void {
+    try expectIssue139Result(source, language, false, accepted);
+}
+
+test "`async (b)` in a conditional branch is a call unless a `:` follows the arrow (#152)" {
+    for ([_][]const u8{
+        "x ? async (b) : c;",
+        "x ? async (b) : (c) => q;",
+        "x ? async (b, c) : c => q;",
+        "x ? async (a, ...b) : c => q;",
+        "x ? async ({ b }) : c => q;",
+        "x ? async <T>(b) : c => q;",
+        "x ? async (b = 1) : (c): T => q;",
+        "x ? y ? async (b) : (c) => q : d;",
+        "x ? (c) => q : async (b);",
+        "x ? (c): T => q : async ();",
+        "x ? (y, async ()) : c;",
+    }) |source| {
+        var tree = try parseTs(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{source});
+        try expectNoErrors(&tree);
+        try testing.expect(!hasNodeTag(&tree, .async_arrow_fn));
+        try testing.expect(hasNodeTag(&tree, .call_expr));
+    }
+    // With a `:` left over, the first one is a return type.
+    for ([_][]const u8{
+        "x ? async (b) : T => q : r;",
+        "x ? async () : T => q : r;",
+        "x ? async (b: T) : U => q : r;",
+        "x ? async (...b) : T => q : r;",
+        "x ? async (b): T => q : r;",
+        "f(async (b): T => q);",
+        "x = async <T>(b): T => q;",
+    }) |source| {
+        var tree = try parseTs(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{source});
+        try expectNoErrors(&tree);
+        const arrow = firstNodeOfTag(&tree, .async_arrow_fn) orelse return error.TestExpectedArrow;
+        const data = tree.nodeData(arrow);
+        try testing.expect(tree.extraData(ast.ArrowData, @intFromEnum(data.lhs)).return_type != .none);
+    }
+    for ([_][]const u8{
+        "x ? async (b) : (c) : q;",
+        "x ? async () : (c): T => q;",
+        "x ? c : async (b: T);",
+        "async (b?: T);",
+        // TypeScript takes these for an arrow's head.
+        "x ? async () : c;",
+        "x ? async (...b) : c;",
+        "x ? async (...b) : c => q;",
+    }) |source| try expectIssue152(source, .ts, false);
+}
+
+test "a conditional branch in parentheses is not read as arrow parameters (#152)" {
+    for ([_][]const u8{
+        "x = ok ? ({ a: 1 }) : b => c;",
+        "x = ok ? ([1]) : (b) => c;",
+        "x = ok ? ({ a: b.c }) : async b => c;",
+        "x = ok ? (1) : b => c;",
+    }) |source| {
+        var tree = try parseTs(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{source});
+        try expectNoErrors(&tree);
+        try testing.expect(!hasNodeTag(&tree, .object_pattern));
+        try testing.expect(!hasNodeTag(&tree, .array_pattern));
+    }
+}
+
+test "arrows in a function body on the right of an operator (#152)" {
+    for ([_][]const u8{
+        "x = 1 + { m() { return (f) => n } }.k;",
+        "x = 1 + function () { return f => n };",
+        "x = a || class { m() { throw async f => n } };",
+        "x = !function () { (f) => n };",
+        "x = 1 + a[f => n];",
+        "x = 1 + `${(f) => n}`;",
+    }) |source| {
+        for ([_]es_parser.token.Language{ .js, .ts }) |language| try expectIssue152(source, language, true);
+    }
+    for ([_][]const u8{ "x = 1 + f => n;", "x = 1 + (f) => n;", "x = a || async f => n;" }) |source| {
+        for ([_]es_parser.token.Language{ .js, .ts }) |language| try expectIssue152(source, language, false);
+    }
+}
+
+test "class fields named like a modifier (#152)" {
+    const names = [_][]const u8{
+        "async",    "accessor", "static",   "get",    "set",     "declare",
+        "abstract", "readonly", "override", "public", "private", "protected",
+    };
+    const tails = [_][]const u8{
+        "",      ";",    ": T",    ": T;",  "= 1",  ": T = 1;", "?: T",
+        "?: T;", "!: T", "?: T = 1", "?() {}", "<U>() {}",
+    };
+    for (names) |name| for (tails) |tail| for ([_][]const u8{ "", "@d ", "static " }) |prefix| {
+        const source = try std.mem.concat(testing.allocator, u8, &.{ "class A { ", prefix, name, tail, "\n }" });
+        defer testing.allocator.free(source);
+        try expectIssue152(source, .ts, true);
+    };
+}
+
+test "a modifier that needs a method is not a field, and `!` stays on its line (#152)" {
+    for ([_][]const u8{
+        "class A { get x: T }",     "class A { get async: T }",  "class A { set accessor?: T }",
+        "class A { get x?() {} }",  "class A { * x: T }",        "class A { get [k]: T }",
+        "class A { get\n!: T }",    "class A { static\n!: T }",
+    }) |source| try expectIssue152(source, .ts, false);
+    for ([_][]const u8{ "class A { async x }", "class A { async [k] }", "class A { get x = 1 }" }) |source| {
+        try expectIssue152(source, .js, false);
+    }
+}
+
+test "a modifier alone on its line is a field name (#152)" {
+    for ([_][]const u8{ "abstract", "declare", "readonly", "override", "public", "private", "protected" }) |name| {
+        const source = try std.mem.concat(testing.allocator, u8, &.{ "class A { ", name, "\n b }" });
+        defer testing.allocator.free(source);
+        try expectIssue152(source, .ts, true);
+    }
+}
+
+test "`abstract` on the line above `class` does not make it abstract (#152)" {
+    try expectIssue152("abstract\nclass A { abstract s(); }", .ts, false);
+    try expectIssue152("abstract\nclass A {}", .ts, true);
+    try expectIssue152("abstract class A { abstract s(); }", .ts, true);
+}
+
+test "nested conditionals with arrow alternates parse in linear time (#152)" {
+    for ([_][]const u8{ "x ? (a) : b => ", "x ? async (a) : b => " }) |link| {
+        var chain: std.ArrayList(u8) = .empty;
+        defer chain.deinit(testing.allocator);
+        for (0..100) |_| try chain.appendSlice(testing.allocator, link);
+        try chain.appendSlice(testing.allocator, "1;");
+        const source = chain.items;
+        try expectIssue152(source, .ts, true);
+    }
+}

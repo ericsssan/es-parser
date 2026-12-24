@@ -28,6 +28,8 @@ const Error = parser_mod.Error;
 ///
 /// Dispatches to fragment parsing (`<>`) or element parsing (`<tag`).
 pub fn parseJsxElement(p: *Parser) Error!NodeIndex {
+    const saved_consequent = p.leaveConsequent();
+    defer p.in_conditional_consequent = saved_consequent;
     try p.enterRecursion();
     defer p.leaveRecursion();
     // Fragment: `<>children</>`
@@ -682,6 +684,8 @@ fn parseJsxAttribute(p: *Parser) Error!NodeIndex {
 /// by the caller, and we are looking at `>` (the closing angle bracket
 /// of the `<>` opening).
 fn parseJsxFragment(p: *Parser) Error!NodeIndex {
+    const saved_consequent = p.leaveConsequent();
+    defer p.in_conditional_consequent = saved_consequent;
     const open_tok: u32 = p.tokIdx();
     // Classic JSX transform: <> compiles to React.createElement(React.Fragment, null, …).
     // With `jsx_fragment_name` / `@jsxFrag`, the fragment root is read too.
