@@ -758,9 +758,9 @@ pub fn validatePattern(p: *Parser, node: NodeIndex) Error!void {
                         if (next != .none) has_after = true;
                     }
                     // Rest element must be last. In TS mode, we still reject trailing commas
-                    // (which appear as .none sentinels), but allow actual elements after rest.
-                    const has_trailing_comma = i < end - 1 and !has_after;
-                    if (has_trailing_comma or (!p.is_ts and (i < end - 1 or has_after))) {
+                    // (a comma or holes after the rest), but allow actual elements after rest.
+                    const has_trailing_comma = if (i < end - 1) !has_after else p.hasCommaAfterSpread(effective_node);
+                    if (has_trailing_comma or (!p.is_ts and i < end - 1)) {
                         try p.emitError("Rest element must be last in destructuring pattern");
                         return error.ParseError;
                     }
@@ -885,19 +885,14 @@ pub fn validatePattern(p: *Parser, node: NodeIndex) Error!void {
                 try p.emitError("Invalid destructuring target: method definition in pattern");
                 return error.ParseError;
             }
-            // Rest must be last in object pattern. In TS, we still reject trailing
-            // commas (sentinel .none after rest), but allow actual elements after rest.
+            // Rest must be last in object pattern. In TS, we still reject a comma
+            // after the rest, but allow actual properties after it.
             if (prop_tag == .rest_element) {
-                const obj_has_after = blk: {
-                    var has = false;
-                    var jj = i + 1;
-                    while (jj < end) : (jj += 1) {
-                        if (NodeIndex.fromInt(p.extra_data.items[jj]) != .none) has = true;
-                    }
-                    break :blk has;
-                };
-                const obj_trailing_comma = i < end - 1 and !obj_has_after;
-                if (obj_trailing_comma or (!p.is_ts and i < end - 1)) {
+                if (i == end - 1 and p.hasCommaAfterSpread(effective_node)) {
+                    try emitObjectRestNotLast(p);
+                    return error.ParseError;
+                }
+                if (!p.is_ts and i < end - 1) {
                     try p.emitError("Rest element must be last in destructuring pattern");
                     return error.ParseError;
                 }
@@ -2312,7 +2307,7 @@ fn validateArrowParam(p: *Parser, node: NodeIndex) !void {
                     const ct = p.node_tags_ptr[child.toInt()];
                     if (ct == .rest_element or ct == .spread_element) {
                         // Rest must be last; trailing comma after rest is invalid in BindingPattern.
-                        if (i < e - 1) {
+                        if (i < e - 1 or p.hasCommaAfterSpread(node)) {
                             return p.emitError("Rest element must be last in destructuring pattern");
                         }
                     }
@@ -2345,6 +2340,7 @@ fn validateArrowParam(p: *Parser, node: NodeIndex) !void {
                     }
                 } else if (prop_tag == .rest_element or prop_tag == .spread_element) {
                     // Rest/spread in object pattern: validate the target
+                    if (i == e - 1 and p.hasCommaAfterSpread(node)) return emitObjectRestNotLast(p);
                     const prop_data = p.node_data_ptr[prop.toInt()];
                     try validateArrowParam(p, prop_data.lhs);
                 } else if (prop_tag == .getter_def or prop_tag == .setter_def or prop_tag == .method_def) {
@@ -2359,6 +2355,16 @@ fn validateArrowParam(p: *Parser, node: NodeIndex) !void {
         => return p.emitError("Invalid destructuring in arrow function parameter"),
         else => {},
     }
+}
+
+/// Arrow parameters are checked both as expressions and as patterns, so the
+/// second check of an object rest followed by a comma adds nothing.
+fn emitObjectRestNotLast(p: *Parser) !void {
+    const message = "Rest element must be last in destructuring pattern";
+    if (p.diagnostics.getLastOrNull()) |last| {
+        if (last.span.start == p.currentSpan().start and std.mem.eql(u8, last.message, message)) return;
+    }
+    try p.emitError(message);
 }
 
 /// Emit diagnostic for octal number in strict mode (non-fatal — parsing continues).
@@ -4193,34 +4199,27 @@ fn parseArrayLiteral(p: *Parser) Error!NodeIndex {
     _ = try p.expect(.r_bracket);
 
     const elements = p.scratchSlice(scratch_top);
+    const comma_after_spread = endsWithSpreadComma(p, elements);
 
-    // Check rest/spread with trailing comma: `[...a,]` is valid as array literal (expression),
-    // but invalid in destructuring `[...a,] = b`. We record the trailing comma presence
-    // by pushing a .none sentinel after the spread, so validatePattern can detect it.
-    if (elements.len > 0) {
-        const last_elem = NodeIndex.fromInt(elements[elements.len - 1]);
-        if (last_elem != .none and p.node_tags_ptr[last_elem.toInt()] == .spread_element) {
-            // Check if there was a trailing comma (consumed at line above)
-            if (p.tok_i > 0 and p.tokenTagAt(@intCast(p.tok_i - 1)) == .r_bracket and
-                p.tok_i > 1 and p.tokenTagAt(@intCast(p.tok_i - 2)) == .comma)
-            {
-                // Push a .none sentinel so validatePattern can detect the trailing comma
-                try p.scratchPush(NodeIndex.none);
-            }
-        }
-    }
-    // Re-read elements after possible sentinel push
-    const final_elements = p.scratchSlice(scratch_top);
-    _ = final_elements;
-
-    const range = try p.addSlice(p.scratchSlice(scratch_top));
+    const range = try p.addSlice(elements);
     p.scratchPop(scratch_top);
 
-    return p.addNode(.{
+    const node = try p.addNode(.{
         .tag = .array_literal,
         .main_token = open,
         .data = .{ .lhs = NodeIndex.fromInt(range.start), .rhs = NodeIndex.fromInt(range.end) },
     });
+    if (comma_after_spread) try p.comma_after_spread.append(p.gpa, @intFromEnum(node));
+    return node;
+}
+
+/// With the closing bracket just consumed: whether the last element is a spread
+/// with a comma after it, as in `[...a,]` and `{...a,}`.
+fn endsWithSpreadComma(p: *Parser, elements: []const u32) bool {
+    if (elements.len == 0 or p.tok_i < 2) return false;
+    const last = NodeIndex.fromInt(elements[elements.len - 1]);
+    return last != .none and p.node_tags_ptr[last.toInt()] == .spread_element and
+        p.tokenTagAt(@intCast(p.tok_i - 2)) == .comma;
 }
 
 // =====================================================================
@@ -4411,20 +4410,9 @@ fn parseObjectLiteral(p: *Parser) Error!NodeIndex {
     _ = try p.expect(.r_brace);
 
     const props = p.scratchSlice(scratch_top);
-    // Trailing comma after rest is valid in object literal but invalid as destructuring
-    // pattern. Push a .none sentinel so reinterpretAsPattern can detect it.
-    if (props.len > 0) {
-        const last_prop = NodeIndex.fromInt(props[props.len - 1]);
-        if (last_prop != .none and p.node_tags_ptr[last_prop.toInt()] == .spread_element) {
-            if (p.tok_i > 1 and p.tokenTagAt(@intCast(p.tok_i - 1)) == .r_brace and
-                p.tokenTagAt(@intCast(p.tok_i - 2)) == .comma)
-            {
-                try p.scratchPush(NodeIndex.none);
-            }
-        }
-    }
+    const comma_after_spread = endsWithSpreadComma(p, props);
 
-    const range = try p.addSlice(p.scratchSlice(scratch_top));
+    const range = try p.addSlice(props);
     p.scratchPop(scratch_top);
 
     const node = try p.addNode(.{
@@ -4432,6 +4420,7 @@ fn parseObjectLiteral(p: *Parser) Error!NodeIndex {
         .main_token = open,
         .data = .{ .lhs = NodeIndex.fromInt(range.start), .rhs = NodeIndex.fromInt(range.end) },
     });
+    if (comma_after_spread) try p.comma_after_spread.append(p.gpa, @intFromEnum(node));
     // Register this node for the post-parse __proto__ duplicate scan (JS mode only).
     // TS mode skips the scan; the TS type-checker handles duplicate property errors.
     if (!p.is_ts) {

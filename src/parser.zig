@@ -281,6 +281,9 @@ pub const Parser = struct {
     /// The post-parse duplicate-__proto__ scan iterates this list instead of
     /// scanning ALL nodes — reduces an O(total_nodes) pass to O(object_literals).
     proto_check_nodes: std.ArrayList(u32) = .empty,
+    /// Array and object literals whose last element is a spread followed by a
+    /// comma: valid as a literal, an error as a pattern. Ascending node indices.
+    comma_after_spread: std.ArrayList(u32) = .empty,
     /// Reusable scratch for checkUniqueParams — avoids a malloc/free per function.
     param_names_scratch: std.ArrayList([]const u8) = .empty,
 
@@ -826,6 +829,7 @@ pub const Parser = struct {
         defer p.exported_names.deinit(allocator);
         defer p.pending_export_local_toks.deinit(allocator);
         defer p.proto_check_nodes.deinit(allocator);
+        defer p.comma_after_spread.deinit(allocator);
         defer p.param_names_scratch.deinit(allocator);
         defer p.param_segments.deinit(allocator);
         defer p.param_event_scratch.deinit(allocator);
@@ -9652,12 +9656,23 @@ pub const Parser = struct {
     /// the links to drop are the last ones.
     pub fn truncateNodes(self: *Parser, len: u32) void {
         self.nodes.len = len;
+        const flagged = &self.comma_after_spread;
+        while (flagged.items.len > 0 and flagged.items[flagged.items.len - 1] >= len) flagged.items.len -= 1;
         const links = &self.parent_fixups;
         while (links.items.len >= 2) {
             const child, const parent = links.items[links.items.len - 2 ..][0..2].*;
             if (@max(child, parent) < len) break;
             links.shrinkRetainingCapacity(links.items.len - 2);
         }
+    }
+
+    pub fn hasCommaAfterSpread(self: *const Parser, node: NodeIndex) bool {
+        const order = struct {
+            fn order(key: u32, item: u32) std.math.Order {
+                return std.math.order(key, item);
+            }
+        }.order;
+        return std.sort.binarySearch(u32, self.comma_after_spread.items, node.toInt(), order) != null;
     }
 
     /// Truncate the diagnostics list to `len`, freeing the message strings of the
