@@ -5700,6 +5700,9 @@ pub const Parser = struct {
 
             // TS: optional marker and generic type params on computed members
             const computed_is_optional: u32 = if (self.is_ts and self.eat(.question) != null) 1 else 0;
+            if (computed_is_optional == 1 and (is_getter or is_setter)) {
+                try self.emitDiagnostic(self.currentSpan(), "An accessor cannot be optional", .{});
+            }
             var computed_class_type_params = ast.SubRange{ .start = 0, .end = 0 };
             if (self.is_ts and self.peek() == .less_than) {
                 computed_class_type_params = try typescript.parseTypeParameterList(self);

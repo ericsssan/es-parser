@@ -2865,3 +2865,47 @@ test "nested conditionals with arrow alternates parse in linear time (#152)" {
         try expectIssue152(source, .ts, true);
     }
 }
+
+test "a typed async arrow without a return type leaves the conditional's `:` (#152)" {
+    for ([_][]const u8{
+        "y = c ? async (e: Ev) => (save(e)) : e => cancel(e);",
+        "y = c ? async (x, y?) => (x) : z => z;",
+        "y = c ? async (x = 1, y: T) => (x) : z => z;",
+        "y = c ? async <U,>({ a }: T) => (save(a)) : z => z;",
+        "y = c ? v : d ? async (e: Ev) => (save(e)) : e => e;",
+        "y = c ? k => async (e: Ev) => (save(e)) : e => e;",
+        "y = [c ? async (e: Ev) => (save(e)) : e => cancel(e)];",
+    }) |source| {
+        for ([_]es_parser.token.Language{ .ts, .tsx }) |language| {
+            try expectIssue152(source, language, true);
+        }
+    }
+}
+
+test "the body of an arrow with a return type leaves the conditional's `:` (#152)" {
+    for ([_][]const u8{
+        "c ? async (x, y: T): R => (x) : z => z;",
+        "c ? async (x): R => (x) : z => z;",
+        "c ? (x, y: T): R => (x) : z => z;",
+        "c ? (x): R => (x) : z => z;",
+        "c ? async (x: T): R => (y): U => y : z => z;",
+        "c ? async (x: T): R => { return (a): T => a } : z => z;",
+    }) |source| try expectIssue152(source, .ts, true);
+}
+
+test "`new async()` constructs `async` (#152)" {
+    for ([_][]const u8{ "new async();", "new async<T>();", "new async(a, b);", "new async;", "new async.b();" }) |source| {
+        var tree = try parseTs(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{source});
+        try expectNoErrors(&tree);
+        try testing.expect(hasNodeTag(&tree, .new_expr));
+        try testing.expect(!hasNodeTag(&tree, .call_expr));
+    }
+}
+
+test "a computed accessor cannot be optional (#152)" {
+    try expectIssue152("class A { get [x]?() {} }", .ts, false);
+    try expectIssue152("class A { set [x]?(v) {} }", .ts, false);
+    try expectIssue152("class A { [x]?() {} get [y]() {} }", .ts, true);
+}

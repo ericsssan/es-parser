@@ -3379,7 +3379,8 @@ const Checkpoint = struct {
 };
 
 /// Run `attempt.parse`, which returns null when no arrow follows, and undo it
-/// then.  In a conditional consequent the `:` of a return type annotation may
+/// then.  `parse` reads the head with `in_conditional_consequent` clear and is
+/// handed the outer value to restore for the body.  In a conditional consequent the `:` of a return type annotation may
 /// be the conditional's own, as in `c ? (a) : b => d`: the reading stands only
 /// if a `:` is left after the body.
 fn tryArrow(p: *Parser, first_node: usize, param_ev_mark: u32, attempt: anytype) Error!?NodeIndex {
@@ -3388,11 +3389,10 @@ fn tryArrow(p: *Parser, first_node: usize, param_ev_mark: u32, attempt: anytype)
     const checkpoint = try Checkpoint.take(p, first_node, param_ev_mark);
     defer checkpoint.release(p);
     const in_consequent = p.in_conditional_consequent;
-    // Nested conditionals inside the body start over.
     p.in_conditional_consequent = false;
     defer p.in_conditional_consequent = in_consequent;
 
-    const parsed: Error!?NodeIndex = attempt.parse(p);
+    const parsed: Error!?NodeIndex = attempt.parse(p, in_consequent);
     if (parsed) |result| {
         if (result) |node| {
             if (!in_consequent or !attempt.has_return_type or p.peek() == .colon) return node;
@@ -3428,7 +3428,7 @@ const CoverParenArrow = struct {
     has_return_type: bool = false,
     retry_on_error: bool = false,
 
-    fn parse(self: *CoverParenArrow, p: *Parser) Error!?NodeIndex {
+    fn parse(self: *CoverParenArrow, p: *Parser, in_consequent: bool) Error!?NodeIndex {
         const return_type = try parseArrowReturnType(p) orelse return null;
         self.has_return_type = true;
         const params = p.scratchSlice(self.scratch_top);
@@ -3452,6 +3452,7 @@ const CoverParenArrow = struct {
             p.syncYieldLex();
         }
         const scope_ev = try p.openArrowScope(self.param_ev_mark, params_range);
+        p.in_conditional_consequent = in_consequent;
         const body = if (p.peek() == .l_brace)
             try parseBlockBodyWithStrictChecks(p, params_range, .none)
         else
@@ -3483,7 +3484,7 @@ const TypedAsyncArrow = struct {
     // `async(...a.b)` is a call, though it does not parse as parameters.
     retry_on_error: bool = true,
 
-    fn parse(self: *TypedAsyncArrow, p: *Parser) Error!?NodeIndex {
+    fn parse(self: *TypedAsyncArrow, p: *Parser, in_consequent: bool) Error!?NodeIndex {
         const saved_async = p.in_async;
         const saved_fn = p.in_function;
         // `await` is a keyword in the parameter defaults
@@ -3497,6 +3498,7 @@ const TypedAsyncArrow = struct {
         p.in_function = true;
         defer p.in_function = saved_fn;
         const scope_ev = try p.openArrowScope(self.param_ev_mark, null);
+        p.in_conditional_consequent = in_consequent;
         const body = try parseArrowBody(p);
         try p.emitScopeClose(.none);
         const extra = try p.addExtra(ast.ArrowData, .{
@@ -3529,9 +3531,10 @@ const CoverAsyncArrow = struct {
     has_return_type: bool = false,
     retry_on_error: bool = false,
 
-    fn parse(self: *CoverAsyncArrow, p: *Parser) Error!?NodeIndex {
+    fn parse(self: *CoverAsyncArrow, p: *Parser, in_consequent: bool) Error!?NodeIndex {
         self.return_type = try parseArrowReturnType(p) orelse return null;
         self.has_return_type = true;
+        p.in_conditional_consequent = in_consequent;
         return try self.finish(p);
     }
 
@@ -5555,7 +5558,13 @@ fn parseNewExpression(p: *Parser) Error!NodeIndex {
     if (p.peek() == .kw_new) {
         callee = try parseNewExpression(p);
     } else {
-        callee = try parsePrimaryExpression(p);
+        if (p.peek() == .kw_async and (p.peekAt(1) == .l_paren or (p.is_ts and p.peekAt(1) == .less_than))) {
+            // `new async()` constructs `async`: the list is `new`'s.
+            callee = try p.addNode(.{ .tag = .identifier, .main_token = p.advance(), .data = .{ .lhs = .none, .rhs = .none } });
+            try p.emitReference(.read, callee);
+        } else {
+            callee = try parsePrimaryExpression(p);
+        }
     }
 
     // `new import(...)` is invalid — import() is a CallExpression, not a valid new target
