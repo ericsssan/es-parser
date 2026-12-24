@@ -23,6 +23,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Valid code around arrows and class fields was rejected (#152).** In
+  TypeScript, `x ? async (b) : (c) => q` reads `async (b)` as a call, and
+  `x ? ({ a: 1 }) : b => c` no longer reads the object as parameters. An arrow
+  with a return type inside brackets in a conditional branch keeps its type,
+  and `async()` is a call expression rather than the identifier `async`. In
+  JavaScript and TypeScript, arrows are accepted in statements, computed
+  members and templates inside an operand of a binary or unary operator, as in
+  `1 + { m() { return a => a } }`. Class fields named like a modifier can have
+  `?`, `!` or a type annotation (`async: T`, `accessor?: T`), and `public`,
+  `abstract` and the like alone on their line are field names; `abstract` on the
+  line above `class` no longer makes the class abstract. Nested
+  conditionals with arrows in the false branch no longer take exponential time. `get`, `set`,
+  `async` (JavaScript only) or `*` before a class member that has no parameter
+  list is now an error, as are an optional `get` or `set` and a `!` on the line
+  after a field name.
 - **Unterminated strings at the end of the file.** The token of a string
   literal that ends the file with a backslash, as in `"k\`, now has the right
   range: it ends where the source ends.

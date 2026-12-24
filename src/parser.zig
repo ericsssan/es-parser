@@ -166,6 +166,16 @@ fn collectBindingName(
     }
 }
 
+/// True for a token that can only come after a class member's name, so that
+/// a modifier keyword before it is the name itself: `async?: T`, `static!: T`,
+/// `accessor: T`, `readonly<T>() {}`.
+fn isAfterMemberName(tag: TokenTag) bool {
+    return switch (tag) {
+        .colon, .question, .bang, .less_than => true,
+        else => false,
+    };
+}
+
 /// Returns true if `node` is a LabelledStatement whose innermost LabelledItem
 /// is a FunctionDeclaration (possibly through nested labels). Per spec 14.13.1,
 /// IsLabelledFunction is true for doubly-nested labels leading to a fn decl.
@@ -355,6 +365,10 @@ pub const Parser = struct {
     /// Generic-arrow heads (`<T>(params) =>` in `parseTsTypeAssertion`) that
     /// failed.
     ts_failed_generic_arrows: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    /// Readings as an arrow function that `tryArrow` gave up, keyed by the
+    /// token they started at. Without this, nested `c ? (a) : b => …` would
+    /// re-run each inner attempt for every outer one.
+    ts_failed_arrows: std.AutoHashMapUnmanaged(u64, u16) = .empty,
     /// `infer X extends U` constraints (in `parsePrimaryType`) that were
     /// rejected: `U` failed to parse, or a `?` after it made the `extends` a
     /// conditional type's. Keyed by the `extends` token, with the same values
@@ -805,6 +819,7 @@ pub const Parser = struct {
         defer p.ts_failed_type_args.deinit(allocator);
         defer p.ts_failed_type_args_no_infer.deinit(allocator);
         defer p.ts_failed_generic_arrows.deinit(allocator);
+        defer p.ts_failed_arrows.deinit(allocator);
         defer p.ts_failed_infer_constraints.deinit(allocator);
         defer p.ts_failed_conditional_extends.deinit(allocator);
         defer if (p.angle_balance.len > 0) allocator.free(p.angle_balance);
@@ -2559,7 +2574,7 @@ pub const Parser = struct {
                     // Not a valid declare target — fall through to expression statement
                 },
                 .kw_abstract => {
-                    if (self.peekAt(1) == .kw_class) {
+                    if (self.peekAt(1) == .kw_class and !self.isOnNewLineAt(1)) {
                         _ = self.advance(); // skip 'abstract'
                         return self.parseClassDeclaration();
                     }
@@ -5086,7 +5101,7 @@ pub const Parser = struct {
         defer self.class_has_heritage = prev_heritage;
         // Track if this is an abstract class (so parseClassMember can check TS1244).
         const is_abstract_class = self.is_ts and class_tok > 0 and
-            self.tokenTagAt(class_tok - 1) == .kw_abstract;
+            self.tokenTagAt(class_tok - 1) == .kw_abstract and !self.newlines_ptr[class_tok];
         const prev_abstract = self.in_abstract_class;
         self.in_abstract_class = is_abstract_class;
         defer self.in_abstract_class = prev_abstract;
@@ -5353,13 +5368,14 @@ pub const Parser = struct {
                 };
 
             if (mod_kind == .not_modifier) break;
+            // A modifier other than `export` is on the line of what it
+            // modifies; alone on its line it is a field name.
+            if (mod_kind != .@"export" and self.isOnNewLineAt(1)) break;
 
             // Only consume if followed by something that could be a member name
             const next = self.peekAt(1);
             if (next == .l_paren or next == .equal or next == .semicolon or
-                next == .r_brace or next == .colon or
-                // `public<T>()` — `public` is a method name with type params, not a modifier
-                next == .less_than)
+                next == .r_brace or isAfterMemberName(next))
                 break;
 
             // Check for duplicate modifiers
@@ -5565,7 +5581,7 @@ pub const Parser = struct {
             // Newlines between `static` and the next token do NOT trigger ASI in
             // class bodies — `static\nconstructor(){}` is a valid static method.
             if (next != .l_paren and next != .equal and next != .semicolon and
-                next != .colon and next != .r_brace)
+                next != .r_brace and !isAfterMemberName(next))
             {
                 is_static = true;
                 _ = self.advance(); // eat 'static'
@@ -5609,16 +5625,14 @@ pub const Parser = struct {
         if (gs_cur == .kw_get and gs_p1 != .l_paren and
             gs_p1 != .equal and gs_p1 != .semicolon and
             gs_p1 != .r_brace and gs_p1 != .asterisk and
-            !(self.is_ts and gs_p1 == .less_than) and
-            !(self.is_ts and gs_p1 == .colon))
+            !(self.is_ts and isAfterMemberName(gs_p1)))
         {
             is_getter = true;
             _ = self.advance(); // eat 'get'
         } else if (gs_cur == .kw_set and gs_p1 != .l_paren and
             gs_p1 != .equal and gs_p1 != .semicolon and
             gs_p1 != .r_brace and gs_p1 != .asterisk and
-            !(self.is_ts and gs_p1 == .less_than) and
-            !(self.is_ts and gs_p1 == .colon))
+            !(self.is_ts and isAfterMemberName(gs_p1)))
         {
             is_setter = true;
             _ = self.advance(); // eat 'set'
@@ -5631,6 +5645,7 @@ pub const Parser = struct {
         if (self.peek() == .identifier and std.mem.eql(u8, self.tokenText(self.tokIdx()), "accessor") and
             acc_p1 != .l_paren and acc_p1 != .equal and
             acc_p1 != .semicolon and acc_p1 != .r_brace and
+            !(self.is_ts and isAfterMemberName(acc_p1)) and
             !self.hasNewLineBetween(self.tokIdx(), @intCast(self.tok_i + 1)))
         {
             ts_mod_flags.has_accessor = true;
@@ -5642,6 +5657,7 @@ pub const Parser = struct {
         const async_p1 = self.peekAt(1);
         if (self.peek() == .kw_async and async_p1 != .l_paren and
             async_p1 != .equal and async_p1 != .semicolon and async_p1 != .r_brace and
+            !(self.is_ts and isAfterMemberName(async_p1)) and
             !self.hasNewLineBetween(self.tokIdx(), @intCast(self.tok_i + 1)))
         {
             is_async_method = true;
@@ -5684,9 +5700,16 @@ pub const Parser = struct {
 
             // TS: optional marker and generic type params on computed members
             const computed_is_optional: u32 = if (self.is_ts and self.eat(.question) != null) 1 else 0;
+            if (computed_is_optional == 1 and (is_getter or is_setter)) {
+                try self.emitDiagnostic(self.currentSpan(), "An accessor cannot be optional", .{});
+            }
             var computed_class_type_params = ast.SubRange{ .start = 0, .end = 0 };
             if (self.is_ts and self.peek() == .less_than) {
                 computed_class_type_params = try typescript.parseTypeParameterList(self);
+            }
+
+            if ((is_getter or is_setter or is_generator_method or (is_async_method and !self.is_ts)) and self.peek() != .l_paren) {
+                try self.emitDiagnostic(self.currentSpan(), "'(' expected", .{});
             }
 
             if (self.peek() == .l_paren) {
@@ -5846,6 +5869,9 @@ pub const Parser = struct {
 
         // Skip optional `?` marker (TS optional member)
         const member_is_optional: u32 = if (self.is_ts and self.eat(.question) != null) 1 else 0;
+        if (member_is_optional == 1 and (is_getter or is_setter)) {
+            try self.emitDiagnostic(self.currentSpan(), "An accessor cannot be optional", .{});
+        }
 
         // TS generic method: skip type parameters before `(`
         var named_class_type_params = ast.SubRange{ .start = 0, .end = 0 };
@@ -5866,8 +5892,9 @@ pub const Parser = struct {
             }
         }
 
-        // Generator methods must have `(` — `*foo` without params is invalid.
-        if (is_generator_method and self.peek() != .l_paren) {
+        // `get`, `set`, `async` and `*` make a method, which needs `(`.  In
+        // TypeScript, `async` on a field is left to the type checker.
+        if ((is_getter or is_setter or is_generator_method or (is_async_method and !self.is_ts)) and self.peek() != .l_paren) {
             try self.emitDiagnostic(self.currentSpan(), "'(' expected", .{});
         }
 
@@ -6237,7 +6264,7 @@ pub const Parser = struct {
 
         // TS type annotation on field: `name: Type` or `name!: Type`
         // Eat definite assignment assertion `!` first (standalone or before `:`).
-        const had_definite_bang_cf = self.is_ts and self.eat(.bang) != null;
+        const had_definite_bang_cf = self.is_ts and !self.isOnNewLine() and self.eat(.bang) != null;
         // `x: typeof new.target` is valid in a field type, like the
         // initializer (#120).
         const type_ann = blk: {
@@ -9040,6 +9067,14 @@ pub const Parser = struct {
         };
     }
 
+    /// Inside brackets or a function body a `:` can no longer be taken for the
+    /// enclosing conditional's: clear `in_conditional_consequent` and return
+    /// its old value, to be restored by the caller.
+    pub fn leaveConsequent(self: *Parser) bool {
+        defer self.in_conditional_consequent = false;
+        return self.in_conditional_consequent;
+    }
+
     /// The parser flags that can steer a speculative parse, packed into one
     /// word for the failure-memo keys (`ts_failed_type_args`). Flags that only
     /// gate what gets emitted (e.g. `emit_fn_type_params`) are left out.
@@ -9540,7 +9575,7 @@ pub const Parser = struct {
         if (!self.is_ts) return .none;
         // TS definite assignment assertion: `x!: Type` — only eat `!` if followed by `:`
         // Not valid on function parameters (TS1005), only on class fields and variable declarations.
-        if (self.peek() == .bang and self.peekAt(1) == .colon) {
+        if (self.peek() == .bang and self.peekAt(1) == .colon and !self.isOnNewLine()) {
             if (self.in_fn_params) {
                 try self.emitDiagnostic(self.currentSpan(), "A definite assignment assertion '!' is not allowed in this context", .{});
             }
