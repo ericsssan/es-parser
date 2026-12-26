@@ -587,20 +587,29 @@ fn parsePostfixUpdate(p: *Parser, operand: NodeIndex, postfix_tag: TokenTag) Err
 fn parseAwaitExpression(p: *Parser) Error!NodeIndex {
     try p.enterRecursion();
     defer p.leaveRecursion();
-    // Determine if `await` is reserved here or can be treated as an identifier.
-    // In TypeScript script mode, `in_async` is set at top-level to allow top-level
-    // await expressions, but `await` is still a valid identifier in non-function
-    // scope (TypeScript only reserves it inside async functions and modules).
-    // In TS script mode, `in_async` is set at top-level for top-level await
-    // expressions, but `await` is still a valid identifier when not inside an
-    // actual async function body/params and not in a module.
-    const ts_script_toplevel = p.is_ts and !p.in_function and !p.in_fn_params and !p.is_module;
-    // In TypeScript, `await` inside a non-async function body is parsed as an await
-    // expression (TypeScript emits TS1308 as a semantic error, not a parse error).
-    // Exclude class field initializers (in_class_field) — those use in_function=true
-    // from the outer function scope but await is not valid there.
-    const ts_non_async_fn = p.is_ts and p.in_function and !p.in_async and !p.in_fn_params and !p.in_class_field;
-    if ((!p.in_async or ts_script_toplevel) and !ts_non_async_fn) {
+    if (p.is_ts) {
+        const static_block = p.inStaticBlockScope();
+        if (p.peekAt(1) == .arrow and !static_block and !p.inAsyncFunction()) return parseIdentifierOrArrow(p);
+        // Outside an await context TypeScript reads `await <operand>` as an
+        // AwaitExpression only when the operand is a word or literal on the
+        // same line (and reports the context as a type error). Otherwise
+        // `await` is an identifier: `await;`, `await.x`, `await(1)`.
+        if (static_block or !p.tsAwaitContext()) {
+            const nxt = p.peekAt(1);
+            const operand_follows = !p.newlines_ptr[p.tok_i + 1] and
+                (nxt == .identifier or nxt == .escaped_keyword or nxt.isKeyword() or
+                nxt == .number_literal or nxt == .bigint_literal or nxt == .string_literal);
+            // The lexer reads a `/` after `await` as the start of a regex, so
+            // there is no division to fall back to: keep it as the operand.
+            if (!operand_follows and (static_block or nxt != .regex_literal)) {
+                if (static_block) {
+                    try p.emitError("'await' is not allowed as an identifier in static initialization block");
+                    return error.ParseError;
+                }
+                return parseIdentifierRef(p);
+            }
+        }
+    } else if (!p.in_async) {
         // In module mode, `await` is a reserved word
         if (p.is_module) {
             try p.emitError("'await' is not allowed as an identifier in module mode");
@@ -611,26 +620,6 @@ fn parseAwaitExpression(p: *Parser) Error!NodeIndex {
         if (p.in_static_block and !p.in_function and !p.in_fn_params) {
             try p.emitError("'await' is not allowed as an identifier in static initialization block");
             return error.ParseError;
-        }
-        // TS contextual `await`: even outside an async context (e.g. at the top
-        // level of a script), `await <operand>` is an AwaitExpression when an
-        // operand clearly follows on the same line. This matches TypeScript's
-        // `nextTokenIsIdentifierOrKeywordOrLiteralOnSameLine` lookahead — TS only
-        // treats `await` as a plain identifier when it is NOT followed by such an
-        // operand (`const await = 1`, `await.foo`, `await()`, `await + 1`).
-        if (p.is_ts and !p.newlines_ptr[p.tok_i + 1]) {
-            const nxt = p.peekAt(1);
-            if (nxt == .identifier or nxt.isKeyword() or
-                nxt == .number_literal or nxt == .bigint_literal or nxt == .string_literal)
-            {
-                const await_tok = p.advance(); // consume `await`
-                const await_operand = try parseExpressionPrec(p, .unary);
-                return p.addNode(.{
-                    .tag = .await_expr,
-                    .main_token = await_tok,
-                    .data = .{ .lhs = await_operand, .rhs = .none },
-                });
-            }
         }
         // `await` used outside async context — treat as identifier reference.
         return parseIdentifierRef(p);
@@ -1016,7 +1005,7 @@ pub fn validatePattern(p: *Parser, node: NodeIndex) Error!void {
                                 if (parser_mod.isAlwaysReservedStr(resolved) or
                                     (p.in_strict and parser_mod.Parser.isStrictReservedStr(resolved)) or
                                     (std.mem.eql(u8, resolved, "yield") and (p.in_generator or p.in_strict)) or
-                                    (std.mem.eql(u8, resolved, "await") and
+                                    (!p.is_ts and std.mem.eql(u8, resolved, "await") and
                                         (p.in_async or p.is_module or (p.in_static_block and !p.in_function))))
                                 {
                                     try p.emitError("Escaped reserved word cannot be used as an identifier in a destructuring pattern");
@@ -2260,6 +2249,18 @@ fn containsAwaitIdentifier(p: *Parser, node: NodeIndex) Error!bool {
             .arrow_fn => {
                 const ad = w.extraStruct(ast.ArrowData, data.lhs.toInt()) orelse continue;
                 if (ad.params_start < ad.params_end and ad.params_end <= p.extra_data.items.len) {
+                    // TypeScript only rejects a first parameter named
+                    // `await`: `(a, await) =>` and `(a = await) =>` pass.
+                    if (p.is_ts) {
+                        const first = NodeIndex.fromInt(p.extra_data.items[ad.params_start]);
+                        if (first == .none) continue;
+                        switch (p.node_tags_ptr[first.toInt()]) {
+                            .identifier => try w.push(first),
+                            .assignment_pattern, .assign => try w.push(p.node_data_ptr[first.toInt()].lhs),
+                            else => {},
+                        }
+                        continue;
+                    }
                     for (p.extra_data.items[ad.params_start..ad.params_end]) |raw| {
                         try w.push(NodeIndex.fromInt(raw));
                     }
@@ -2548,12 +2549,10 @@ pub fn parsePrimaryExpression(p: *Parser) Error!NodeIndex {
             return try parseIdentifierOrArrow(p);
         },
         // await/yield as identifiers when not in their reserved contexts.
-        // In TypeScript, `in_async` is set at top level to allow top-level await
-        // expressions, but `await` is still a valid identifier in non-function,
-        // non-module TS script context (TypeScript only reserves it in async fns/modules).
-        .kw_await => if (!p.is_module and
-            !(p.in_static_block and !p.in_function) and
-            (!p.in_async or (p.is_ts and !p.in_function and !p.in_fn_params and !p.is_module))) try parseIdentifierOrArrow(p) else {
+        .kw_await => if (if (p.is_ts)
+            !p.tsAwaitContext()
+        else
+            !p.is_module and !p.in_async and !(p.in_static_block and !p.in_function)) try parseIdentifierOrArrow(p) else {
             try p.emitError("Expected expression");
             return p.makeErrorNode();
         },
@@ -3021,8 +3020,7 @@ fn parseIdentifierOrArrow(p: *Parser) Error!NodeIndex {
                 return error.ParseError;
             }
             // await is reserved in async functions, modules, and static blocks
-            if (std.mem.eql(u8, resolved, "await") and
-                !p.in_ts_ambient and
+            if (!p.is_ts and std.mem.eql(u8, resolved, "await") and
                 (p.in_async or p.is_module or (p.in_static_block and !p.in_function)))
             {
                 try p.emitDiagnostic(p.currentSpan(),
@@ -3101,7 +3099,8 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
     // async ident => body (includes contextual keywords like `of`, `let`, etc.)
     if (next_tag == .identifier or next_tag == .kw_of or next_tag == .kw_let or
         next_tag == .kw_get or next_tag == .kw_set or next_tag == .kw_from or
-        next_tag == .kw_as or next_tag == .kw_static) {
+        next_tag == .kw_as or next_tag == .kw_static or
+        (p.is_ts and next_tag == .kw_await and !p.inAsyncFunction() and !p.inStaticBlockScope())) {
         const ident_tok = p.advance();
         if (p.peek() == .arrow and !p.isOnNewLine() and p.allow_arrow) {
             return parseArrowFunctionBody(p, ident_tok, true);
@@ -3231,9 +3230,23 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
     // an arrow's head.
     const arrow_only = p.is_ts and (p.peek() == .r_paren or p.peek() == .ellipsis);
 
+    // A first parameter named `await` reads as an operator with no operand
+    // inside an async function or a static block.
+    if (p.is_ts and p.peek() == .kw_await and (p.inAsyncFunction() or p.inStaticBlockScope())) {
+        switch (p.peekAt(1)) {
+            .r_paren, .comma, .colon, .question, .equal => {
+                try p.emitError("Expression expected");
+                return error.ParseError;
+            },
+            else => {},
+        }
+    }
+
     // TS: typed parameters can only be parsed as formal parameters.  Anything
     // that is not an arrow after all is read again below, as a call.
-    if (p.is_ts and p.peek() != .r_paren and looksLikeTsArrowParams(p)) {
+    if (p.is_ts and p.peek() != .r_paren and
+        (looksLikeTsArrowParams(p) or p.looksLikeAwaitArrowParams(true)))
+    {
         var typed = TypedAsyncArrow{
             .async_tok = async_tok,
             .open_paren = open_paren,
@@ -3449,10 +3462,13 @@ const CoverParenArrow = struct {
         _ = p.advance(); // consume `=>`
         const saved_fn = p.in_function;
         const saved_gen = p.in_generator;
+        const saved_async = p.in_async;
         p.in_function = true;
         p.in_generator = false;
+        if (p.is_ts) p.in_async = false;
         p.syncYieldLex();
         defer p.in_function = saved_fn;
+        defer p.in_async = saved_async;
         defer {
             p.in_generator = saved_gen;
             p.syncYieldLex();
@@ -3497,12 +3513,12 @@ const TypedAsyncArrow = struct {
         // (TS1109: "Expression expected" if no operand follows).
         p.in_async = true;
         defer p.in_async = saved_async;
+        p.in_function = true;
+        defer p.in_function = saved_fn;
         const params_range = try parseFormalParameters_inner(p, self.open_paren);
         self.has_return_type = p.peek() == .colon;
         const return_type = try parseArrowReturnType(p) orelse return null;
         _ = p.advance(); // consume `=>`
-        p.in_function = true;
-        defer p.in_function = saved_fn;
         const scope_ev = try p.openArrowScope(self.param_ev_mark, null);
         p.in_conditional_consequent = in_consequent;
         const body = try parseArrowBody(p);
@@ -3565,7 +3581,7 @@ const CoverAsyncArrow = struct {
                 const ptok = p.node_main_token_ptr[param_node.toInt()];
                 // In async arrows, `await` cannot be a parameter name
                 const ptext = p.tokenText(ptok);
-                if (std.mem.eql(u8, ptext, "await")) {
+                if (!p.is_ts and std.mem.eql(u8, ptext, "await")) {
                     try p.emitError("'await' is not allowed as a parameter name in async arrow");
                     return error.ParseError;
                 }
@@ -3574,12 +3590,9 @@ const CoverAsyncArrow = struct {
             // (e.g., `async (a = await) =>`). `await` is a keyword in async param defaults.
             if (p.is_ts and pt == .assignment_pattern) {
                 const rhs = p.node_data_ptr[param_node.toInt()].rhs;
-                if (rhs != .none and p.node_tags_ptr[rhs.toInt()] == .identifier) {
-                    const rtok = p.node_main_token_ptr[rhs.toInt()];
-                    if (std.mem.eql(u8, p.tokenText(rtok), "await")) {
-                        try p.emitError("Expression expected");
-                        return error.ParseError;
-                    }
+                if (rhs != .none and (try containsAwaitIdentifier(p, rhs))) {
+                    try p.emitError("Expression expected");
+                    return error.ParseError;
                 }
             }
             if (pt == .identifier) {
@@ -3732,7 +3745,13 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
 
     // TS arrow function fast path: if `(identifier :` or `(this :` or `(...` or `({` or `([`
     // followed by `:`, parse as typed arrow parameters.
-    if (p.is_ts and looksLikeTsArrowParams(p)) {
+    if (p.is_ts and !(p.peek() == .kw_await and p.inStaticBlockScope()) and (looksLikeTsArrowParams(p) or
+        (!p.inAsyncFunction() and p.looksLikeAwaitArrowParams(
+            // `(await): T => x`. At a module's top level a bare `(await)` is
+            // nothing but parameters.
+            p.is_module and !p.in_function and p.peek() == .kw_await and p.peekAt(1) == .r_paren,
+        ))))
+    {
         errdefer p.cancelDeclaresSince(param_ev_mark);
         const params_range = try parseFormalParameters_inner(p, open_paren);
         p.in_return_type = true;
@@ -4916,7 +4935,11 @@ fn parseRegularProperty(p: *Parser) Error!NodeIndex {
         const is_contextual = isContextualKeyword(key_tag);
         // yield is reserved in generators AND in strict mode
         const yield_reserved = key_tag == .kw_yield and (p.in_generator or p.in_strict);
-        const await_reserved = key_tag == .kw_await and (p.in_async or p.is_module or (p.in_static_block and !p.in_function));
+        // TypeScript accepts `{ await }` at a module's top level.
+        const await_reserved = key_tag == .kw_await and (if (p.is_ts)
+            p.tsAwaitContext() and (p.in_function or p.in_fn_params or p.in_static_block)
+        else
+            p.in_async or p.is_module or (p.in_static_block and !p.in_function));
         // let/static are reserved as binding names in strict mode
         const let_reserved = (key_tag == .kw_let or key_tag == .kw_static) and p.in_strict;
         if (!is_contextual or yield_reserved or await_reserved or let_reserved) {
@@ -6925,9 +6948,9 @@ fn parseBindingPattern(p: *Parser) Error!NodeIndex {
             return parseIdentifier(p);
         },
         // await is reserved in async/module/static-block contexts.
-        // In TypeScript: same rule, but allow in ambient declarations.
+        // TypeScript accepts it as a name everywhere.
         .kw_await => {
-            if (!p.in_ts_ambient and (p.in_async or p.is_module or (p.in_static_block and !p.in_function))) {
+            if (!p.is_ts and (p.in_async or p.is_module or (p.in_static_block and !p.in_function))) {
                 try p.emitError("'await' cannot be used as binding name in this context");
                 return p.makeErrorNode();
             }
@@ -6957,8 +6980,7 @@ fn parseBindingPattern(p: *Parser) Error!NodeIndex {
                     try p.emitError("'yield' cannot be used as a binding name in this context");
                     return p.makeErrorNode();
                 }
-                if (std.mem.eql(u8, resolved, "await") and
-                    !p.in_ts_ambient and
+                if (!p.is_ts and std.mem.eql(u8, resolved, "await") and
                     (p.in_async or p.is_module or (p.in_static_block and !p.in_function)))
                 {
                     try p.emitError("'await' cannot be used as a binding name in this context");
@@ -7092,7 +7114,7 @@ fn parseBindingProperty(p: *Parser) Error!NodeIndex {
         try p.emitError("'yield' is not allowed as a binding name in generator");
         return error.ParseError;
     }
-    if (key_tag_bp == .kw_await and (p.in_async or p.is_module)) {
+    if (!p.is_ts and key_tag_bp == .kw_await and (p.in_async or p.is_module)) {
         try p.emitError("'await' is not allowed as a binding name here");
         return error.ParseError;
     }

@@ -2304,6 +2304,9 @@ fn parseNamespaceOrModule(p: *Parser, node_tag: Node.Tag) Error!NodeIndex {
     const prev_in_function = p.in_function;
     const prev_in_ts_ambient = p.in_ts_ambient;
     const prev_in_ts_namespace = p.in_ts_namespace;
+    const prev_in_async = p.in_async;
+    // The body is an await context only inside an async function.
+    p.in_async = p.inAsyncFunction();
     p.is_module = true;
     p.in_block = false;
     p.in_function = false;
@@ -2318,6 +2321,7 @@ fn parseNamespaceOrModule(p: *Parser, node_tag: Node.Tag) Error!NodeIndex {
     p.in_function = prev_in_function;
     p.in_ts_ambient = prev_in_ts_ambient;
     p.in_ts_namespace = prev_in_ts_namespace;
+    p.in_async = prev_in_async;
 
     return p.addNode(.{
         .tag = node_tag,
