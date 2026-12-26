@@ -3242,3 +3242,57 @@ test "issue #76 escaped names in TypeScript" {
         \\a: \u0061: ;
     , .ts, false, false);
 }
+
+test "issue #76 escapes after a non-ASCII first letter" {
+    for ([_]es_parser.token.Language{ .js, .ts }) |lang| {
+        for ([_][]const u8{
+            \\é\u0061: for (;;) break éa;
+            ,
+            \\éa: for (;;) continue é\u0061;
+            ,
+            \\class C { #éa; m() { this.#é\u0061; } }
+            ,
+            \\(class { #é\u0061; m() { this.#éa; } });
+        }) |source| try expectEscapeVerdict(source, lang, false, true);
+    }
+    for ([_][]const u8{
+        \\class C { #éa; #é\u0061; }
+        ,
+        \\éa: é\u0061: ;
+    }) |source| try expectEscapeVerdict(source, .js, false, false);
+    try expectEscapeVerdict(
+        \\export var éa; export { éa as é\u0061 };
+    , .js, true, false);
+}
+
+test "issue #76 escaped `let` in a function inside a lexical declaration" {
+    for ([_][]const u8{
+        \\let a = function () { try {} catch (\u006cet) {} };
+        ,
+        \\let a = () => { function g(\u006cet = 1) {} };
+        ,
+        \\const a = function () { try {} catch (let) {} };
+        ,
+        \\let [a = function (\u006cet) {}] = [];
+        ,
+        \\let { [function (\u006cet) {}]: a = function (let) {} } = {};
+    }) |source| try expectEscapeVerdict(source, .js, false, true);
+    for ([_][]const u8{
+        \\let [a = 1, \u006cet] = [];
+        ,
+        \\let a = function () {}, \u006cet = 1;
+        ,
+        \\let { x: \u006cet = function () {} } = {};
+    }) |source| try expectEscapeVerdict(source, .js, false, false);
+}
+
+test "a constructor spelled as a string with escapes is the constructor" {
+    try expectEscapeVerdict(
+        \\class B extends A { "constr\x75ctor"() { super(); } }
+    , .js, false, true);
+    for ([_][]const u8{
+        \\class A { *"constr\x75ctor"() {} }
+        ,
+        \\class A { constructor() {} "constr\x75ctor"() {} }
+    }) |source| try expectEscapeVerdict(source, .js, false, false);
+}

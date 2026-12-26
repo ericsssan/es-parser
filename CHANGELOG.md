@@ -29,6 +29,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `constructor`, `prototype`, `eval`, `arguments` and `let`, and duplicate
   export names are reported for `export … from` too. Symbol names hold the
   decoded value; `Ast.nodeName` and `tokenText` still return the source text.
+  `Parser.identifierName`, `Parser.tokenNameIs` and `Ast.nodeNameToken` are new
+  public functions. Escaped keywords are still rejected as import and export
+  names (#163).
 
 - **TypeScript accepts `await` as a name (#155).** As typescript-estree does,
   TypeScript files accept `await` for variables, parameters, function, class and

@@ -2481,6 +2481,8 @@ test "issue #76 escaped names redeclare bindings" {
         \\class a {} class \u0061 {}
         ,
         \\var \u{61}; let a;
+        ,
+        \\let éa; let é\u0061;
     }) |source| {
         errdefer std.debug.print("{s}\n", .{source});
         try testing.expect(try redeclareCount(source, false) > 0);

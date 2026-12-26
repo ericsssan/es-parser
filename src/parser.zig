@@ -353,7 +353,7 @@ pub const Parser = struct {
     scratch: std.ArrayList(u32),
     /// List of exported names — used to detect duplicate ExportedBindings
     /// per spec early errors. Tracks bare names like "foo" or "default".
-    exported_names: std.ArrayList([]const u8) = .empty,
+    exported_names: std.StringHashMapUnmanaged(void) = .empty,
     /// Decoded names spelled with escapes. The label, private-name and export
     /// lists borrow from it; all other names borrow from the source.
     name_arena: std.heap.ArenaAllocator.State = .init,
@@ -4930,7 +4930,7 @@ pub const Parser = struct {
         }
 
         const init: NodeIndex = if (self.eat(.equal) != null)
-            try self.parseAssignmentExpression()
+            try self.parseOutsideLexicalDecl()
         else
             .none;
 
@@ -5400,9 +5400,16 @@ pub const Parser = struct {
             const decls_in_scope = self.private_decls.items;
             var write: usize = private_refs_start;
             const outermost = (self.class_body_depth == 1);
+            // Unresolved refs are decoded again by each enclosing class, so
+            // the decoded names are not kept in `name_arena`.
+            var ref_names = std.heap.ArenaAllocator.init(self.gpa);
+            defer ref_names.deinit();
             for (refs_slice) |hash_tok| {
                 if (!self.tokenExists(hash_tok + 1)) continue;
-                const name = try self.identifierName(hash_tok + 1);
+                var name = self.tokenText(hash_tok + 1);
+                if (self.has_escape_ptr[hash_tok + 1]) {
+                    name = try decodeName(ref_names.allocator(), name) orelse name;
+                }
                 var found = false;
                 for (decls_in_scope) |d| {
                     if (std.mem.eql(u8, d, name)) { found = true; break; }
@@ -6220,8 +6227,7 @@ pub const Parser = struct {
                 }
                 // String literal key: "constructor" or 'constructor'
                 if (key_tag == .string_literal) {
-                    const content = self.getStringContent(self.tokenStart(key_tok));
-                    break :blk std.mem.eql(u8, content, "constructor");
+                    break :blk self.tokenNameIs(key_tok, "constructor");
                 }
                 break :blk false;
             };
@@ -8102,15 +8108,12 @@ pub const Parser = struct {
 
     /// Add `name` to the list of exported names; emit error and return on dup.
     fn addExportedName(self: *Parser, name: []const u8) !void {
-        for (self.exported_names.items) |existing| {
-            if (std.mem.eql(u8, existing, name)) {
-                // TypeScript allows duplicate exports (e.g. function overloads, namespace merging)
-                if (self.is_ts) return;
-                try self.emitDiagnostic(self.currentSpan(), "Duplicate export '{s}'", .{name});
-                return error.ParseError;
-            }
+        // TypeScript allows duplicate exports (e.g. function overloads, namespace merging)
+        if (self.is_ts) return;
+        if ((try self.exported_names.getOrPut(self.gpa, name)).found_existing) {
+            try self.emitDiagnostic(self.currentSpan(), "Duplicate export '{s}'", .{name});
+            return error.ParseError;
         }
-        try self.exported_names.append(self.gpa, name);
     }
 
     /// Walk a binding pattern (identifier / array_pattern / object_pattern /
@@ -8313,6 +8316,16 @@ pub const Parser = struct {
         return expressions.parseAssignmentExpression(self);
     }
 
+    /// Parse an expression inside a declaration (initializer, default value,
+    /// computed key). The declaration's ban on the name `let` covers its
+    /// bindings, not the functions written in such an expression.
+    fn parseOutsideLexicalDecl(self: *Parser) Error!NodeIndex {
+        const saved = self.in_lexical_decl;
+        self.in_lexical_decl = false;
+        defer self.in_lexical_decl = saved;
+        return self.parseAssignmentExpression();
+    }
+
     /// Parse a binding pattern. For now, just parse identifiers, plus
     /// basic array/object destructuring.
     pub fn parseBindingPattern(self: *Parser) Error!NodeIndex {
@@ -8478,7 +8491,7 @@ pub const Parser = struct {
                     // Computed property: [expr]: binding
                     if (self.peek() == .l_bracket) {
                         _ = self.advance(); // eat [
-                        const key_expr = try self.parseAssignmentExpression();
+                        const key_expr = try self.parseOutsideLexicalDecl();
                         _ = try self.expect(.r_bracket);
                         _ = try self.expect(.colon);
                         const value = try self.parseBindingElement();
@@ -8550,7 +8563,7 @@ pub const Parser = struct {
                             const saved_decl_name = self.decl_name_text;
                             if (self.emit_scope_events) self.decl_name_text = self.tokenText(key_tok);
                             defer self.decl_name_text = saved_decl_name;
-                            const default_val = try self.parseAssignmentExpression();
+                            const default_val = try self.parseOutsideLexicalDecl();
                             const pattern = try self.addNode(.{
                                 .tag = .assignment_pattern,
                                 .main_token = key_tok,
@@ -8669,7 +8682,7 @@ pub const Parser = struct {
         const binding = try self.parseBindingPattern();
 
         if (self.eat(.equal) != null) {
-            const default_val = try self.parseAssignmentExpression();
+            const default_val = try self.parseOutsideLexicalDecl();
             return self.addNode(.{
                 .tag = .assignment_pattern,
                 .main_token = main_tok,
