@@ -8,6 +8,7 @@
 //!
 //! Output tables are byte-for-byte compatible with downstream rule runners.
 const std = @import("std");
+const parser_mod = @import("parser.zig");
 
 const ast_mod = @import("ast.zig");
 const Ast = ast_mod.Ast;
@@ -192,6 +193,9 @@ fn resolveFullImpl(
     var scope_arena = std.heap.ArenaAllocator.init(allocator);
     defer scope_arena.deinit();
     const sa = scope_arena.allocator();
+
+    const escaped = ast.tokens.items(.has_unicode_escape);
+    var transient_names: std.heap.ArenaAllocator.State = .init; // lives in `sa`
 
     // Single HashMap from name_hash → sym_id for all currently-visible names.
     // Updated on every declare (add) and scope_close (undo).
@@ -444,13 +448,13 @@ fn resolveFullImpl(
                     1 => if (do_cfg) try cpb.makeThrow(term_node),
                     2 => if (term_i < node_tags.len and node_tags[term_i] == .break_label) blk: {
                         const lbl_n = node_datas[term_i].lhs;
-                        const lbl = ast.nodeName(lbl_n);
+                        const lbl = try nameValue(ast, escaped, lbl_n, &transient_names, sa);
                         if (do_cfg) try cpb.makeBreakLabeled(lbl, term_node);
                         break :blk;
                     } else if (do_cfg) try cpb.makeBreak(term_node),
                     3 => if (term_i < node_tags.len and node_tags[term_i] == .continue_label) blk: {
                         const lbl_n = node_datas[term_i].lhs;
-                        const lbl = ast.nodeName(lbl_n);
+                        const lbl = try nameValue(ast, escaped, lbl_n, &transient_names, sa);
                         if (do_cfg) try cpb.makeContinueLabeled(lbl, term_node);
                         break :blk;
                     } else if (do_cfg) try cpb.makeContinue(term_node),
@@ -540,7 +544,7 @@ fn resolveFullImpl(
                 const scope_id = stack[target_depth];
                 // Name byte-range is precomputed per node (handles the `ts_enum_decl`
                 // case where the name lives in EnumData, not main_token).
-                const name = ast.nodeName(@fromBackingInt(@intCast(e.node)));
+                const name = try nameValue(ast, escaped, @fromBackingInt(@intCast(e.node)), &symbols.decoded_names, symbols.gpa);
                 const name_hash = std.hash.Wyhash.hash(0, name);
                 const flags = symbol_mod.flagsFromBindingKind(kind);
                 const decl_node: NodeIndex = @fromBackingInt(@intCast(e.node));
@@ -605,7 +609,7 @@ fn resolveFullImpl(
                 // Defensive: error-recovered ref node may be out of range — leave the
                 // reference unresolved rather than indexing past the node array.
                 if (e.node >= ast.nodes.len) continue;
-                const name_hash = std.hash.Wyhash.hash(0, ast.nodeName(@fromBackingInt(@intCast(e.node))));
+                const name_hash = std.hash.Wyhash.hash(0, try nameValue(ast, escaped, @fromBackingInt(@intCast(e.node)), &transient_names, sa));
 
                 // O(1) resolve via the scope_map (name_hash → sym_id for all visible names).
                 if (sp == 0) {
@@ -798,9 +802,9 @@ fn resolveFullImpl(
             .label_open => {
                 if (e.aux == 1) { // loop label — extract text for upcoming loop_open
                     // Defensive: out-of-range node on error-recovered input → no label.
-                    pending_label = if (e.node >= ast.nodes.len) "" else ast.nodeName(@fromBackingInt(@intCast(e.node)));
+                    pending_label = if (e.node >= ast.nodes.len) "" else try nameValue(ast, escaped, @fromBackingInt(@intCast(e.node)), &transient_names, sa);
                 } else if (do_cfg) { // non-loop label — break target for `break <label>`
-                    const lbl = if (e.node >= ast.nodes.len) "" else ast.nodeName(@fromBackingInt(@intCast(e.node)));
+                    const lbl = if (e.node >= ast.nodes.len) "" else try nameValue(ast, escaped, @fromBackingInt(@intCast(e.node)), &transient_names, sa);
                     try cpb.pushLabelBreakContext(lbl);
                 }
             },
@@ -974,6 +978,27 @@ fn resolveFullImpl(
             .ref_by_sym = ref_by_sym,
         },
     };
+}
+
+/// The StringValue of a node's name. `escaped` is the tokens'
+/// `has_unicode_escape` column; only names it flags are decoded into `arena`.
+inline fn nameValue(
+    ast: *const Ast,
+    escaped: []const bool,
+    node: NodeIndex,
+    arena: *std.heap.ArenaAllocator.State,
+    child: std.mem.Allocator,
+) ![]const u8 {
+    const token = ast.nodeNameToken(node);
+    const text = ast.tokenText(token);
+    if (!escaped[token]) return text;
+    return decodedName(text, arena, child);
+}
+
+noinline fn decodedName(text: []const u8, arena: *std.heap.ArenaAllocator.State, child: std.mem.Allocator) ![]const u8 {
+    var promoted = arena.promote(child);
+    defer arena.* = promoted.state;
+    return try parser_mod.decodeName(promoted.allocator(), text) orelse text;
 }
 
 // ── Post-passes (copied from semantic.zig internals) ────────────────

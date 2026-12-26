@@ -364,9 +364,9 @@ fn scanIdentRun(src: []const u8, start: u32, n: u32, prev: Tag, is_ts: bool) Ide
 
 /// High-byte-start identifier (leading codepoint already validated as
 /// ID_Start): byte-run, back-trim of trailing non-ID_Continue codepoints,
-/// then `\u` extension. Always tagged `.identifier`, never escape-flagged —
-/// matching the main lexer's dedicated high-byte arm.
-fn scanHighIdentRun(src: []const u8, start: u32, n: u32) u32 {
+/// then `\u` extension. Always tagged `.identifier`: a name that starts with a
+/// non-ASCII letter is never a reserved word.
+fn scanHighIdentRun(src: []const u8, start: u32, n: u32) struct { end: u32, has_escape: bool } {
     const run_end = identByteRun(src, start, n);
     const start_len: u32 = @intCast(std.unicode.utf8ByteSequenceLength(src[start]) catch 1);
     var trim_end = run_end;
@@ -381,9 +381,9 @@ fn scanHighIdentRun(src: []const u8, start: u32, n: u32) u32 {
         if (uid.isIdContinueJS(@intCast(bcp))) break;
         trim_end = back;
     }
-    // High-byte-start idents are always `.identifier` (never a reserved word),
-    // so no keyword accumulator is needed.
-    return extendEscapes(src, trim_end, n, null);
+    // No keyword accumulator is needed.
+    const end = extendEscapes(src, trim_end, n, null);
+    return .{ .end = end, .has_escape = end != trim_end };
 }
 
 /// Scan an identifier whose first codepoint is a `\u` escape (`\uXXXX...`).
@@ -974,7 +974,9 @@ fn tokenizeScalarImpl(
                         i = start + cl;
                     } else {
                         tag = .identifier;
-                        i = scanHighIdentRun(src, start, n);
+                        const r = scanHighIdentRun(src, start, n);
+                        has_esc = r.has_escape;
+                        i = r.end;
                     }
                 } else {
                     // Any other ASCII byte (operators, punctuation, control) — the

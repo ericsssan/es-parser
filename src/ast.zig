@@ -965,16 +965,21 @@ pub const Ast = struct {
         return .{ .start = start, .end = end };
     }
 
-    /// The source text of a node's name: its name token's text. Usually
-    /// `main_token`, except `ts_enum_decl` whose name lives in `extra_data`.
-    pub inline fn nodeName(self: *const Ast, index: NodeIndex) []const u8 {
+    /// The token holding a node's name. Usually `main_token`, except
+    /// `ts_enum_decl` whose name lives in `extra_data`.
+    pub inline fn nodeNameToken(self: *const Ast, index: NodeIndex) TokenIndex {
         const i = index.toInt();
         var nt = self.nodeMainToken(index);
         if (self.nodes.items(.tag)[i] == .ts_enum_decl) {
             const extra_idx = @intFromEnum(self.nodes.items(.data)[i].lhs);
             if (extra_idx < self.extra_data.len) nt = self.extra_data[extra_idx];
         }
-        return self.tokenText(nt);
+        return nt;
+    }
+
+    /// The source text of a node's name, with any escapes as written.
+    pub inline fn nodeName(self: *const Ast, index: NodeIndex) []const u8 {
+        return self.tokenText(self.nodeNameToken(index));
     }
 
 };
