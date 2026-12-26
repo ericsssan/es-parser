@@ -3117,3 +3117,128 @@ test "issue #155 await as an arrow parameter name" {
         }) |source| try expectAwaitParse(source, .ts, is_module, false);
     }
 }
+
+// ── Names spelled with escapes (#76) ────────────────────
+
+fn expectEscapeVerdict(source: []const u8, lang: es_parser.token.Language, is_module: bool, valid: bool) !void {
+    errdefer std.debug.print("{s}\n", .{source});
+    var lr = try Lexer.tokenizeWithOptions(testing.allocator, source, lang, is_module);
+    defer lr.deinit(testing.allocator);
+    var tree = Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = lang, .is_module = is_module, .emit_events = true }) catch |err| {
+        try testing.expectEqual(error.ParseError, err);
+        return testing.expect(!valid);
+    };
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(valid, tree.errors.len == 0);
+}
+
+test "issue #76 escaped names are compared by StringValue" {
+    for ([_][]const u8{
+        \\x = (a, \u0061) => 1;
+        ,
+        \\"use strict"; function f(a, \u0061) {}
+        ,
+        \\class C { #a; #\u0061; }
+        ,
+        \\(class { #a; #\u0061; });
+        ,
+        \\class C { #a\u0062cdefgh; #abcdefgh; }
+        ,
+        \\a: \u0061: ;
+        ,
+        \\({ __proto__: 1, __pr\u006fto__: 2 });
+        ,
+        \\({ __proto__: 1, "__pr\u006fto__": 2 });
+        ,
+        \\class C { constructor() {} const\u0072uctor() {} }
+        ,
+        \\class C { const\u0072uctor; }
+        ,
+        \\class C { get const\u0072uctor() {} }
+        ,
+        \\class C { static prot\u006ftype() {} }
+        ,
+        \\class C { static "prototyp\u0065"; }
+        ,
+        \\"use strict"; var \u0065val;
+        ,
+        \\"use strict"; function f(\u0065val) {}
+        ,
+        \\"use strict"; \u0061rguments = 1;
+        ,
+        \\"use strict"; (\u0065val) => 1;
+        ,
+        \\let l\u0065t = 1;
+        ,
+        \\const a = 1, l\u0065t = 2;
+        ,
+        \\let [l\u0065t] = 1;
+        ,
+        \\let { l\u0065t } = 1;
+    }) |source| try expectEscapeVerdict(source, .js, false, false);
+
+    for ([_][]const u8{
+        \\class C { #a; f() { this.#\u0061; } }
+        ,
+        \\class C { #\u{61}; f(o) { return #a in o; } }
+        ,
+        \\a: for (;;) break \u0061;
+        ,
+        \\\u0061: for (;;) continue a;
+        ,
+        \\class A extends B { const\u0072uctor() { super(); } }
+        ,
+        \\var l\u0065t = 1;
+        ,
+        \\"use str\u0069ct"; with (a) {}
+    }) |source| try expectEscapeVerdict(source, .js, false, true);
+}
+
+test "issue #76 escaped and string export names" {
+    for ([_][]const u8{
+        \\export var a; export { a as b, a as \u0062 };
+        ,
+        \\export var \u0061; export { a };
+        ,
+        \\export var a; export * as \u0061 from "x";
+        ,
+        \\export var a; var b; export { b as "a" };
+        ,
+        \\export var a; export { a as x, a as "\u0078" };
+        ,
+        \\export var a; export { a as "\u{1F600}", a as "\uD83D\uDE00" };
+        ,
+        \\export * as "x" from "y"; export var x;
+        ,
+        \\export class a {} export { x as a } from "y";
+        ,
+        \\export class a {} export { x as \u0061 } from "y";
+        ,
+        \\export { x as a } from "y"; export { a } from "z";
+        ,
+        \\export { \u0062 };
+    }) |source| try expectEscapeVerdict(source, .js, true, false);
+
+    for ([_][]const u8{
+        \\export { \u0061 }; var a;
+        ,
+        \\export { a }; var \u0061;
+        ,
+        \\export var a; export { a as "\uD83D\uDE00", a as "\uD83D\uDE01" };
+        ,
+        \\export { a, b } from "y"; export { c as d } from "z";
+    }) |source| try expectEscapeVerdict(source, .js, true, true);
+}
+
+test "issue #76 escaped names in TypeScript" {
+    try expectEscapeVerdict(
+        \\class C { #a; f() { this.#\u0061; } }
+    , .ts, false, true);
+    // Duplicate parameters are a type error, not a parse error.
+    try expectEscapeVerdict(
+        \\function f(a, \u0061) {}
+    , .ts, false, true);
+    try expectEscapeVerdict(
+        \\a: \u0061: ;
+    , .ts, false, false);
+}

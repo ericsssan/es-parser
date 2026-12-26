@@ -4583,8 +4583,8 @@ fn parseGetterSetter(p: *Parser) Error!NodeIndex {
         }
         // In strict mode, eval/arguments cannot be setter param names
         if (p.in_strict and param_tag == .identifier) {
-            const param_name = p.tokenText(p.node_main_token_ptr[param.toInt()]);
-            if (std.mem.eql(u8, param_name, "eval") or std.mem.eql(u8, param_name, "arguments")) {
+            const param_tok = p.node_main_token_ptr[param.toInt()];
+            if (p.tokenNameIs(param_tok, "eval") or p.tokenNameIs(param_tok, "arguments")) {
                 try p.emitError("'eval' or 'arguments' can't be used as parameter name in strict mode");
                 return error.ParseError;
             }
@@ -5379,7 +5379,7 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
             const key_tok = p.node_main_token_ptr[key.toInt()];
             if (p.tokenTag(key_tok) != .hash) continue;
             if (!p.tokenExists(key_tok + 1)) continue;
-            const name_text = p.tokenText(key_tok + 1);
+            const name_text = try p.identifierName(key_tok + 1);
             const extra_idx = m_data.rhs.toInt();
             const is_static_member = if (extra_idx + 4 < p.extra_data.items.len)
                 (p.extra_data.items[extra_idx + 4] & ast.ModifierBit.@"static") != 0
@@ -5419,9 +5419,9 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
             const key_tag = p.node_tags_ptr[key.toInt()];
             const key_tok = p.node_main_token_ptr[key.toInt()];
             const is_ctor_name = (key_tag == .identifier and
-                std.mem.eql(u8, p.tokenText(key_tok), "constructor")) or
+                p.tokenNameIs(key_tok, "constructor")) or
                 (key_tag == .string_literal and
-                std.mem.eql(u8, p.getStringContent(p.tokenStart(key_tok)), "constructor"));
+                p.tokenNameIs(key_tok, "constructor"));
             if (!is_ctor_name) continue;
             const extra_idx = m_data.rhs.toInt();
             if (extra_idx + 4 < p.extra_data.items.len) {
@@ -5440,19 +5440,14 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     {
         const refs_slice = p.private_refs.items[private_refs_start_ce..];
         const decls_in_scope = p.private_decls.items;
-        var ref_buf: [128]u8 = undefined;
-        var decl_buf: [128]u8 = undefined;
         var write: usize = private_refs_start_ce;
         const outermost = (p.class_body_depth == 1);
         for (refs_slice) |hash_tok| {
             if (!p.tokenExists(hash_tok + 1)) continue;
-            const name = p.tokenText(hash_tok + 1);
-            const ref_len = try p.decodeIdentForCompare(name, &ref_buf);
-            const ref_norm = ref_buf[0..ref_len];
+            const name = try p.identifierName(hash_tok + 1);
             var found = false;
             for (decls_in_scope) |d| {
-                const dl = try p.decodeIdentForCompare(d, &decl_buf);
-                if (std.mem.eql(u8, decl_buf[0..dl], ref_norm)) { found = true; break; }
+                if (std.mem.eql(u8, d, name)) { found = true; break; }
             }
             if (!found) {
                 if (outermost and !p.is_ts) {
@@ -6929,8 +6924,7 @@ fn parseBindingPattern(p: *Parser) Error!NodeIndex {
             // test expectations for fixtures like
             // `function (foo, arguments) { ... }`.)
             if (p.in_strict) {
-                const text = p.tokenText(p.tokIdx());
-                if (std.mem.eql(u8, text, "eval") or std.mem.eql(u8, text, "arguments")) {
+                if (p.tokenNameIs(p.tokIdx(), "eval") or p.tokenNameIs(p.tokIdx(), "arguments")) {
                     try p.emitError("cannot use eval or arguments as a binding name in strict mode");
                     return p.makeErrorNode();
                 }

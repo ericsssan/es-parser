@@ -23,6 +23,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Names spelled with `\u` escapes are compared by value (#76).** `a` and
+  `\u0061` are now one name for redeclarations, references, labels, private
+  names, export names (including string export names), `__proto__`,
+  `constructor`, `prototype`, `eval`, `arguments` and `let`, and duplicate
+  export names are reported for `export … from` too. Symbol names hold the
+  decoded value; `Ast.nodeName` and `tokenText` still return the source text.
+
 - **TypeScript accepts `await` as a name (#155).** As typescript-estree does,
   TypeScript files accept `await` for variables, parameters, function, class and
   namespace names, import and export bindings, including in modules and async

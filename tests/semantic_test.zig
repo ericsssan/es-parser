@@ -2446,3 +2446,72 @@ test "a rejected type parameter list does not make later ones declare names (#15
         } else return error.ReferenceNotFound;
     }
 }
+
+// ── Names spelled with escapes (#76) ────────────────────
+
+fn redeclareCount(source: []const u8, is_module: bool) !usize {
+    var lr = try Lexer.tokenizeWithOptions(testing.allocator, source, .js, is_module);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .is_module = is_module, .emit_events = true });
+    defer tree.deinit(testing.allocator);
+    var result = try semantic.SemanticAnalyzer.analyzeWithOptions(testing.allocator, &tree, .{
+        .diagnose_redeclare = true,
+        .is_module = is_module,
+    });
+    defer result.deinit(testing.allocator);
+    return result.diagnostics.len;
+}
+
+test "issue #76 escaped names redeclare bindings" {
+    for ([_][]const u8{
+        \\let a; let \u0061;
+        ,
+        \\function a() {} let \u0061;
+        ,
+        \\{ let a; var \u0061; }
+        ,
+        \\try {} catch (a) { let \u0061; }
+        ,
+        \\try {} catch ([a, \u0061]) {}
+        ,
+        \\function f(a) { let \u0061; }
+        ,
+        \\const { a, b: \u0061 } = 1;
+        ,
+        \\class a {} class \u0061 {}
+        ,
+        \\var \u{61}; let a;
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        try testing.expect(try redeclareCount(source, false) > 0);
+    }
+    try testing.expect(try redeclareCount(
+        \\import { a } from "x"; import { \u0061 } from "y";
+    , true) > 0);
+    try testing.expectEqual(0, try redeclareCount(
+        \\var a; var \u0061; let ab; let a\u0063;
+    , false));
+}
+
+test "issue #76 escaped declarations and references resolve to one name" {
+    // The helpers free the tree before returning, so this also checks that the
+    // symbol table owns the names it had to decode.
+    for ([_][]const u8{
+        \\let a = 1; \u0061;
+        ,
+        \\let \u0061 = 1; a;
+        ,
+        \\\u{61}; var \u0061 = 1;
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var r = try analyzeSource(source);
+        defer r.deinit(testing.allocator);
+        const id = findSymbol(&r, "a") orelse return error.SymbolNotFound;
+        var reads: usize = 0;
+        for (0..r.references.count()) |i| {
+            const ref = ReferenceId.fromInt(@intCast(i));
+            if (r.references.getSymbol(ref) == id and r.references.getKind(ref) == .read) reads += 1;
+        }
+        try testing.expectEqual(1, reads);
+    }
+}

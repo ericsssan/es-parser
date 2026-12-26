@@ -82,6 +82,119 @@ fn decodeIdentifierEscapes(text: []const u8, out: []u8, truncate: bool) ?usize {
     return written;
 }
 
+/// Decode an identifier spelled with escapes into memory from `allocator`.
+/// Returns null if an escape is invalid.
+pub fn decodeName(allocator: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    // A decoded name is never longer than its spelling.
+    const out = try allocator.alloc(u8, text.len);
+    const len = decodeIdentifierEscapes(text, out, false) orelse return null;
+    return out[0..len];
+}
+
+/// Write the StringValue of a string literal body (quotes removed) into `out`,
+/// which must be at least as long as `body` to hold any result. Unpaired
+/// surrogates stay distinct (WTF-8). Returns null if `out` is too small or an
+/// escape is malformed.
+fn decodeStringValue(body: []const u8, out: []u8) ?[]const u8 {
+    var i: usize = 0;
+    var written: usize = 0;
+    var high: ?u21 = null;
+    while (i < body.len) {
+        var cp: u21 = undefined;
+        var raw = true; // `cp` is one source byte, copied through unchanged
+        if (body[i] != '\\') {
+            cp = body[i];
+            i += 1;
+        } else {
+            i += 1;
+            if (i >= body.len) return null;
+            const esc = body[i];
+            i += 1;
+            raw = false;
+            switch (esc) {
+                'n' => cp = '\n',
+                't' => cp = '\t',
+                'r' => cp = '\r',
+                'b' => cp = 0x08,
+                'f' => cp = 0x0C,
+                'v' => cp = 0x0B,
+                'x' => {
+                    if (body.len - i < 2) return null;
+                    cp = std.fmt.parseInt(u8, body[i..][0..2], 16) catch return null;
+                    i += 2;
+                },
+                'u' => {
+                    const start = i - 2;
+                    const escape = scalar_lexer.parseUnicodeEscape(body, @intCast(start), @intCast(body.len));
+                    if (escape.ok) {
+                        cp = @intCast(escape.cp);
+                        i = escape.end;
+                    } else {
+                        // A surrogate half, which is only valid in strings.
+                        if (body.len - i < 4) return null;
+                        cp = std.fmt.parseInt(u16, body[i..][0..4], 16) catch return null;
+                        i += 4;
+                    }
+                },
+                '0'...'7' => {
+                    cp = esc - '0';
+                    const max_digits: usize = if (esc <= '3') 2 else 1;
+                    var n: usize = 0;
+                    while (n < max_digits and i < body.len and body[i] >= '0' and body[i] <= '7') : (n += 1) {
+                        cp = cp * 8 + (body[i] - '0');
+                        i += 1;
+                    }
+                },
+                // Line continuations add nothing to the value.
+                '\n' => continue,
+                '\r' => {
+                    if (i < body.len and body[i] == '\n') i += 1;
+                    continue;
+                },
+                0xE2 => {
+                    if (body.len - i >= 2 and body[i] == 0x80 and (body[i + 1] == 0xA8 or body[i + 1] == 0xA9)) {
+                        i += 2;
+                        continue;
+                    }
+                    cp = esc;
+                    raw = true;
+                },
+                else => {
+                    cp = esc;
+                    raw = true;
+                },
+            }
+        }
+        // Join a surrogate pair written as two escapes.
+        if (high) |h| {
+            if (!raw and cp >= 0xDC00 and cp <= 0xDFFF) {
+                written -= 3;
+                cp = 0x10000 + ((h - 0xD800) << 10) + (cp - 0xDC00);
+            }
+        }
+        high = if (!raw and cp >= 0xD800 and cp <= 0xDBFF) cp else null;
+        if (raw) {
+            if (written == out.len) return null;
+            out[written] = @intCast(cp);
+            written += 1;
+        } else {
+            var utf8: [4]u8 = undefined;
+            const len = std.unicode.wtf8Encode(cp, &utf8) catch return null;
+            if (len > out.len - written) return null;
+            @memcpy(out[written..][0..len], utf8[0..len]);
+            written += len;
+        }
+    }
+    return out[0..written];
+}
+
+test "string values decode escapes" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a\u{e9}b\u{1F600}", decodeStringValue("\\x61\\xe9\\\nb\\uD83D\\uDE00", &buf).?);
+    try std.testing.expectEqualStrings("S\x000", decodeStringValue("\\123\\0\\60", &buf).?);
+    try std.testing.expect(!std.mem.eql(u8, decodeStringValue("\\uD800", &buf).?, ""));
+}
+
 test "identifier decoding validates Unicode scalars" {
     var buf: [256]u8 = undefined;
     const valid = resolveUnicodeEscapesParser("\\u{000061}\\u{10FFFF}", &buf) orelse return error.TestUnexpectedResult;
@@ -241,6 +354,9 @@ pub const Parser = struct {
     /// List of exported names — used to detect duplicate ExportedBindings
     /// per spec early errors. Tracks bare names like "foo" or "default".
     exported_names: std.ArrayList([]const u8) = .empty,
+    /// Decoded names spelled with escapes. The label, private-name and export
+    /// lists borrow from it; all other names borrow from the source.
+    name_arena: std.heap.ArenaAllocator.State = .init,
     /// Flat stack of declared private names across all open classes.
     /// AllPrivateNamesValid: every #x reference must resolve to a #x decl
     /// in the lexically-enclosing class chain.
@@ -721,14 +837,13 @@ pub const Parser = struct {
     /// name so a synthetic read reference can be emitted for it.
     fn noteJsxImportBinding(self: *Parser, local_tok: u32, local_node: NodeIndex) void {
         if (!self.is_jsx) return;
-        const text = self.tokenText(local_tok);
         if (self.jsx_factory_node == .none) {
-            if (self.jsx_factory_name) |n| if (std.mem.eql(u8, text, n)) {
+            if (self.jsx_factory_name) |n| if (self.tokenNameIs(local_tok, n)) {
                 self.jsx_factory_node = local_node;
             };
         }
         if (self.jsx_fragment_node == .none) {
-            if (self.jsx_fragment_name) |n| if (std.mem.eql(u8, text, n)) {
+            if (self.jsx_fragment_name) |n| if (self.tokenNameIs(local_tok, n)) {
                 self.jsx_fragment_node = local_node;
             };
         }
@@ -827,6 +942,7 @@ pub const Parser = struct {
         defer p.ts_failed_conditional_extends.deinit(allocator);
         defer if (p.angle_balance.len > 0) allocator.free(p.angle_balance);
         defer p.exported_names.deinit(allocator);
+        defer p.name_arena.promote(allocator).deinit();
         defer p.pending_export_local_toks.deinit(allocator);
         defer p.proto_check_nodes.deinit(allocator);
         defer p.comma_after_spread.deinit(allocator);
@@ -2351,7 +2467,7 @@ pub const Parser = struct {
                             const is_var_at_module = (bk == .@"var" and fn_d == 0);
                             if (fn_stack.items.len == 0 or is_var_at_module) {
                                 const dn_tok = self.node_main_token_ptr[@intCast(ev.node)];
-                                try decl_names.put(self.gpa, self.tokenText(dn_tok), {});
+                                try decl_names.put(self.gpa, try self.identifierName(dn_tok), {});
                             }
                         },
                         else => {},
@@ -2359,7 +2475,7 @@ pub const Parser = struct {
                 }
             }
             for (self.pending_export_local_toks.items) |tok_idx| {
-                const want = self.tokenText(tok_idx);
+                const want = try self.identifierName(tok_idx);
                 if (!decl_names.contains(want) and !self.is_ts) {
                     const span = Span{ .start = self.tok_starts_ptr[tok_idx], .end = self.tok_starts_ptr[tok_idx] };
                     try self.emitDiagnostic(span, "Export '{s}' is not declared in the module", .{want});
@@ -2390,14 +2506,9 @@ pub const Parser = struct {
                 if (key == .none) continue;
                 const key_tag = self.node_tags_ptr[key.toInt()];
                 var is_proto = false;
-                if (key_tag == .identifier) {
+                if (key_tag == .identifier or key_tag == .string_literal) {
                     const tok = self.node_main_token_ptr[key.toInt()];
-                    if (self.tokenTagAt(tok) != .hash and std.mem.eql(u8, self.tokenText(tok), "__proto__")) is_proto = true;
-                } else if (key_tag == .string_literal) {
-                    const tok = self.node_main_token_ptr[key.toInt()];
-                    const tok_start = self.tok_starts_ptr[tok];
-                    const text = self.getStringContent(tok_start);
-                    if (std.mem.eql(u8, text, "__proto__")) is_proto = true;
+                    if (self.tokenTagAt(tok) != .hash) is_proto = self.tokenNameIs(tok, "__proto__");
                 }
                 if (is_proto) {
                     if (seen_proto) {
@@ -3517,6 +3628,48 @@ pub const Parser = struct {
 
     /// Extract string content (without quotes) from a string literal at the given position.
     /// @returns borrowed_from(self)
+    /// The StringValue of the IdentifierName at `tok`: the source text unless
+    /// the name is spelled with escapes.
+    pub fn identifierName(self: *Parser, tok: TokenIndex) Error![]const u8 {
+        const text = self.tokenText(tok);
+        if (!self.has_escape_ptr[tok]) return text;
+        var arena = self.name_arena.promote(self.gpa);
+        defer self.name_arena = arena.state;
+        return try decodeName(arena.allocator(), text) orelse text;
+    }
+
+    /// Like `identifierName`, but `tok` may also be a string literal.
+    fn moduleExportName(self: *Parser, tok: TokenIndex) Error![]const u8 {
+        if (self.tokenTagAt(tok) != .string_literal) return self.identifierName(tok);
+        const body = self.getStringContent(self.tokenStart(tok));
+        if (std.mem.indexOfScalar(u8, body, '\\') == null) return body;
+        var arena = self.name_arena.promote(self.gpa);
+        defer self.name_arena = arena.state;
+        const out = try arena.allocator().alloc(u8, body.len);
+        return decodeStringValue(body, out) orelse body;
+    }
+
+    /// Whether the identifier or string literal at `tok` has the StringValue
+    /// `name`, which must be shorter than 64 bytes.
+    pub inline fn tokenNameIs(self: *const Parser, tok: TokenIndex, name: []const u8) bool {
+        if (!self.has_escape_ptr[tok] and self.tokenTagAt(tok) != .string_literal)
+            return std.mem.eql(u8, self.tokenText(tok), name);
+        return self.decodedNameIs(tok, name);
+    }
+
+    /// The rest of `tokenNameIs`: string literals and names spelled with escapes.
+    noinline fn decodedNameIs(self: *const Parser, tok: TokenIndex, name: []const u8) bool {
+        var buf: [64]u8 = undefined;
+        if (self.tokenTagAt(tok) == .string_literal) {
+            const body = self.getStringContent(self.tokenStart(tok));
+            if (std.mem.indexOfScalar(u8, body, '\\') == null) return std.mem.eql(u8, body, name);
+            const value = decodeStringValue(body, &buf) orelse return false;
+            return std.mem.eql(u8, value, name);
+        }
+        const len = decodeIdentifierEscapes(self.tokenText(tok), &buf, false) orelse return false;
+        return std.mem.eql(u8, buf[0..len], name);
+    }
+
     pub fn getStringContent(self: *const Parser, start: u32) []const u8 {
         if (start >= self.source.len) return "";
         const quote = self.source[start];
@@ -4093,24 +4246,6 @@ pub const Parser = struct {
         return node;
     }
 
-    /// Compare two label names for identity, decoding `\uXXXX` / `\u{X}` escapes on
-    /// both sides first. A label declared `label2:` and referenced as `label2`
-    /// (or vice-versa) denote the same label per spec, so a raw byte comparison would
-    /// wrongly miss the target. Mirrors the escaped-identifier comparison used for
-    /// variable references (see decodeIdentForCompare callers).
-    fn labelNamesEqual(a: []const u8, b: []const u8) bool {
-        // Fast path: no escapes on either side → raw compare.
-        if (std.mem.indexOfScalar(u8, a, '\\') == null and
-            std.mem.indexOfScalar(u8, b, '\\') == null)
-            return std.mem.eql(u8, a, b);
-        var abuf: [256]u8 = undefined;
-        var bbuf: [256]u8 = undefined;
-        if (a.len > abuf.len or b.len > bbuf.len) return std.mem.eql(u8, a, b);
-        const al = decodeIdentifierEscapes(a, &abuf, false) orelse return false;
-        const bl = decodeIdentifierEscapes(b, &bbuf, false) orelse return false;
-        return std.mem.eql(u8, abuf[0..al], bbuf[0..bl]);
-    }
-
     /// Parse `break [label];`.
     pub fn parseBreakStatement(self: *Parser) Error!NodeIndex {
         const break_tok = self.advance(); // eat 'break'
@@ -4133,7 +4268,7 @@ pub const Parser = struct {
                 .main_token = label_tok,
                 .data = .{ .lhs = .none, .rhs = .none },
             });
-            const label_name = self.tokenText(label_tok);
+            const label_name = try self.identifierName(label_tok);
             // Validate break label target.
             {
                 var found = false;
@@ -4141,7 +4276,7 @@ pub const Parser = struct {
                     const stack = self.ts_label_stack;
                     var i: u32 = 0;
                     while (i < self.ts_label_count) : (i += 1) {
-                        if (labelNamesEqual(stack[i].name, label_name)) {
+                        if (std.mem.eql(u8, stack[i].name, label_name)) {
                             if (self.ts_label_fn_depth > stack[i].fn_depth) {
                                 if (self.is_ts) {
                                     try self.emitDiagnosticAtToken(label_tok, "Jump target cannot cross function boundary", .{});
@@ -4203,7 +4338,7 @@ pub const Parser = struct {
                 .main_token = label_tok,
                 .data = .{ .lhs = .none, .rhs = .none },
             });
-            const label_name = self.tokenText(label_tok);
+            const label_name = try self.identifierName(label_tok);
             // Validate continue label target.
             {
                 var found = false;
@@ -4212,7 +4347,7 @@ pub const Parser = struct {
                     const stack = self.ts_label_stack;
                     var i: u32 = 0;
                     while (i < self.ts_label_count) : (i += 1) {
-                        if (labelNamesEqual(stack[i].name, label_name)) {
+                        if (std.mem.eql(u8, stack[i].name, label_name)) {
                             if (self.ts_label_fn_depth > stack[i].fn_depth) {
                                 if (self.is_ts) {
                                     try self.emitDiagnosticAtToken(label_tok, "Jump target cannot cross function boundary", .{});
@@ -4302,7 +4437,7 @@ pub const Parser = struct {
         });
         _ = try self.expect(.colon); // eat ':'
 
-        const label_name = self.tokenText(label_tok);
+        const label_name = try self.identifierName(label_tok);
 
         // Duplicate label check — always a SyntaxError per spec (not strict-only).
         {
@@ -4652,7 +4787,9 @@ pub const Parser = struct {
         };
 
         // "let" as a binding name in let/const declaration is always invalid
-        if ((decl_tag == .kw_let or decl_tag == .kw_const) and self.peek() == .kw_let) {
+        if ((decl_tag == .kw_let or decl_tag == .kw_const) and
+            (self.peek() == .kw_let or (self.peek() == .escaped_keyword and self.tokenNameIs(self.tokIdx(), "let"))))
+        {
             try self.emitDiagnostic(self.currentSpan(), "'let' is not allowed as a variable name in lexical declarations", .{});
             return error.ParseError;
         }
@@ -4714,7 +4851,9 @@ pub const Parser = struct {
         };
 
         // "let" as a binding name in let/const declaration is always invalid
-        if ((decl_tag == .kw_let or decl_tag == .kw_const) and self.peek() == .kw_let) {
+        if ((decl_tag == .kw_let or decl_tag == .kw_const) and
+            (self.peek() == .kw_let or (self.peek() == .escaped_keyword and self.tokenNameIs(self.tokIdx(), "let"))))
+        {
             try self.emitDiagnostic(self.currentSpan(), "'let' is not allowed as a variable name in lexical declarations", .{});
             return error.ParseError;
         }
@@ -5219,7 +5358,7 @@ pub const Parser = struct {
                 const key_tok = self.node_main_token_ptr[key.toInt()];
                 if (self.tokenTagAt(key_tok) != .hash) continue;
                 if (!self.tokenExists(key_tok + 1)) continue;
-                const name_text = self.tokenText(key_tok + 1);
+                const name_text = try self.identifierName(key_tok + 1);
                 // Check if this member is static.
                 const extra_idx = m_data.rhs.toInt();
                 const is_static_member = if (extra_idx + 4 < self.extra_data.items.len)
@@ -5259,19 +5398,14 @@ pub const Parser = struct {
         {
             const refs_slice = self.private_refs.items[private_refs_start..];
             const decls_in_scope = self.private_decls.items;
-            var ref_buf: [128]u8 = undefined;
-            var decl_buf: [128]u8 = undefined;
             var write: usize = private_refs_start;
             const outermost = (self.class_body_depth == 1);
             for (refs_slice) |hash_tok| {
                 if (!self.tokenExists(hash_tok + 1)) continue;
-                const name = self.tokenText(hash_tok + 1);
-                const ref_len = try self.decodeIdentForCompare(name, &ref_buf);
-                const ref_norm = ref_buf[0..ref_len];
+                const name = try self.identifierName(hash_tok + 1);
                 var found = false;
                 for (decls_in_scope) |d| {
-                    const dl = try self.decodeIdentForCompare(d, &decl_buf);
-                    if (std.mem.eql(u8, decl_buf[0..dl], ref_norm)) { found = true; break; }
+                    if (std.mem.eql(u8, d, name)) { found = true; break; }
                 }
                 if (!found) {
                     if (outermost and !self.is_ts) {
@@ -5304,9 +5438,9 @@ pub const Parser = struct {
                 const key_tag = self.node_tags_ptr[key.toInt()];
                 const key_tok = self.node_main_token_ptr[key.toInt()];
                 const is_ctor_name = (key_tag == .identifier and
-                    std.mem.eql(u8, self.tokenText(key_tok), "constructor")) or
+                    self.tokenNameIs(key_tok, "constructor")) or
                     (key_tag == .string_literal and
-                    std.mem.eql(u8, self.getStringContent(self.tokenStart(key_tok)), "constructor"));
+                    self.tokenNameIs(key_tok, "constructor"));
                 if (!is_ctor_name) continue;
                 // Check if static (bit 6 in modifiers at extra_data[rhs + 4])
                 const extra_idx = m_data.rhs.toInt();
@@ -5894,8 +6028,8 @@ pub const Parser = struct {
             const key_tag_tp = self.node_tags_ptr[key.toInt()];
             const key_tok_tp = self.node_main_token_ptr[key.toInt()];
             const is_ctor_tp = !is_static and !is_getter and !is_setter and
-                ((key_tag_tp == .identifier and std.mem.eql(u8, self.tokenText(key_tok_tp), "constructor")) or
-                 (key_tag_tp == .string_literal and std.mem.eql(u8, self.getStringContent(self.tokenStart(key_tok_tp)), "constructor")));
+                ((key_tag_tp == .identifier and self.tokenNameIs(key_tok_tp, "constructor")) or
+                 (key_tag_tp == .string_literal and self.tokenNameIs(key_tok_tp, "constructor")));
             named_class_type_params = try typescript.parseTypeParameterList(self);
             if (is_ctor_tp) {
                 try self.emitDiagnostic(self.currentSpan(), "Type parameters cannot appear on a constructor declaration", .{});
@@ -5918,8 +6052,8 @@ pub const Parser = struct {
         if ((is_getter or is_setter) and !is_static and key != .none and !self.is_ts) {
             const kt = self.node_tags_ptr[key.toInt()];
             const kk = self.node_main_token_ptr[key.toInt()];
-            const is_ctor_name = (kt == .identifier and std.mem.eql(u8, self.tokenText(kk), "constructor")) or
-                (kt == .string_literal and std.mem.eql(u8, self.getStringContent(self.tokenStart(kk)), "constructor"));
+            const is_ctor_name = (kt == .identifier and self.tokenNameIs(kk, "constructor")) or
+                (kt == .string_literal and self.tokenNameIs(kk, "constructor"));
             if (is_ctor_name) {
                 try self.emitError("Accessor method cannot be named 'constructor'");
                 return error.ParseError;
@@ -5930,7 +6064,7 @@ pub const Parser = struct {
         if (self.is_ts and !is_static and !is_getter and !is_setter and self.peek() != .l_paren) {
             const key_tag_ck = self.node_tags_ptr[key.toInt()];
             const key_tok_ck = self.node_main_token_ptr[key.toInt()];
-            const is_ctor_key = key_tag_ck == .identifier and std.mem.eql(u8, self.tokenText(key_tok_ck), "constructor");
+            const is_ctor_key = key_tag_ck == .identifier and self.tokenNameIs(key_tok_ck, "constructor");
             if (is_ctor_key) {
                 try self.emitDiagnostic(self.currentSpan(), "'(' expected", .{});
             }
@@ -5948,8 +6082,8 @@ pub const Parser = struct {
                 if (is_static or is_getter or is_setter) break :blk false;
                 const key_tag_e = self.node_tags_ptr[key.toInt()];
                 const key_tok_e = self.node_main_token_ptr[key.toInt()];
-                if (key_tag_e == .identifier) break :blk std.mem.eql(u8, self.tokenText(key_tok_e), "constructor");
-                if (key_tag_e == .string_literal) break :blk std.mem.eql(u8, self.getStringContent(self.tokenStart(key_tok_e)), "constructor");
+                if (key_tag_e == .identifier) break :blk self.tokenNameIs(key_tok_e, "constructor");
+                if (key_tag_e == .string_literal) break :blk self.tokenNameIs(key_tok_e, "constructor");
                 break :blk false;
             };
             // TS1206: Decorators are not valid on constructor
@@ -6052,9 +6186,9 @@ pub const Parser = struct {
                 const key_tag = self.node_tags_ptr[key.toInt()];
                 const key_tok = self.node_main_token_ptr[key.toInt()];
                 const is_ctor_name = if (key_tag == .identifier)
-                    std.mem.eql(u8, self.tokenText(key_tok), "constructor")
+                    self.tokenNameIs(key_tok, "constructor")
                 else if (key_tag == .string_literal)
-                    std.mem.eql(u8, self.getStringContent(self.tokenStart(key_tok)), "constructor")
+                    self.tokenNameIs(key_tok, "constructor")
                 else
                     false;
                 if (is_ctor_name) {
@@ -6066,9 +6200,9 @@ pub const Parser = struct {
                 const key_tag = self.node_tags_ptr[key.toInt()];
                 const key_tok = self.node_main_token_ptr[key.toInt()];
                 const is_ctor_name = if (key_tag == .identifier)
-                    std.mem.eql(u8, self.tokenText(key_tok), "constructor")
+                    self.tokenNameIs(key_tok, "constructor")
                 else if (key_tag == .string_literal)
-                    std.mem.eql(u8, self.getStringContent(self.tokenStart(key_tok)), "constructor")
+                    self.tokenNameIs(key_tok, "constructor")
                 else
                     false;
                 if (is_ctor_name) {
@@ -6082,7 +6216,7 @@ pub const Parser = struct {
                 const key_tag = self.node_tags_ptr[key.toInt()];
                 const key_tok = self.node_main_token_ptr[key.toInt()];
                 if (key_tag == .identifier) {
-                    break :blk std.mem.eql(u8, self.tokenText(key_tok), "constructor");
+                    break :blk self.tokenNameIs(key_tok, "constructor");
                 }
                 // String literal key: "constructor" or 'constructor'
                 if (key_tag == .string_literal) {
@@ -6234,14 +6368,9 @@ pub const Parser = struct {
             if (is_static and key != .none) {
                 const key_tag = self.node_tags_ptr[key.toInt()];
                 const key_tok = self.node_main_token_ptr[key.toInt()];
-                var name_text: []const u8 = "";
-                if (key_tag == .identifier and self.tokenTagAt(key_tok) != .hash) {
-                    name_text = self.tokenText(key_tok);
-                } else if (key_tag == .string_literal) {
-                    const tok_start = self.tok_starts_ptr[key_tok];
-                    name_text = self.getStringContent(tok_start);
-                }
-                if (std.mem.eql(u8, name_text, "prototype") and !self.is_ts) {
+                const is_name = key_tag == .string_literal or
+                    (key_tag == .identifier and self.tokenTagAt(key_tok) != .hash);
+                if (!self.is_ts and is_name and self.tokenNameIs(key_tok, "prototype")) {
                     try self.emitError("Static class method cannot be named 'prototype'");
                     return error.ParseError;
                 }
@@ -6335,25 +6464,18 @@ pub const Parser = struct {
         }
 
         // Class field name early errors: cannot be named 'constructor'; static cannot be 'prototype'.
-        if (key != .none) {
+        if (key != .none and !self.is_ts) {
             const key_tag = self.node_tags_ptr[key.toInt()];
             const key_tok = self.node_main_token_ptr[key.toInt()];
-            var name_text: []const u8 = "";
-            if (key_tag == .identifier) {
-                // Private name (#x) starts with hash — never matches constructor/prototype directly.
-                if (self.tokenTagAt(key_tok) != .hash) {
-                    name_text = self.tokenText(key_tok);
-                }
-            } else if (key_tag == .string_literal) {
-                const tok_start = self.tok_starts_ptr[key_tok];
-                name_text = self.getStringContent(tok_start);
-            }
-            if (name_text.len > 0) {
-                if (!self.is_ts and std.mem.eql(u8, name_text, "constructor")) {
+            // A private name (#x) starts with a hash and never matches.
+            if (key_tag == .string_literal or
+                (key_tag == .identifier and self.tokenTagAt(key_tok) != .hash))
+            {
+                if (self.tokenNameIs(key_tok, "constructor")) {
                     try self.emitError("Class field cannot be named 'constructor'");
                     return error.ParseError;
                 }
-                if (!self.is_ts and is_static and std.mem.eql(u8, name_text, "prototype")) {
+                if (is_static and self.tokenNameIs(key_tok, "prototype")) {
                     try self.emitError("Static class field cannot be named 'prototype'");
                     return error.ParseError;
                 }
@@ -6396,8 +6518,7 @@ pub const Parser = struct {
                         try self.emitError("No whitespace allowed between `#` and identifier");
                     }
                     // #constructor is forbidden as private name (TS gives TS18012, not a parse error).
-                    const ident_text = self.tokenText(ident_tok);
-                    if (!self.is_ts and std.mem.eql(u8, ident_text, "constructor")) {
+                    if (!self.is_ts and self.tokenNameIs(ident_tok, "constructor")) {
                         try self.emitError("'#constructor' is not a valid private name");
                     }
                     _ = self.advance();
@@ -7020,7 +7141,7 @@ pub const Parser = struct {
             // used as binding identifiers (including import local bindings).
             if (self.is_module and !self.is_ts) {
                 const local_text = self.tokenText(local_tok);
-                if (std.mem.eql(u8, local_text, "eval") or std.mem.eql(u8, local_text, "arguments")) {
+                if (self.tokenNameIs(local_tok, "eval") or self.tokenNameIs(local_tok, "arguments")) {
                     try self.emitDiagnostic(self.currentSpan(),
                         "'{s}' cannot be used as a binding in strict mode", .{local_text});
                     return error.ParseError;
@@ -7169,7 +7290,7 @@ pub const Parser = struct {
                         const name_node = NodeIndex.fromInt(self.extra_data.items[fd_idx]);
                         if (name_node != .none and self.node_tags_ptr[name_node.toInt()] == .identifier) {
                             const ntok = self.node_main_token_ptr[name_node.toInt()];
-                            try self.addExportedName(self.tokenText(ntok));
+                            try self.addExportedName(try self.identifierName(ntok));
                         }
                     }
                 }
@@ -7191,7 +7312,7 @@ pub const Parser = struct {
                         const name_node = NodeIndex.fromInt(self.extra_data.items[cd_idx]);
                         if (name_node != .none and self.node_tags_ptr[name_node.toInt()] == .identifier) {
                             const ntok = self.node_main_token_ptr[name_node.toInt()];
-                            try self.addExportedName(self.tokenText(ntok));
+                            try self.addExportedName(try self.identifierName(ntok));
                         }
                     }
                 }
@@ -7621,6 +7742,17 @@ pub const Parser = struct {
             }
         }
 
+        // Register exported names for duplicate-export detection. The exported
+        // name is the spec node's rhs (the name after `as`, or the local name
+        // when no alias), written as an identifier or a string literal.
+        for (specs) |spec_raw| {
+            const spec_data = self.nodeData(spec_raw);
+            const exported_node = if (spec_data.rhs != .none) spec_data.rhs else spec_data.lhs;
+            if (exported_node == .none) continue;
+            const exp_tok = self.node_main_token_ptr[exported_node.toInt()];
+            try self.addExportedName(try self.moduleExportName(exp_tok));
+        }
+
         const range = try self.listToSubRange(specs);
 
         if (has_from) {
@@ -7652,21 +7784,6 @@ pub const Parser = struct {
                 try self.emitReference(kind, spec_lhs);
             }
         }
-        // Register exported names for duplicate-export detection. The exported
-        // name is the spec node's rhs (the name after `as`, or the local name
-        // when no alias). String-literal names are skipped (they're well-formed
-        // but harder to compare with escape decoding — and re-exports use them).
-        for (specs) |spec_raw| {
-            const spec_data = self.nodeData(spec_raw);
-            const exported_node = if (spec_data.rhs != .none) spec_data.rhs else spec_data.lhs;
-            if (exported_node == .none) continue;
-            const exp_tag = self.nodeTag(@intFromEnum(exported_node));
-            if (exp_tag != .property_ident and exp_tag != .identifier) continue;
-            const exp_tok = self.node_main_token_ptr[exported_node.toInt()];
-            if (self.tokenTagAt(exp_tok) == .string_literal) continue;
-            try self.addExportedName(self.tokenText(exp_tok));
-        }
-
         return self.addNode(.{
             .tag = .export_named,
             .main_token = export_tok,
@@ -7688,6 +7805,7 @@ pub const Parser = struct {
             if (self.peek() == .string_literal) {
                 try self.validateModuleExportName(name_tok);
                 _ = self.advance();
+                try self.addExportedName(try self.moduleExportName(name_tok));
                 exported_node = try self.addNode(.{
                     .tag = .property_literal,
                     .main_token = name_tok,
@@ -7700,7 +7818,7 @@ pub const Parser = struct {
                     .main_token = name_tok,
                     .data = .{ .lhs = .none, .rhs = .none },
                 });
-                try self.addExportedName(self.tokenText(name_tok));
+                try self.addExportedName(try self.identifierName(name_tok));
             }
         }
 
@@ -7975,8 +8093,7 @@ pub const Parser = struct {
     }
 
     pub fn decodeIdentForCompare(self: *Parser, text: []const u8, out: []u8) Error!usize {
-        // Private-name comparisons retain their fixed-size buffers. Parameters
-        // pass a buffer sized to the full source name.
+        // Truncates to `out`; parameters pass a buffer sized to the full name.
         return decodeIdentifierEscapes(text, out, true) orelse {
             try self.emitError("Invalid Unicode escape in identifier");
             return error.ParseError;
@@ -8006,7 +8123,7 @@ pub const Parser = struct {
         switch (tag) {
             .identifier => {
                 const tok = self.node_main_token_ptr[node.toInt()];
-                try self.addExportedName(self.tokenText(tok));
+                try self.addExportedName(try self.identifierName(tok));
             },
             .declarator => try self.registerExportBindings(data.lhs),
             .var_decl, .let_decl, .const_decl => {
@@ -8204,7 +8321,7 @@ pub const Parser = struct {
         switch (self.peek()) {
             .identifier => {
                 try self.checkStrictBinding(self.tokIdx());
-                if (self.in_lexical_decl and std.mem.eql(u8, self.tokenText(self.tokIdx()), "let")) {
+                if (self.in_lexical_decl and self.tokenNameIs(self.tokIdx(), "let")) {
                     try self.emitDiagnostic(self.currentSpan(), "'let' is not allowed as a variable name in lexical declarations", .{});
                     return error.ParseError;
                 }
@@ -8245,6 +8362,10 @@ pub const Parser = struct {
                     }
                     if (self.in_strict and isStrictReservedStr(resolved)) {
                         try self.emitDiagnostic(self.currentSpan(), "escaped reserved word cannot be used as binding name in strict mode", .{});
+                        return error.ParseError;
+                    }
+                    if (self.in_lexical_decl and std.mem.eql(u8, resolved, "let")) {
+                        try self.emitDiagnostic(self.currentSpan(), "'let' is not allowed as a variable name in lexical declarations", .{});
                         return error.ParseError;
                     }
                 }
@@ -8848,7 +8969,7 @@ pub const Parser = struct {
         const tag = self.tokenTagAt(tok);
         if (tag == .identifier) {
             const text = self.tokenText(tok);
-            if (std.mem.eql(u8, text, "eval") or std.mem.eql(u8, text, "arguments")) {
+            if (self.tokenNameIs(tok, "eval") or self.tokenNameIs(tok, "arguments")) {
                 try self.emitDiagnostic(self.currentSpan(), "'{s}' is not allowed as a binding name in strict mode", .{text});
                 return error.ParseError;
             }
@@ -8865,7 +8986,7 @@ pub const Parser = struct {
         const tag = self.tokenTagAt(tok);
         if (tag == .identifier) {
             const text = self.tokenText(tok);
-            if (std.mem.eql(u8, text, "eval") or std.mem.eql(u8, text, "arguments")) {
+            if (self.tokenNameIs(tok, "eval") or self.tokenNameIs(tok, "arguments")) {
                 try self.emitDiagnostic(self.currentSpan(), "'{s}' cannot be assigned to in strict mode", .{text});
                 return error.ParseError;
             }
@@ -9049,7 +9170,7 @@ pub const Parser = struct {
             if (param_tag == .identifier) {
                 const ptok = self.node_main_token_ptr[param.toInt()];
                 const ptext = self.tokenText(ptok);
-                if (std.mem.eql(u8, ptext, "eval") or std.mem.eql(u8, ptext, "arguments")) {
+                if (self.tokenNameIs(ptok, "eval") or self.tokenNameIs(ptok, "arguments")) {
                     try self.emitDiagnostic(self.currentSpan(), "'{s}' is not allowed as a parameter name in strict mode", .{ptext});
                     return error.ParseError;
                 }

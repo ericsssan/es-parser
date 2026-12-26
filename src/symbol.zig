@@ -152,7 +152,8 @@ pub const SymbolTable = struct {
     /// lint rule iterates all names (e.g. naming conventions) it reads a dense
     /// array of name slices without loading flags/scopes into cache.
     pub const Entry = struct {
-        /// Symbol name — slice into the source buffer (zero-copy).
+        /// The name's StringValue: a slice of the source buffer (zero-copy), or
+        /// of `decoded_names` when the source spells it with escapes.
         name: []const u8,
         /// Packed flags describing the symbol's properties.
         flags: SymbolFlags,
@@ -170,6 +171,9 @@ pub const SymbolTable = struct {
     /// `list.items(.name)` etc.
     list: std.MultiArrayList(Entry) = .{},
 
+    /// Owns the names that had to be decoded, so they live as long as the table.
+    decoded_names: std.heap.ArenaAllocator.State = .init,
+
     gpa: std.mem.Allocator,
 
     pub fn init(gpa: std.mem.Allocator) SymbolTable {
@@ -182,6 +186,7 @@ pub const SymbolTable = struct {
 
     pub fn deinit(self: *SymbolTable) void {
         self.list.deinit(self.gpa);
+        self.decoded_names.promote(self.gpa).deinit();
         self.* = undefined;
     }
 
