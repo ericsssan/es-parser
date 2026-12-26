@@ -2378,7 +2378,9 @@ test "issue #139 contextual names by function kind and strictness" {
                             .contextual => true,
                             .strict => !strict,
                             .yield => !strict and form.kind != .generator and form.kind != .async_generator,
-                            .await => mode != .module and form.kind != .async_fn and form.kind != .async_generator,
+                            // TypeScript accepts `await` as a name everywhere (#155).
+                            .await => language == .ts or
+                                (mode != .module and form.kind != .async_fn and form.kind != .async_generator),
                             .reserved => false,
                         };
                         var buffer: [128]u8 = undefined;
@@ -2978,4 +2980,84 @@ fn parseLanguage(source: []const u8, language: es_parser.token.Language) !ast.As
     var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, language);
     defer lr.deinit(testing.allocator);
     return dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = language, .is_module = true }));
+}
+
+fn expectAwaitParse(source: []const u8, language: es_parser.token.Language, is_module: bool, accepted: bool) !void {
+    var lexer = try Lexer.tokenizeWithLanguage(testing.allocator, source, language);
+    defer lexer.deinit(testing.allocator);
+    var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, source, lexer.tokens.slice(), .{
+        .language = language,
+        .is_module = is_module,
+    }));
+    defer tree.deinit(testing.allocator);
+    errdefer std.debug.print("await ({s}, module={}): {s}\n", .{ @tagName(language), is_module, source });
+    var ok = true;
+    for (tree.errors) |d| {
+        if (d.severity == .@"error") ok = false;
+    }
+    try testing.expectEqual(accepted, ok);
+}
+
+test "issue #155 TypeScript modules accept await as a name" {
+    for ([_][]const u8{
+        "var await = 1;", "let await = 1;", "const await = 1;", "var [await] = x;", "var {await} = x;",
+        "var {a: await = 1} = x;", "function f(await) {}", "function f({await}) { return await; }",
+        "(await) => 1;", "(a, await) => 1;", "await => 1;", "({await}) => 1;", "async (await) => 1;",
+        "async await => 1;", "async (await: number) => 1;", "class C { m(await) {} }",
+        "class C { constructor(private await: number) {} }", "try {} catch (await) {}",
+        "function await() {}", "(function await() {});", "async function await() {}", "class await {}",
+        "namespace await {}", "import await from \"a\";", "import {await} from \"a\";",
+        "import {a as await} from \"a\";", "import * as await from \"a\";", "import await = require(\"a\");",
+        "import x = await.y;", "export {await};", "var await = 1; export {await as y};",
+        "export default function await() {}", "export var await = 1;", "export class await {}",
+        "async function f() { var await = 1; }", "async function f(await) {}",
+        "async function f() { function await() {} }", "class C { static { var await; } }",
+        "function f() { await; }", "function f() { await(1); }", "function f() { await.x; }",
+        "function f() { x = await; }", "function f() { await: x; }", "function f() { await => 1; }",
+        "function f(a = await) {}", "const g = () => await;", "const f = (await): void => await;",
+        "class C { x = await; }", "class C { m() { await; } }", "x = { await };",
+        "({await});", "async function f() { function g() { await; } }",
+    }) |source| try expectAwaitParse(source, .ts, true, true);
+}
+
+test "issue #155 await stays an operator where TypeScript reads it as one" {
+    for ([_][]const u8{
+        "await;", "x = await;", "await.x;", "await = 1;", "f(await);", "(await);", "await: x;",
+        "async function f() { await; }", "async function f() { x = await; }",
+        "async function f() { ({await}); }", "async function f() { (await) => 1; }",
+        "async function f() { await => 1; }", "async (a = await) => 1;",
+        "var foo = async (a = await => await): Promise<void> => {};",
+        "async function f(a = await) {}", "class C { static { await; } }",
+    }) |source| try expectAwaitParse(source, .ts, true, false);
+
+    for ([_][]const u8{
+        "await x;", "await foo();", "await (x);", "await [x];", "const y = await z;", "await\nx;",
+        "async function f() { await x; }", "class C { static { await x; } }",
+        "function f(await) { await x; }",
+    }) |source| {
+        var lexer = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+        defer lexer.deinit(testing.allocator);
+        var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, source, lexer.tokens.slice(), .{
+            .language = .ts,
+            .is_module = true,
+        }));
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("await operator: {s}\n", .{source});
+        try expectNoErrors(&tree);
+        var found = false;
+        for (0..tree.nodes.len) |i| {
+            if (tree.nodeTag(@enumFromInt(i)) == .await_expr) found = true;
+        }
+        try testing.expect(found);
+    }
+}
+
+test "issue #155 JavaScript modules still reserve await" {
+    for ([_][]const u8{
+        "var await = 1;", "var {await} = x;", "function f(await) {}", "(await) => 1;", "await => 1;",
+        "async (await) => 1;", "async await => 1;", "function await() {}", "class await {}",
+        "class C { m(await) {} }", "import await from \"a\";", "import {await} from \"a\";",
+        "import * as await from \"a\";", "export {await};", "function f() { await; }",
+        "const g = () => await;", "x = { await };", "await: x;",
+    }) |source| try expectAwaitParse(source, .js, true, false);
 }

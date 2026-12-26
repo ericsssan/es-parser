@@ -924,6 +924,12 @@ fn checkBaselineForSyntaxErrors(io: Io, allocator: std.mem.Allocator, path: []co
                 for (semantic_only_codes) |sc| {
                     if (sc == code) break :blk false;
                 }
+                // `await` as a name (TS1262, TS1359) is a checker error:
+                // typescript-estree accepts it (#155).
+                if (code == 1262 or code == 1359) {
+                    const line_end = std.mem.indexOfScalarPos(u8, content, i, '\n') orelse content.len;
+                    if (std.mem.indexOf(u8, content[i..line_end], "'await'") != null) break :blk false;
+                }
                 break :blk true;
             } else if (ndigits == 5) {
                 var code5: u32 = 0;

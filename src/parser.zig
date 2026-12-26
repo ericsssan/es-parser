@@ -2514,13 +2514,13 @@ pub const Parser = struct {
                 },
                 .kw_namespace => {
                     const ns_p1 = self.peekAt(1);
-                    if (ns_p1 == .identifier or ns_p1 == .string_literal) {
+                    if (ns_p1 == .identifier or ns_p1 == .string_literal or ns_p1 == .kw_await) {
                         return typescript.parseNamespaceDeclaration(self);
                     }
                 },
                 .kw_module => {
                     const mod_p1 = self.peekAt(1);
-                    if (mod_p1 == .identifier or mod_p1 == .string_literal) {
+                    if (mod_p1 == .identifier or mod_p1 == .string_literal or mod_p1 == .kw_await) {
                         return typescript.parseModuleDeclaration(self);
                     }
                 },
@@ -2742,7 +2742,11 @@ pub const Parser = struct {
                     // `using` is a variable name (explicit-resource-management spec).
                 }
                 // Outside async/module, `await` is a regular identifier (can be label)
-                if (!self.in_async and !self.is_module) {
+                const is_identifier = if (self.is_ts)
+                    !self.tsAwaitContext() or (self.peekAt(1) == .arrow and !self.inAsyncFunction())
+                else
+                    !self.in_async and !self.is_module;
+                if (is_identifier) {
                     return self.parseExprOrLabeledStatement();
                 }
                 return self.parseExpressionStatement();
@@ -4273,7 +4277,7 @@ pub const Parser = struct {
             if (resolveUnicodeEscapesParser(text, &resolved_buf)) |resolved| {
                 if (isAlwaysReservedStr(resolved) or
                     (self.in_strict and isStrictReservedStr(resolved)) or
-                    (std.mem.eql(u8, resolved, "await") and
+                    (!self.is_ts and std.mem.eql(u8, resolved, "await") and
                         (self.in_async or self.is_module or (self.in_static_block and !self.in_function))) or
                     (std.mem.eql(u8, resolved, "yield") and (self.in_generator or self.in_strict)))
                 {
@@ -5732,7 +5736,7 @@ pub const Parser = struct {
                 defer self.new_target_allowed = _saved_nta_x;
                 self.in_generator = is_generator_method;
                 self.in_class_field = false;
-                if (is_async_method) self.in_async = true;
+                if (is_async_method or self.is_ts) self.in_async = is_async_method;
                 self.syncYieldLex();
                 defer self.syncYieldLex();
                 defer self.in_function = prev_in_function;
@@ -5952,7 +5956,7 @@ pub const Parser = struct {
             // correctly recognized as reserved in async/generator method params.
             const prev_async_params = self.in_async;
             const prev_gen_params = self.in_generator;
-            if (is_async_method) self.in_async = true;
+            if (is_async_method or self.is_ts) self.in_async = is_async_method;
             if (is_generator_method) { self.in_generator = true; self.syncYieldLex(); }
             // Method params are a function scope — class-field restrictions (arguments, static-block)
             // don't apply inside method params. Temporarily clear in_class_field before params.
@@ -6302,11 +6306,9 @@ pub const Parser = struct {
             const prev_in_generator_cf = self.in_generator;
             self.in_class_field = true;
             self.new_target_allowed = true;
-            // In TS mode, preserve the outer async context so `await expr` inside
-            // a class field (e.g. inside an async function) parses without error.
-            // TypeScript accepts this syntactically and emits TS1308 semantically.
-            // In JS mode, class field initializers are not async contexts.
-            self.in_async = self.is_ts and prev_in_async_cf;
+            // Class field initializers are not async contexts. TypeScript still
+            // reads `await expr` there as an AwaitExpression (TS1308).
+            self.in_async = false;
             self.in_generator = false;
             self.syncYieldLex();
             defer {
@@ -6714,20 +6716,6 @@ pub const Parser = struct {
             }
             const alias_cur = self.peek();
             if ((alias_cur == .identifier or alias_cur.isKeyword()) and self.peekAt(1) == .equal) {
-                // TS1262: In module mode, `await` is reserved and cannot be used as an import alias name.
-                // Only applies when the file is a true ES module (has top-level export statements)
-                // OR when the alias uses require() (CommonJS import). Namespace aliases (`import await = ns.x`)
-                // are allowed when the file has no top-level exports.
-                const is_require_alias = self.peek() == .kw_await and
-                    self.peekAt(2) == .identifier and
-                    std.mem.eql(u8, self.tokenText(@intCast(self.tok_i + 2)), "require") and
-                    self.peekAt(3) == .l_paren;
-                if (self.is_module and self.peek() == .kw_await and
-                    (hasEsModuleExport(self.source) or is_require_alias))
-                {
-                    try self.emitDiagnostic(self.currentSpan(), "Identifier expected. 'await' is a reserved word at the top-level of a module", .{});
-                    return error.ParseError;
-                }
                 // TS1214: strict reserved words cannot be used as import alias names in strict mode.
                 try self.checkStrictBinding(self.tokIdx());
                 const name_tok = self.tokIdx(); // the binding identifier `X` (before `=`)
@@ -6774,7 +6762,11 @@ pub const Parser = struct {
                     .data = .{ .lhs = .none, .rhs = .none },
                 });
                 try self.emitDeclare(.import_binding, local_node);
-                // `require('...')` or qualified name `A.B.C`
+                // `require('...')` or qualified name `A.B.C`. A qualified name
+                // may start with `await`, which is not an operator there.
+                const saved_async_alias = self.in_async;
+                if (cur == .kw_await) self.in_async = false;
+                defer self.in_async = saved_async_alias;
                 const module_ref = try self.parseAssignmentExpression();
                 _ = self.eat(.semicolon);
                 const decl = try self.addNode(.{
@@ -6864,6 +6856,7 @@ pub const Parser = struct {
         // In TypeScript, `import type from 'a';` binds `type` as a name,
         // distinct from the type-only import modifier handled above.
         const def_import_starts = (self.peek() == .identifier or self.peek() == .kw_async) or
+            (self.is_ts and self.peek() == .kw_await) or
             (self.is_ts and (self.peek().isTsContextualKeyword() or
                 self.peek() == .kw_as or self.peek() == .kw_from) and
                 self.peekAt(1) == .kw_from);
@@ -7009,7 +7002,8 @@ pub const Parser = struct {
                 const tag = self.tokenTagAt(imported_tok);
                 if (tag != .identifier and !tag.isTsContextualKeyword() and tag != .kw_as and
                     tag != .kw_from and tag != .kw_of and tag != .kw_let and tag != .kw_async and
-                    tag != .kw_get and tag != .kw_set and tag != .kw_static and tag != .kw_default)
+                    tag != .kw_get and tag != .kw_set and tag != .kw_static and tag != .kw_default and
+                    !(self.is_ts and tag == .kw_await))
                 {
                     try self.emitDiagnostic(self.currentSpan(), "reserved word cannot be used as local binding in import", .{});
                     return error.ParseError;
@@ -7027,7 +7021,7 @@ pub const Parser = struct {
                 }
             }
             // In module mode, `await` is reserved and cannot be used as a local import binding.
-            if (self.is_module and self.tokenTagAt(local_tok) == .kw_await) {
+            if (self.is_module and !self.is_ts and self.tokenTagAt(local_tok) == .kw_await) {
                 try self.emitDiagnostic(self.currentSpan(),
                     "'await' is a reserved word at the top-level of a module", .{});
                 return error.ParseError;
@@ -7082,7 +7076,7 @@ pub const Parser = struct {
         const local_tok: u32 = blk: {
             const t = self.peek();
             if (t == .identifier) break :blk self.advance();
-            if (self.is_ts and t.isTsContextualKeyword()) break :blk self.advance();
+            if (self.is_ts and (t.isTsContextualKeyword() or t == .kw_await)) break :blk self.advance();
             if (t == .kw_as or t == .kw_from) break :blk self.advance();
             _ = try self.expect(.identifier); // produces the standard error
             unreachable;
@@ -7609,7 +7603,8 @@ pub const Parser = struct {
                 const tag = self.tokenTagAt(local_token);
                 if (tag != .identifier and !tag.isTsContextualKeyword() and tag != .kw_as and
                     tag != .kw_from and tag != .kw_of and tag != .kw_let and tag != .kw_async and
-                    tag != .kw_get and tag != .kw_set and tag != .kw_static)
+                    tag != .kw_get and tag != .kw_set and tag != .kw_static and
+                    !(self.is_ts and tag == .kw_await))
                 {
                     const span = @import("span.zig").Span{ .start = self.tok_starts_ptr[local_token], .end = self.tok_starts_ptr[local_token] };
                     try self.emitDiagnostic(span, "reserved word cannot be used as local name in export", .{});
@@ -8209,22 +8204,13 @@ pub const Parser = struct {
                 }
                 return self.parseIdentifier();
             },
-            // await is reserved in async/module/static-block contexts.
-            // In TypeScript: same rule, but allow in ambient declarations (declare namespace etc.).
-            // At the top level of a TS script file, `in_async` is set to enable
-            // top-level await expressions, but `await` is still valid as a binding name
-            // (TypeScript only reserves it inside async functions and in modules).
+            // await is reserved in async functions, modules and static blocks,
+            // except in TypeScript, which accepts it as a name everywhere.
             .kw_await => {
-                // `await` is reserved inside async functions (body and params),
-                // everywhere in modules, and in static blocks. In TypeScript script
-                // mode the top-level `in_async` flag enables top-level await
-                // expressions but does NOT reserve `await` as a binding name —
-                // only entering an actual async function body or its params does.
-                const in_async_fn = self.in_async and (self.in_function or self.in_fn_params);
-                const await_reserved = in_async_fn or
+                const await_reserved = self.inAsyncFunction() or
                     self.is_module or
                     (self.in_static_block and !self.in_function);
-                if (!self.in_ts_ambient and await_reserved) {
+                if (!self.is_ts and await_reserved) {
                     try self.emitDiagnostic(self.currentSpan(), "'await' cannot be used as binding name in this context", .{});
                     return error.ParseError;
                 }
@@ -8242,11 +8228,8 @@ pub const Parser = struct {
                         try self.emitDiagnostic(self.currentSpan(), "'yield' cannot be used as a binding name in this context", .{});
                         return error.ParseError;
                     }
-                    if (std.mem.eql(u8, resolved, "await") and
-                        !self.in_ts_ambient)
-                    {
-                        const in_async_fn2 = self.in_async and (self.in_function or self.in_fn_params);
-                        const await_res2 = in_async_fn2 or
+                    if (!self.is_ts and std.mem.eql(u8, resolved, "await")) {
+                        const await_res2 = self.inAsyncFunction() or
                             self.is_module or
                             (self.in_static_block and !self.in_function);
                         if (await_res2) {
@@ -8405,8 +8388,7 @@ pub const Parser = struct {
                             try self.emitDiagnostic(self.currentSpan(), "'yield' is not allowed as a binding name in generator", .{});
                         }
                         if (key_tag == .kw_await) {
-                            const in_async_fn3 = self.in_async and (self.in_function or self.in_fn_params);
-                            if (!self.in_ts_ambient and (in_async_fn3 or self.is_module or (self.in_static_block and !self.in_function))) {
+                            if (!self.is_ts and (self.inAsyncFunction() or self.is_module or (self.in_static_block and !self.in_function))) {
                                 try self.emitDiagnostic(self.currentSpan(), "'await' is not allowed as a binding name in async/module", .{});
                                 return error.ParseError;
                             }
@@ -8622,10 +8604,46 @@ pub const Parser = struct {
 
     pub fn enclosingNameAwaitReserved(self: *const Parser) bool {
         // Modules are handled in parseDeclarationName, which reserves await
-        // for every kind of name there. TypeScript permits top-level await
-        // expressions in scripts without reserving await as a binding name.
-        return (self.in_static_block and !self.in_function) or
-            (self.in_async and (!self.is_ts or self.in_function));
+        // for every kind of name there.
+        return !self.is_ts and ((self.in_static_block and !self.in_function) or self.in_async);
+    }
+
+    /// True inside the body or parameter list of an async function.
+    pub fn inAsyncFunction(self: *const Parser) bool {
+        return self.in_async and (self.in_function or self.in_fn_params);
+    }
+
+    /// TypeScript only: whether `await` is always an operator here. Elsewhere it
+    /// is an identifier unless an operand follows it. TypeScript never reserves
+    /// it as a declared name.
+    pub fn tsAwaitContext(self: *const Parser) bool {
+        if (self.in_static_block and !self.in_function and !self.in_fn_params) return true;
+        return self.in_async and (self.in_function or self.in_fn_params or self.is_module);
+    }
+
+    /// Whether the parenthesized list starting at the current token names
+    /// `await` and is followed by `=>`, or by `:` when `or_colon` is set (a
+    /// return type). The scan is bounded so that nested parentheses stay linear.
+    pub fn looksLikeAwaitArrowParams(self: *Parser, or_colon: bool) bool {
+        var depth: u32 = 0;
+        var saw_await = false;
+        var i: u32 = 0;
+        while (i < 256) : (i += 1) {
+            switch (self.peekAt(i)) {
+                .kw_await => saw_await = true,
+                .l_paren => depth += 1,
+                .r_paren => {
+                    if (depth == 0) {
+                        const next = self.peekAt(i + 1);
+                        return saw_await and (next == .arrow or (or_colon and next == .colon));
+                    }
+                    depth -= 1;
+                },
+                .eof => return false,
+                else => {},
+            }
+        }
+        return false;
     }
 
     const DeclarationNameKind = enum { function_declaration, function_expression, class };
@@ -8668,7 +8686,7 @@ pub const Parser = struct {
             => {},
             // A strict class name gets the more specific diagnostic below.
             .kw_yield => if (yield_reserved and !(strict_name and kind == .class)) return .none,
-            .kw_await => if (await_reserved or self.is_module) return .none,
+            .kw_await => if (!self.is_ts and (await_reserved or self.is_module)) return .none,
             else => if (!name_tag.isTsContextualKeyword()) return .none,
         }
 
@@ -9703,27 +9721,6 @@ pub const Parser = struct {
         return false;
     }
 };
-
-/// Check whether the source file has a top-level ES module export (e.g., `export {}`)
-/// which makes it a true ES module, as opposed to a file with only namespace aliases.
-/// Used to distinguish `import await = ...` (TS1262) in real modules vs non-modules.
-fn hasEsModuleExport(source: []const u8) bool {
-    var i: usize = 0;
-    while (i < source.len) {
-        // Skip to start of line
-        if (i == 0 or source[i - 1] == '\n') {
-            // Skip whitespace at line start
-            while (i < source.len and (source[i] == ' ' or source[i] == '\t')) i += 1;
-            if (i + 6 < source.len and std.mem.eql(u8, source[i..][0..6], "export")) {
-                const next = source[i + 6];
-                if (next == ' ' or next == '\t' or next == '{' or next == '*' or next == '\n') return true;
-            }
-        }
-        while (i < source.len and source[i] != '\n') i += 1;
-        if (i < source.len) i += 1;
-    }
-    return false;
-}
 
 // ────────────────────────────────────────────────────────────────
 // Tests
