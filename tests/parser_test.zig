@@ -3061,3 +3061,59 @@ test "issue #155 JavaScript modules still reserve await" {
         "const g = () => await;", "x = { await };", "await: x;",
     }) |source| try expectAwaitParse(source, .js, true, false);
 }
+
+fn expectAwaitExprCount(source: []const u8, is_module: bool, expected: usize) !void {
+    var lexer = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+    defer lexer.deinit(testing.allocator);
+    var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, source, lexer.tokens.slice(), .{
+        .language = .ts,
+        .is_module = is_module,
+    }));
+    defer tree.deinit(testing.allocator);
+    errdefer std.debug.print("await count (module={}): {s}\n", .{ is_module, source });
+    for (tree.errors) |d| try testing.expect(d.severity != .@"error");
+    var count: usize = 0;
+    for (0..tree.nodes.len) |i| {
+        if (tree.nodeTag(@enumFromInt(i)) == .await_expr) count += 1;
+    }
+    try testing.expectEqual(expected, count);
+}
+
+test "issue #155 namespace bodies take the await context of the enclosing function" {
+    for ([_]bool{ false, true }) |is_module| {
+        for ([_][]const u8{
+            "namespace N { export const await = 1; export const y = await(1) }",
+            "namespace N { await; }",                  "namespace N { await => 1 }",
+            "module M { await(1) }",                   "namespace A.B { await(1) }",
+            "declare module \"m\" { const y = await(1) }", "global { await(1) }",
+            "declare global { await(1) }",
+        }) |source| try expectAwaitExprCount(source, is_module, 0);
+        try expectAwaitExprCount("async function f() { namespace N { await(1) } }", is_module, 1);
+        try expectAwaitParse("async function f() { namespace N { await; } }", .ts, is_module, false);
+    }
+}
+
+// The reference reads two divisions. The lexer has already made a regex, which
+// is kept as the operand so the file still parses.
+test "issue #155 a slash after await outside an await context is not an error" {
+    for ([_][]const u8{
+        "x = await /a/g", "await /re/g", "function f() { await /a/g }",
+    }) |source| try expectAwaitParse(source, .ts, false, true);
+}
+
+test "issue #155 await as an arrow parameter name" {
+    for ([_]bool{ false, true }) |is_module| {
+        try expectAwaitParse("async (a = (a, await) => 1) => 1", .ts, is_module, true);
+        try expectAwaitParse("class C { static { (x, await) => 1; } }", .ts, is_module, true);
+        for ([_][]const u8{
+            "async (a = (await) => 1) => 1",
+            "async (a = (await, b) => 1) => 1",
+            "class C { static { await => 1; } }",
+            "class C { static { (await) => 1; } }",
+            "async function f() { async (await) => 1 }",
+            "async function f() { async (await: number) => 1 }",
+            "async function f() { async await => 1 }",
+            "class C { static { async (await) => 1 } }",
+        }) |source| try expectAwaitParse(source, .ts, is_module, false);
+    }
+}

@@ -26,10 +26,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **TypeScript accepts `await` as a name (#155).** As typescript-estree does,
   TypeScript files accept `await` for variables, parameters, function, class and
   namespace names, import and export bindings, including in modules and async
-  functions. In a non-async function or a class field initializer it is also an
-  identifier in expressions (`await;`, `await.x`, `await(1)`) unless a word or
-  literal follows on the same line. At a module's top level and in async
-  functions it stays an operator. JavaScript is unchanged.
+  functions. At the top level of a script file, in a non-async function, in a
+  class field initializer and in a namespace body outside async functions it is
+  also an identifier in expressions (`await;`, `await.x`, `await(1)`) unless a
+  word or literal follows on the same line. At a module's top level and in async
+  functions it stays an operator, and in a class static block it remains an
+  error. JavaScript is unchanged.
 - **`[...a,]` and `{...a,}` have one list entry.** A comma after a last spread
   no longer adds a `.none` entry to `array_literal` and `object_literal`, so
   `.none` in an array means a hole. Used as a pattern, both still report that

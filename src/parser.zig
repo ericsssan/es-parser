@@ -2470,8 +2470,11 @@ pub const Parser = struct {
                     const prev_ts_ns = self.in_ts_namespace;
                     self.is_module = true;
                     self.in_block = false;
+                    const prev_in_async = self.in_async;
+                    self.in_async = self.inAsyncFunction();
                     self.in_ts_namespace = true;
                     const body = try self.parseBlockStatement();
+                    self.in_async = prev_in_async;
                     self.is_module = prev_is_module;
                     self.in_block = prev_in_block;
                     self.in_ts_namespace = prev_ts_ns;
@@ -2562,8 +2565,11 @@ pub const Parser = struct {
                         self.is_module = true;
                         self.in_block = false;
                         self.in_ts_ambient = true;
+                        const prev_in_async = self.in_async;
+                        self.in_async = self.inAsyncFunction();
                         self.in_ts_namespace = true;
                         const body = try self.parseBlockStatement();
+                        self.in_async = prev_in_async;
                         self.is_module = prev_is_module;
                         self.in_block = prev_in_block;
                         self.in_ts_ambient = prev_ambient;
@@ -8608,16 +8614,22 @@ pub const Parser = struct {
         return !self.is_ts and ((self.in_static_block and !self.in_function) or self.in_async);
     }
 
-    /// True inside the body or parameter list of an async function.
+    /// True inside the body or parameter list of an async function, including
+    /// a TypeScript namespace body nested in one.
     pub fn inAsyncFunction(self: *const Parser) bool {
-        return self.in_async and (self.in_function or self.in_fn_params);
+        return self.in_async and (self.in_function or self.in_fn_params or self.in_ts_namespace);
+    }
+
+    /// Directly in a class static block, outside any function nested in it.
+    pub fn inStaticBlockScope(self: *const Parser) bool {
+        return self.in_static_block and !self.in_function and !self.in_fn_params;
     }
 
     /// TypeScript only: whether `await` is always an operator here. Elsewhere it
     /// is an identifier unless an operand follows it. TypeScript never reserves
     /// it as a declared name.
     pub fn tsAwaitContext(self: *const Parser) bool {
-        if (self.in_static_block and !self.in_function and !self.in_fn_params) return true;
+        if (self.inStaticBlockScope()) return true;
         return self.in_async and (self.in_function or self.in_fn_params or self.is_module);
     }
 

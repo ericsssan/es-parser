@@ -588,8 +588,8 @@ fn parseAwaitExpression(p: *Parser) Error!NodeIndex {
     try p.enterRecursion();
     defer p.leaveRecursion();
     if (p.is_ts) {
-        if (p.peekAt(1) == .arrow and !p.inAsyncFunction()) return parseIdentifierOrArrow(p);
-        const static_block = p.in_static_block and !p.in_function and !p.in_fn_params;
+        const static_block = p.inStaticBlockScope();
+        if (p.peekAt(1) == .arrow and !static_block and !p.inAsyncFunction()) return parseIdentifierOrArrow(p);
         // Outside an await context TypeScript reads `await <operand>` as an
         // AwaitExpression only when the operand is a word or literal on the
         // same line (and reports the context as a type error). Otherwise
@@ -599,7 +599,9 @@ fn parseAwaitExpression(p: *Parser) Error!NodeIndex {
             const operand_follows = !p.newlines_ptr[p.tok_i + 1] and
                 (nxt == .identifier or nxt == .escaped_keyword or nxt.isKeyword() or
                 nxt == .number_literal or nxt == .bigint_literal or nxt == .string_literal);
-            if (!operand_follows) {
+            // The lexer reads a `/` after `await` as the start of a regex, so
+            // there is no division to fall back to: keep it as the operand.
+            if (!operand_follows and (static_block or nxt != .regex_literal)) {
                 if (static_block) {
                     try p.emitError("'await' is not allowed as an identifier in static initialization block");
                     return error.ParseError;
@@ -2247,6 +2249,18 @@ fn containsAwaitIdentifier(p: *Parser, node: NodeIndex) Error!bool {
             .arrow_fn => {
                 const ad = w.extraStruct(ast.ArrowData, data.lhs.toInt()) orelse continue;
                 if (ad.params_start < ad.params_end and ad.params_end <= p.extra_data.items.len) {
+                    // TypeScript only rejects a first parameter named
+                    // `await`: `(a, await) =>` and `(a = await) =>` pass.
+                    if (p.is_ts) {
+                        const first = NodeIndex.fromInt(p.extra_data.items[ad.params_start]);
+                        if (first == .none) continue;
+                        switch (p.node_tags_ptr[first.toInt()]) {
+                            .identifier => try w.push(first),
+                            .assignment_pattern, .assign => try w.push(p.node_data_ptr[first.toInt()].lhs),
+                            else => {},
+                        }
+                        continue;
+                    }
                     for (p.extra_data.items[ad.params_start..ad.params_end]) |raw| {
                         try w.push(NodeIndex.fromInt(raw));
                     }
@@ -3086,7 +3100,7 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
     if (next_tag == .identifier or next_tag == .kw_of or next_tag == .kw_let or
         next_tag == .kw_get or next_tag == .kw_set or next_tag == .kw_from or
         next_tag == .kw_as or next_tag == .kw_static or
-        (p.is_ts and next_tag == .kw_await)) {
+        (p.is_ts and next_tag == .kw_await and !p.inAsyncFunction() and !p.inStaticBlockScope())) {
         const ident_tok = p.advance();
         if (p.peek() == .arrow and !p.isOnNewLine() and p.allow_arrow) {
             return parseArrowFunctionBody(p, ident_tok, true);
@@ -3215,6 +3229,18 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
     // TypeScript reads `async ()` and `async (...` before a `:` as nothing but
     // an arrow's head.
     const arrow_only = p.is_ts and (p.peek() == .r_paren or p.peek() == .ellipsis);
+
+    // A first parameter named `await` reads as an operator with no operand
+    // inside an async function or a static block.
+    if (p.is_ts and p.peek() == .kw_await and (p.inAsyncFunction() or p.inStaticBlockScope())) {
+        switch (p.peekAt(1)) {
+            .r_paren, .comma, .colon, .question, .equal => {
+                try p.emitError("Expression expected");
+                return error.ParseError;
+            },
+            else => {},
+        }
+    }
 
     // TS: typed parameters can only be parsed as formal parameters.  Anything
     // that is not an arrow after all is read again below, as a call.
@@ -3719,7 +3745,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
 
     // TS arrow function fast path: if `(identifier :` or `(this :` or `(...` or `({` or `([`
     // followed by `:`, parse as typed arrow parameters.
-    if (p.is_ts and (looksLikeTsArrowParams(p) or
+    if (p.is_ts and !(p.peek() == .kw_await and p.inStaticBlockScope()) and (looksLikeTsArrowParams(p) or
         (!p.inAsyncFunction() and p.looksLikeAwaitArrowParams(
             // `(await): T => x`. At a module's top level a bare `(await)` is
             // nothing but parameters.
