@@ -23,6 +23,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **References find declarations that follow them (#168).** A reference in a
+  scope that declares the name later, as in `let x; { x; let x; }`, no longer
+  resolves to the outer binding. Parameters and return types still cannot see
+  what the function body declares.
+- **More TypeScript names are declared or referenced (#168).** `infer R`
+  declares a type, visible in the `extends` clause and the true branch of its
+  conditional type, and a conditional type with `infer` now adds a block scope;
+  `x` in `x is T` and `asserts x` reads the parameter; and a class expression's
+  superclass has its AST node.
 - **Type and value names resolve in their own namespaces (#150).** A type
   reference no longer resolves to a same-named parameter or variable, and a
   value reference no longer resolves to a type alias, interface or type

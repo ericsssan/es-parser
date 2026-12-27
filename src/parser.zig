@@ -1377,6 +1377,17 @@ pub const Parser = struct {
         self.ev_ptr[event_idx].node = @intFromEnum(node);
     }
 
+    pub fn markInferScope(self: *Parser, event_idx: u32) void {
+        if (!self.emit_scope_events) return;
+        self.ev_ptr[event_idx]._pad |= scope_events_mod.scope_pad.infer_scope;
+    }
+
+    /// Drop a scope that turned out to declare nothing. It gets no scope_close.
+    pub fn elideScope(self: *Parser, event_idx: u32) void {
+        if (!self.emit_scope_events) return;
+        self.ev_ptr[event_idx].aux = @intFromEnum(ScopeKindU8.elided);
+    }
+
     pub fn emitScopeClose(self: *Parser, node: NodeIndex) callconv(hot_inline) !void {
         if (!self.emit_scope_events) return;
         try self.evPush(.{
@@ -1384,6 +1395,35 @@ pub const Parser = struct {
             .aux = 0,
             .node = @intFromEnum(node),
         });
+    }
+
+    /// Declare the name of an `infer` type.
+    pub fn emitInferDeclare(self: *Parser, node: NodeIndex) !void {
+        if (!self.emit_scope_events) return;
+        try self.evPush(.{
+            .kind = .declare,
+            .aux = @intFromEnum(BindingKindU8.type_param),
+            ._pad = scope_events_mod.declare_pad.infer,
+            .node = @intFromEnum(node),
+        });
+    }
+
+    /// Flag the type parameters declared since `mark` as a member signature's,
+    /// which sit in the scope around the signature.
+    pub fn markSignatureTypeParams(self: *Parser, mark: u32) void {
+        if (!self.emit_scope_events) return;
+        for (self.ev_ptr[mark..self.ev_len]) |*ev| {
+            if (ev.kind == .declare and ev.aux == @intFromEnum(BindingKindU8.type_param)) {
+                ev._pad = scope_events_mod.declare_pad.signature;
+            }
+        }
+    }
+
+    /// Mark the start of a function body: what it declares is not visible to
+    /// references in the parameters or the return type.
+    pub fn emitBodyStart(self: *Parser) !void {
+        if (!self.emit_scope_events) return;
+        try self.evPush(.{ .kind = .nop, .aux = scope_events_mod.body_start_aux, .node = 0 });
     }
 
     pub fn emitDeclare(self: *Parser, kind: BindingKindU8, node: NodeIndex) callconv(hot_inline) !void {
@@ -5137,6 +5177,7 @@ pub const Parser = struct {
         const prev_fp_body = self.in_fn_params;
         self.in_fn_params = false; // body is outside params — clear for nested await/yield
         defer self.in_fn_params = prev_fp_body;
+        try self.emitBodyStart();
         const body = try self.parseBlockStatement();
         try self.emitScopeClose(.none); // close function scope
 
@@ -5951,6 +5992,7 @@ pub const Parser = struct {
                     return no_body_node;
                 }
 
+                try self.emitBodyStart();
                 const body = try self.parseBlockStatement();
                 try self.emitScopeClose(.none);
 
@@ -6387,6 +6429,7 @@ pub const Parser = struct {
                 }
             }
 
+                try self.emitBodyStart();
                 const body = try self.parseBlockStatement();
             try self.emitScopeClose(.none); // close method scope
 
