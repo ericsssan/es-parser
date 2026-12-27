@@ -51,6 +51,10 @@ pub const ReferenceKind = enum {
     /// like a normal read (so unused-vars stops complaining about
     /// type-only imports), but rules can filter on `isTypeReference` to
     /// distinguish from runtime value uses.
+    ///
+    /// The name resolves among types, so a same-named parameter or variable is
+    /// skipped. The exceptions are the operand of a `typeof` query, which is a
+    /// value, and `export type { x }`, which falls back to a value.
     type_read,
 
     /// Returns true when this reference reads from the symbol.

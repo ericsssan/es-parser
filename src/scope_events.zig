@@ -22,7 +22,7 @@ pub const EventKind = enum(u8) {
     scope_open,   // aux = ScopeKind
     scope_close,  // aux unused
     declare,      // aux = BindingKind; _pad = 1 for `import type * as x`
-    reference,    // aux = ReferenceKind
+    reference,    // aux = ReferenceKind; _pad = ref_pad bits
     /// A JSX element or fragment that calls the classic-runtime factory.
     /// aux: 0 = `Ast.jsx_factory_name`, 1 = `Ast.jsx_fragment_name`.
     /// node: not a node. Bit `n` is set when the function `n` scopes above the
@@ -104,6 +104,16 @@ pub const EventKind = enum(u8) {
     /// reference events of names that turned out to be arrow function
     /// parameters, and declare events of what turned out not to be parameters.
     nop,
+};
+
+/// `_pad` bits of a `reference` event that change which namespace it resolves
+/// in. Without them a `type_read` names a type and every other kind a value.
+pub const ref_pad = struct {
+    /// The name in a `typeof x` type query, which is a value.
+    pub const value_space: u16 = 1;
+    /// A name that may be either, as in `export { x }`. On a `type_read` the
+    /// type is preferred and the value is the fallback.
+    pub const either_space: u16 = 2;
 };
 
 pub const Event = packed struct(u64) {

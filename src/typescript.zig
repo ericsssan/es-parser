@@ -11,6 +11,7 @@
 // ─────────────────────────────────────────────────────────────────────
 
 const std = @import("std");
+const scope_events = @import("scope_events.zig");
 const ast = @import("ast.zig");
 const Node = ast.Node;
 const NodeIndex = ast.NodeIndex;
@@ -320,7 +321,7 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
     const tag = p.peek();
     return switch (tag) {
         // ── Named type reference (identifier) ────────────────────
-        .identifier => try parseTypeReference(p),
+        .identifier => try parseTypeReference(p, .type),
 
         // ── Keyword/literal types that map directly to ts_type_reference ─
         .kw_void, .kw_null, .kw_this,
@@ -387,7 +388,7 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
             if (p.peek() == .kw_new and p.peekAt(1) == .dot and !p.new_target_allowed) {
                 try p.emitError("'new.target' is only valid inside functions or class members");
             }
-            const operand = try parseTypeReference(p);
+            const operand = try parseTypeReference(p, .value);
             return p.addNode(.{
                 .tag = .ts_typeof_type,
                 .main_token = tok,
@@ -692,7 +693,8 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
 
 /// Parse a named type reference, possibly with dot-separated qualifiers
 /// and type arguments: `Foo`, `Foo.Bar`, `Foo<T, U>`, `Foo.Bar<T>`.
-fn parseTypeReference(p: *Parser) Error!NodeIndex {
+/// `space` is `.value` for the operand of a `typeof` query.
+fn parseTypeReference(p: *Parser, space: enum { type, value }) Error!NodeIndex {
     const name_tok = p.advance(); // consume identifier
 
     // TS1213: access-modifier keywords are strict-reserved — illegal as type names in strict mode.
@@ -710,10 +712,10 @@ fn parseTypeReference(p: *Parser) Error!NodeIndex {
         .main_token = name_tok,
         .data = .{ .lhs = .none, .rhs = .none },
     });
-    // Emit a `read` reference so the type name resolves to its declaration —
-    // but only for non-keyword type references. Built-in TS keyword types
-    // (`string`, `bigint`, `void`, etc.) become TS*Keyword nodes in ESTree,
-    // not Identifier references, so they shouldn't appear in scope.through.
+    // Emit a `type_read` reference so the name resolves to its declaration.
+    // Built-in TS keyword types (`string`, `bigint`, `void`, etc.) become
+    // TS*Keyword nodes in ESTree, not Identifier references, so they shouldn't
+    // appear in scope.through. After `typeof` the same words name variables.
     const name_text = p.tokenText(name_tok);
     const is_ts_kw_type =
         std.mem.eql(u8, name_text, "any") or
@@ -729,7 +731,16 @@ fn parseTypeReference(p: *Parser) Error!NodeIndex {
         std.mem.eql(u8, name_text, "undefined") or
         std.mem.eql(u8, name_text, "unknown") or
         std.mem.eql(u8, name_text, "void");
-    if (!is_ts_kw_type) try p.emitReference(.type_read, name_node);
+    switch (space) {
+        .type => if (!is_ts_kw_type) try p.emitReference(.type_read, name_node),
+        // `this`, `null` and `void` are reserved, so they name no variable.
+        .value => if (!std.mem.eql(u8, name_text, "this") and
+            !std.mem.eql(u8, name_text, "null") and !std.mem.eql(u8, name_text, "void"))
+        {
+            try p.emitReference(.type_read, name_node);
+            p.setReferencePad(name_node, scope_events.ref_pad.value_space);
+        },
+    }
 
     // Qualified names: `Foo.Bar.Baz` or `Foo?.Bar` (optional chain, TS error but parseable)
     while (p.peek() == .dot or p.peek() == .question_dot) {

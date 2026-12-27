@@ -23,6 +23,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Type and value names resolve in their own namespaces (#150).** A type
+  reference no longer resolves to a same-named parameter or variable, and a
+  value reference no longer resolves to a type alias, interface or type
+  parameter. Classes, enums, namespaces and imports are both. The operand of a
+  `typeof` query resolves to a value, including one named like a keyword type
+  (`typeof object`), and `export { x }`, `export default x` and `export = x`
+  take either. The superclass of a TypeScript class expression is now parsed as
+  an expression, as in a class declaration: it is a `read` reference rather than
+  a `type_read`, and type syntax such as `extends A[]` is an error.
+
 - **The JSX factory reference reaches every kind of binding (#77).** `const h`,
   `function h` and parameters now get it, as imports do, and so does the
   `@jsxFrag` / `jsx_fragment_name` binding. The name is resolved from the scope
@@ -90,12 +100,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   symbol and reference ids can differ: an arrow's scope now comes before the
   scopes inside its parameters, and computed class methods add a scope.
   References in an arrow's parameter annotations and return type belong to the
-  arrow's scope. A type there with the name of a parameter, as in
-  `type a = 1; (a: number): a => ...`, therefore resolves to the parameter, as
-  it already did in functions and methods (#150). Duplicate parameters of a
-  computed class method are an error. With `diagnose_redeclare`, so is a `let`,
-  `const` or `class` in the body that repeats a parameter which had no binding
-  before, or one of a computed class method.
+  arrow's scope. Duplicate parameters of a computed class method are an error.
+  With `diagnose_redeclare`, so is a `let`, `const` or `class` in the body that
+  repeats a parameter which had no binding before, or one of a computed class
+  method.
 - **Rejected TypeScript readings leave no scopes or names behind (#144, #147).**
   In `(a = n < (b, c)) => a`, the parser first reads `<(b, c)` as type
   arguments. When it went back, the scope of that reading stayed open: `b` and

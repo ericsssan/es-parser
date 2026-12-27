@@ -5260,14 +5260,8 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
         had_extends = true;
         if (p.is_ts) {
             const ts_mod = @import("typescript.zig");
-            // Use expression parsing for tokens that are expressions but not types
-            if (p.peek() == .l_paren or p.peek() == .kw_class or
-                p.peek() == .kw_function or p.peek() == .kw_new)
-            {
-                _ = try p.parseAssignmentExpression();
-            } else {
-                _ = try ts_mod.parseType(p);
-            }
+            // The superclass is a value, as in a class declaration.
+            _ = try p.parseAssignmentExpression();
             // Handle mixin call after type: extends Base<T>()
             if (p.peek() == .l_paren) {
                 _ = p.advance();
