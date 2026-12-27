@@ -7212,9 +7212,10 @@ pub const Parser = struct {
         });
 
 
+        const declare_ev = self.ev_len;
         try self.emitDeclare(.import_binding, local_node);
         // Declared as a value binding, but erased: mark it for the JSX factory lookup.
-        if (is_type_import and self.emit_scope_events) self.ev_ptr[self.ev_len - 1]._pad = 1;
+        if (is_type_import and self.ev_len > declare_ev) self.ev_ptr[declare_ev]._pad = 1;
         return self.addNode(.{
             .tag = .import_namespace_specifier,
             .main_token = star_tok,
