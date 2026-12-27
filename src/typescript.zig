@@ -40,8 +40,7 @@ fn predicateParam(p: *Parser, tok: TokenIndex) Error!NodeIndex {
 
 fn referencePredicateParam(p: *Parser, node: NodeIndex) Error!void {
     if (std.mem.eql(u8, p.tokenText(p.node_main_token_ptr[node.toInt()]), "this")) return;
-    try p.emitReference(.type_read, node);
-    p.setReferencePad(node, scope_events.ref_pad.value_space);
+    try p.emitReference(.read, node);
 }
 
 /// Parse a full TypeScript type, including conditional types.

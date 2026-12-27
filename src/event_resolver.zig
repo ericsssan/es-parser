@@ -179,6 +179,8 @@ fn nearerBinding(symbols: *const SymbolTable, a: ?SymbolId, b: ?SymbolId, tie: e
     return if ((x.toInt() > y.toInt()) == (tie == .latest)) x else y;
 }
 
+const SignatureParams = std.AutoHashMapUnmanaged(SymbolId, void);
+
 /// What the resolver needs to know about a scope beyond the `ScopeTree`.
 const ScopeInfo = struct {
     /// The reference and symbol counts where a function body begins; 0 for a
@@ -190,39 +192,45 @@ const ScopeInfo = struct {
 };
 
 /// Find the nearest binding of a namespace key among all the declarations of
-/// the scopes around a reference, including those that follow it.
-fn lexicalBinding(hoist_map: anytype, scopes: *const ScopeTree, infos: []const ScopeInfo, ref_id: ReferenceId, ref_scope: ScopeId, key: u64) ?SymbolId {
+/// the scopes around a reference, including those that follow it. A signature's
+/// type parameter sits in the scope around it, so it is found only when nothing
+/// else declares the name.
+fn lexicalBinding(hoist_map: anytype, scopes: *const ScopeTree, infos: []const ScopeInfo, signature_params: *const SignatureParams, ref_id: ReferenceId, ref_scope: ScopeId, key: u64) ?SymbolId {
     const scope_count: u32 = @intCast(scopes.len());
     var sid = ref_scope;
+    var signature: ?SymbolId = null;
     while (sid.toInt() < scope_count) {
         const hk = key ^ (@as(u64, sid.toInt()) *% 0x9e3779b97f4a7c15);
         if (hoist_map.get(hk)) |sym_id| {
             // Parameters and the return type cannot see what the body declares.
             const info = infos[sid.toInt()];
-            if (ref_id.toInt() >= info.body_ref or sym_id.toInt() < info.body_sym) return sym_id;
+            if (ref_id.toInt() >= info.body_ref or sym_id.toInt() < info.body_sym) {
+                if (!signature_params.contains(sym_id)) return sym_id;
+                signature = signature orelse sym_id;
+            }
         }
         const p = scopes.parent(sid);
         if (!p.isValid() or p.toInt() == sid.toInt()) break;
         sid = p;
     }
-    return null;
+    return signature;
 }
 
 /// `lexicalBinding` in the namespaces a reference looks in.
-fn declaredBinding(hoist_map: anytype, scopes: *const ScopeTree, symbols: *const SymbolTable, infos: []const ScopeInfo, ref_id: ReferenceId, ref_scope: ScopeId, name_hash: u64, space: RefSpace) ?SymbolId {
+fn declaredBinding(hoist_map: anytype, scopes: *const ScopeTree, symbols: *const SymbolTable, infos: []const ScopeInfo, signature_params: *const SignatureParams, ref_id: ReferenceId, ref_scope: ScopeId, name_hash: u64, space: RefSpace) ?SymbolId {
     const value_key = name_hash;
     const type_key = name_hash ^ type_space_salt;
     return switch (space) {
-        .value => lexicalBinding(hoist_map, scopes, infos, ref_id, ref_scope, value_key),
-        .type => lexicalBinding(hoist_map, scopes, infos, ref_id, ref_scope, type_key),
+        .value => lexicalBinding(hoist_map, scopes, infos, signature_params, ref_id, ref_scope, value_key),
+        .type => lexicalBinding(hoist_map, scopes, infos, signature_params, ref_id, ref_scope, type_key),
         .either => nearerBinding(
             symbols,
-            lexicalBinding(hoist_map, scopes, infos, ref_id, ref_scope, value_key),
-            lexicalBinding(hoist_map, scopes, infos, ref_id, ref_scope, type_key),
+            lexicalBinding(hoist_map, scopes, infos, signature_params, ref_id, ref_scope, value_key),
+            lexicalBinding(hoist_map, scopes, infos, signature_params, ref_id, ref_scope, type_key),
             .first,
         ),
-        .type_first => lexicalBinding(hoist_map, scopes, infos, ref_id, ref_scope, type_key) orelse
-            lexicalBinding(hoist_map, scopes, infos, ref_id, ref_scope, value_key),
+        .type_first => lexicalBinding(hoist_map, scopes, infos, signature_params, ref_id, ref_scope, type_key) orelse
+            lexicalBinding(hoist_map, scopes, infos, signature_params, ref_id, ref_scope, value_key),
     };
 }
 
@@ -356,7 +364,7 @@ fn resolveFullImpl(
     try shadowed.ensureTotalCapacity(sa, @intCast(est_syms));
     var any_shadowed = false;
     // Type parameters of member signatures, which sit in the scope around them.
-    var signature_params: std.AutoHashMapUnmanaged(SymbolId, void) = .empty;
+    var signature_params: SignatureParams = .empty;
     // `import type * as x` symbols, which are declared as value imports.
     var erased_imports: std.ArrayList(SymbolId) = .empty;
 
@@ -990,7 +998,7 @@ fn resolveFullImpl(
         for (unresolved_refs.items) |ur| {
             const ref_scope = references.getScope(ur.ref_id);
             if (!ref_scope.isValid()) continue;
-            const found = declaredBinding(&hoist_map, &scopes, &symbols, scope_infos.items, ur.ref_id, ref_scope, ur.name_hash, ur.space);
+            const found = declaredBinding(&hoist_map, &scopes, &symbols, scope_infos.items, &signature_params, ur.ref_id, ref_scope, ur.name_hash, ur.space);
             if (found) |sym_id| references.resolve(ur.ref_id, sym_id);
         }
     }
@@ -1007,7 +1015,7 @@ fn resolveFullImpl(
             if (current == .none or !shadowed.items[current.toInt()]) continue;
             const name_hash = std.hash.Wyhash.hash(0, try nameValue(ast, escaped, @fromBackingInt(@intCast(e.node)), &transient_names, sa));
             const space = RefSpace.of(@fromBackingInt(@intCast(e.aux)), e._pad);
-            const found = declaredBinding(&hoist_map, &scopes, &symbols, scope_infos.items, ref_id, references.getScope(ref_id), name_hash, space) orelse continue;
+            const found = declaredBinding(&hoist_map, &scopes, &symbols, scope_infos.items, &signature_params, ref_id, references.getScope(ref_id), name_hash, space) orelse continue;
             // A `typeof` in a parameter's annotation stays with the binding
             // around the function (#53).
             if (e._pad & ref_pad.value_space != 0 and symbols.getBindingKind(found) == .parameter) continue;

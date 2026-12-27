@@ -2933,6 +2933,9 @@ test "a type predicate reads the parameter it names (#168)" {
         try testing.expectEqual(@as(u32, 0), r.symbols.getRefRange(outer).len());
         try testing.expectEqual(@as(u32, 1), r.symbols.getRefRange(param).len());
         try testing.expect(r.symbols.getFlags(param).is_read);
+        // A value reference, so that no consumer looks the name up as a type.
+        const ref = r.ref_by_sym[r.symbols.getRefRange(param).start];
+        try testing.expectEqual(.read, r.references.getKind(ref));
     }
 }
 
@@ -2945,6 +2948,13 @@ test "signature type parameters do not capture earlier references (#168)" {
     for (cases) |src| try expectFirstUseTo(src, "T", "type T = 1");
     // A declaration of the scope is still found past a signature's parameter.
     try expectFirstUseTo("type T = 1; { let a: T; interface I { m<T>(): void } type T = 2; }", "T", "type T = 2");
+    // Nor do they hide one declared further on and further out.
+    const later = [_]struct { []const u8, []const u8 }{
+        .{ "function f() { interface A { m(x: T): void } interface I { m<T>(): void } } type T = 1;", "type T = 1" },
+        .{ "{ interface A { m(x: T): void } interface I { m<T>(): void } } type T = 1;", "type T = 1" },
+        .{ "function f() { interface A { m(x: T): void } interface I { m<T>(): void } } enum T { a }", "enum T" },
+    };
+    for (later) |c| try expectFirstUseTo(c[0], "T", c[1]);
     // A constraint may name a later type parameter of the same signature.
     try expectFirstUseTo("interface I { m<S extends U, U>(): void }", "U", ", U");
 }
