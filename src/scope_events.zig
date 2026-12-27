@@ -106,6 +106,30 @@ pub const EventKind = enum(u8) {
     nop,
 };
 
+/// `aux` of the `nop` that marks where the body of the function whose scope is
+/// open begins. A cancelled event keeps a binding or reference kind in `aux`,
+/// which is never this.
+pub const body_start_aux: u8 = 0xff;
+
+/// `_pad` bits of a `scope_open` event.
+pub const scope_pad = struct {
+    pub const strict: u16 = 1;
+    /// The scope of a conditional type that declares `infer` types.
+    pub const infer_scope: u16 = 2;
+};
+
+/// `_pad` values of a `declare` event.
+pub const declare_pad = struct {
+    /// `import type * as x`, which is declared as a value import.
+    pub const erased_import: u16 = 1;
+    /// `infer R`, which belongs to the enclosing conditional type.
+    pub const infer: u16 = 2;
+    /// A type parameter of a member signature. It is declared in the scope
+    /// around the signature, so a reference already resolved further out does
+    /// not move to it.
+    pub const signature: u16 = 3;
+};
+
 /// `_pad` bits of a `reference` event that change which namespace it resolves
 /// in. Without them a `type_read` names a type and every other kind a value.
 pub const ref_pad = struct {

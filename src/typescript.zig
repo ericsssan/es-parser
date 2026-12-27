@@ -26,6 +26,24 @@ const TokenTag = @import("token.zig").Tag;
 // 1. parseType — Main type parsing entry point
 // =====================================================================
 
+/// The parameter named by a type predicate, which refers to it as a value.
+/// `asserts this` names no parameter.
+fn predicateParam(p: *Parser, tok: TokenIndex) Error!NodeIndex {
+    const node = try p.addNode(.{
+        .tag = .identifier,
+        .main_token = tok,
+        .data = .{ .lhs = .none, .rhs = .none },
+    });
+    try referencePredicateParam(p, node);
+    return node;
+}
+
+fn referencePredicateParam(p: *Parser, node: NodeIndex) Error!void {
+    if (std.mem.eql(u8, p.tokenText(p.node_main_token_ptr[node.toInt()]), "this")) return;
+    try p.emitReference(.type_read, node);
+    p.setReferencePad(node, scope_events.ref_pad.value_space);
+}
+
 /// Parse a full TypeScript type, including conditional types.
 ///
 /// Grammar: `NonConditionalType [extends Type ? Type : Type]`
@@ -49,11 +67,7 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
                     _ = p.advance(); // eat 'is'
                     type_node = try parseType(p);
                 }
-                const param_name = try p.addNode(.{
-                    .tag = .identifier,
-                    .main_token = param_tok,
-                    .data = .{ .lhs = .none, .rhs = .none },
-                });
+                const param_name = try predicateParam(p, param_tok);
                 return p.addNode(.{
                     .tag = .ts_type_predicate,
                     .main_token = asserts_tok,
@@ -74,11 +88,7 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
             _ = p.advance(); // eat param name
             _ = p.advance(); // eat 'is'
             const type_node = try parseType(p);
-            const param_name = try p.addNode(.{
-                .tag = .identifier,
-                .main_token = param_tok,
-                .data = .{ .lhs = .none, .rhs = .none },
-            });
+            const param_name = try predicateParam(p, param_tok);
             return p.addNode(.{
                 .tag = .ts_type_predicate,
                 .main_token = param_tok,
@@ -122,11 +132,7 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
             _ = p.advance(); // eat param name (contextual keyword)
             _ = p.advance(); // eat 'is'
             const type_node = try parseType(p);
-            const param_name = try p.addNode(.{
-                .tag = .identifier,
-                .main_token = param_tok,
-                .data = .{ .lhs = .none, .rhs = .none },
-            });
+            const param_name = try predicateParam(p, param_tok);
             return p.addNode(.{
                 .tag = .ts_type_predicate,
                 .main_token = param_tok,
@@ -147,6 +153,11 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
         const mj = beginMutJournal(p);
 
         const extends_tok = p.advance(); // consume `extends`
+        // `infer` types in the clause are declared in a scope that also covers
+        // the true branch. Elided below when the clause has none.
+        const infer_scope_ev = try p.emitScopeOpen(.block, .none);
+        p.markInferScope(infer_scope_ev);
+        const infer_types_before = p.ts_infer_types_parsed;
         const prev_in_cond = p.in_conditional_extends;
         p.in_conditional_extends = true;
         defer p.in_conditional_extends = prev_in_cond;
@@ -177,8 +188,14 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
         }
 
         keepMutJournal(p, mj);
+        const has_infer = p.ts_infer_types_parsed != infer_types_before;
+        if (!has_infer) p.elideScope(infer_scope_ev);
         _ = p.advance(); // consume `?`
-        const true_type = try parseType(p);
+        const true_type = blk: {
+            errdefer if (has_infer) p.emitScopeClose(.none) catch {};
+            break :blk try parseType(p);
+        };
+        if (has_infer) try p.emitScopeClose(.none);
         _ = try p.expect(.colon);
         const false_type = try parseType(p);
 
@@ -197,6 +214,7 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
             .main_token = extends_tok,
             .data = .{ .lhs = NodeIndex.fromInt(range.start), .rhs = NodeIndex.fromInt(range.end) },
         });
+        if (has_infer) p.patchScopeOpenNode(infer_scope_ev, result);
     }
 
     return result;
@@ -448,6 +466,7 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
                     p.noteSpeculationFailed(&p.ts_failed_infer_constraints, frame, 0);
                 } else keepMutJournal(p, mj);
             }
+            try p.emitInferDeclare(type_param);
             return p.addNode(.{
                 .tag = .ts_infer_type,
                 .main_token = tok,
@@ -533,6 +552,7 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
             const tok = p.advance(); // consume `asserts`
             if (p.isIdentifierLike()) {
                 const param_name = try p.parseIdentifier();
+                try referencePredicateParam(p, param_name);
                 // Optional `is Type`
                 var type_node: NodeIndex = .none;
                 if (p.peek() == .kw_is) {
@@ -2541,7 +2561,9 @@ pub fn parseInterfaceMember(p: *Parser) Error!NodeIndex {
             const prev_eftp = p.emit_fn_type_params;
             p.emit_fn_type_params = true;
             defer p.emit_fn_type_params = prev_eftp;
+            const mark = p.eventMark();
             type_params_range = try parseTypeParameterList(p);
+            p.markSignatureTypeParams(mark);
         }
 
         const method_scope_ev: u32 = try p.emitScopeOpen(.function, .none);
@@ -2624,7 +2646,9 @@ fn parseCallOrConstructSignature(p: *Parser, member_tok: TokenIndex, is_construc
         const prev_eftp = p.emit_fn_type_params;
         p.emit_fn_type_params = true;
         defer p.emit_fn_type_params = prev_eftp;
+        const mark = p.eventMark();
         sig_type_params_range = try parseTypeParameterList(p);
+        p.markSignatureTypeParams(mark);
     }
 
     const sig_scope_ev: u32 = try p.emitScopeOpen(.function, .none);

@@ -2804,3 +2804,164 @@ test "a forward export takes the first of two declarations in a scope (#150)" {
         .{ .src = "declare function T(): void; declare namespace T {} export = T;", .first = .function_decl, .first_refs = 0, .second = .namespace_decl, .second_refs = 1 },
     });
 }
+
+// ── Late declarations, `infer`, type predicates (#168) ─────────────────────
+
+/// Checks that the first use of `name`, not counting a declaration's own write,
+/// resolves to the declaration that starts at the last occurrence of `decl`.
+fn expectFirstUseTo(src: []const u8, name: []const u8, decl: []const u8) !void {
+    errdefer std.debug.print("case: {s}\n", .{src});
+    var r = try analyzeTsModuleSource(src);
+    defer r.deinit(testing.allocator);
+    const want = std.mem.lastIndexOf(u8, src, decl).? + std.mem.indexOf(u8, decl, name).?;
+
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, src, .ts);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parseWithOptions(testing.allocator, src, lr.tokens.slice(), .{ .language = .ts, .is_module = true, .emit_events = true });
+    defer tree.deinit(testing.allocator);
+
+    var first: ?SymbolId = null;
+    var first_at: usize = src.len;
+    uses: for (0..r.references.count()) |i| {
+        const ref = ReferenceId.fromInt(@intCast(i));
+        const found = tree.nodeName(r.references.getNode(ref));
+        if (!std.mem.eql(u8, found, name)) continue;
+        for (0..r.symbols.count()) |d| {
+            const declared = tree.nodeName(r.symbols.getDeclNode(SymbolId.fromInt(@intCast(d))));
+            if (declared.ptr == found.ptr) continue :uses;
+        }
+        const at = @intFromPtr(found.ptr) - @intFromPtr(src.ptr);
+        if (at < first_at) {
+            first_at = at;
+            first = r.references.getSymbol(ref);
+        }
+    }
+    const symbol = first orelse return error.ReferenceNotFound;
+    try testing.expect(symbol != .none);
+    const declared = tree.nodeName(r.symbols.getDeclNode(symbol));
+    try testing.expectEqual(want, @intFromPtr(declared.ptr) - @intFromPtr(src.ptr));
+}
+
+test "a reference finds an inner declaration that follows it (#168)" {
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "type T = 1; { let a: T; type T = 2; }", "T", "type T" },
+        .{ "type T = 1; function f() { let a: T; interface T {} }", "T", "interface T" },
+        .{ "class T {} { let a: T; type T = 1; }", "T", "type T" },
+        .{ "const a = 1; function f() { a; let a = 2; }", "a", "let a" },
+        .{ "const a = 1; function f() { return () => a; const a = 2; }", "a", "const a" },
+        .{ "function h() {} function g() { h(); function h() {} }", "h", "function h" },
+        .{ "let a; { a = 1; let a; }", "a", "let a" },
+        .{ "let y = 1; function f() { if (y) { y; } var y; }", "y", "var y" },
+        // The outer scope declares the name later too.
+        .{ "{ { a; } let a; } let a;", "a", "let a; }" },
+    };
+    for (cases) |c| try expectFirstUseTo(c[0], c[1], c[2]);
+}
+
+test "a reference keeps an outer binding that is not shadowed for it (#168)" {
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        // Parameters and return types cannot see the function body.
+        .{ "const x = 1; function f(a = x) { var x = 2; }", "x", "const x" },
+        .{ "const x = 1; const f = (a = x) => { var x = 2; };", "x", "const x" },
+        .{ "const x = 1; const f = async (a = x) => { var x = 2; };", "x", "const x" },
+        .{ "const x = 1; class C { m(a = x) { var x = 2; } }", "x", "const x" },
+        .{ "const x = 1; const o = { m(a = x) { var x = 2; } };", "x", "const x" },
+        .{ "const x = 1; (function (a = x) { var x = 2; });", "x", "const x" },
+        .{ "let y = 1; function f(a = () => y) { function y() {} }", "y", "let y" },
+        .{ "type T = 1; function f(a: T): T { type T = 2; return a; }", "T", "type T = 1" },
+        // A type does not shadow a value, nor a value a type.
+        .{ "class T {} { new T(); type T = 1; }", "T", "class T" },
+        .{ "class T {} { let a: T; const T = 1; }", "T", "class T" },
+        .{ "let y = 1; switch (y) { case 0: let y = 2; }", "y", "let y = 1" },
+    };
+    for (cases) |c| try expectFirstUseTo(c[0], c[1], c[2]);
+    // With nothing outer, a body `var` is still not visible to the head.
+    var r = try analyzeTsSource("function f(a = y) { var y = 2; }");
+    defer r.deinit(testing.allocator);
+    const y = findSymbol(&r, "y").?;
+    // Only the declarator's own write.
+    try testing.expectEqual(@as(u32, 1), r.symbols.getRefRange(y).len());
+    try testing.expect(!r.symbols.getFlags(y).is_read);
+}
+
+test "a shadowed binding is not marked read by the inner one's references (#168)" {
+    var r = try analyzeTsSource("let a = 1; { a; let a; }");
+    defer r.deinit(testing.allocator);
+    const outer = findSymbol(&r, "a").?;
+    try testing.expect(!r.symbols.getFlags(outer).is_read);
+    try testing.expectEqual(@as(u32, 1), r.symbols.getRefRange(outer).len());
+}
+
+test "infer declares a type for the true branch (#168)" {
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "type A<T> = T extends Array<infer R> ? R : never;", "R", "infer R" },
+        .{ "type R = 1; type A<T> = T extends (infer R)[] ? R : never;", "R", "infer R" },
+        .{ "type A<T> = T extends [infer R extends string] ? R : never;", "R", "infer R" },
+        .{ "type A<T> = T extends ((a: infer P) => void) ? P : never;", "P", "infer P" },
+        .{ "type A<T> = T extends { [K in keyof T]: infer V } ? V : never;", "V", "infer V" },
+        .{ "type A<T> = T extends [infer R] ? { [K in keyof R]: R } : never;", "R", "infer R" },
+        .{ "type F = <T>(x: T) => T extends (infer U)[] ? U : never;", "U", "infer U" },
+        // The false branch is outside.
+        .{ "type R = 1; type A<T> = T extends (infer R)[] ? never : R;", "R", "type R" },
+    };
+    for (cases) |c| try expectFirstUseTo(c[0], c[1], c[2]);
+
+    var r = try analyzeTsSource("type A<T> = T extends [infer U, infer U] ? U : never;");
+    defer r.deinit(testing.allocator);
+    const u = findSymbolByKind(&r, "U", .type_param).?;
+    try testing.expectEqual(@as(u32, 1), r.symbols.getRefRange(u).len());
+}
+
+test "a type predicate reads the parameter it names (#168)" {
+    const sources = [_][]const u8{
+        "declare const x: any; function f(x: unknown): x is string { return true; }",
+        "declare const x: any; function f(x: unknown): asserts x is string {}",
+        "declare const x: any; function f(x: unknown): asserts x {}",
+        "declare const x: any; const g = (x: unknown): x is string => true;",
+        "declare const x: any; type F = (x: unknown) => x is string;",
+        "declare const x: any; interface I { is(x: unknown): x is string }",
+        "declare const x: any; type L = { (x: unknown): x is number };",
+        "declare const x: any; declare class C { is(x: unknown): x is string }",
+        "declare const x: any; const o = { is(x: unknown): x is string { return true } };",
+    };
+    for (sources) |src| {
+        errdefer std.debug.print("case: {s}\n", .{src});
+        var r = try analyzeTsSource(src);
+        defer r.deinit(testing.allocator);
+        const outer = findSymbolByKind(&r, "x", .@"const").?;
+        const param = findSymbolByKind(&r, "x", .parameter).?;
+        try testing.expectEqual(@as(u32, 0), r.symbols.getRefRange(outer).len());
+        try testing.expectEqual(@as(u32, 1), r.symbols.getRefRange(param).len());
+        try testing.expect(r.symbols.getFlags(param).is_read);
+    }
+}
+
+test "signature type parameters do not capture earlier references (#168)" {
+    const cases = [_][]const u8{
+        "type T = 1; { let a: T; interface I { m<T>(): void } }",
+        "type T = 1; { let a: T; interface I { <T>(): void; new <T>(): C } }",
+        "type T = 1; { let a: T; type L = { m<T>(): void } }",
+    };
+    for (cases) |src| try expectFirstUseTo(src, "T", "type T = 1");
+    // A declaration of the scope is still found past a signature's parameter.
+    try expectFirstUseTo("type T = 1; { let a: T; interface I { m<T>(): void } type T = 2; }", "T", "type T = 2");
+    // A constraint may name a later type parameter of the same signature.
+    try expectFirstUseTo("interface I { m<S extends U, U>(): void }", "U", ", U");
+}
+
+test "a TypeScript class expression keeps its superclass node (#168)" {
+    const allocator = testing.allocator;
+    const src = "const C = class extends Base {};";
+    var lr = try Lexer.tokenizeWithLanguage(allocator, src, .ts);
+    defer lr.deinit(allocator);
+    var tree = try Parser.parseWithOptions(allocator, src, lr.tokens.slice(), .{ .language = .ts });
+    defer tree.deinit(allocator);
+    for (tree.nodes.items(.tag), tree.nodes.items(.data)) |tag, data| {
+        if (tag != .class_expr) continue;
+        const class = tree.extraData(es_parser.ast.ClassData, @backingInt(data.lhs));
+        try testing.expect(class.super_class != .none);
+        try testing.expectEqualStrings("Base", tree.nodeName(class.super_class));
+        return;
+    }
+    return error.ClassNotFound;
+}

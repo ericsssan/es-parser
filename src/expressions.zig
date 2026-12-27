@@ -5261,7 +5261,7 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
         if (p.is_ts) {
             const ts_mod = @import("typescript.zig");
             // The superclass is a value, as in a class declaration.
-            _ = try p.parseAssignmentExpression();
+            const expr = try p.parseAssignmentExpression();
             // Handle mixin call after type: extends Base<T>()
             if (p.peek() == .l_paren) {
                 _ = p.advance();
@@ -5281,7 +5281,7 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
                 _ = p.advance();
                 _ = try ts_mod.parseType(p);
             }
-            break :blk .none;
+            break :blk expr;
         }
         const expr = try parseExpressionPrec(p, .call);
         const et = p.node_tags_ptr[expr.toInt()];
@@ -7255,6 +7255,7 @@ fn parseBlockBodyWithStrictChecks(p: *Parser, params: ?SubRange, name: NodeIndex
         try p.checkStrictDeclarationName(name);
     }
 
+    try p.emitBodyStart();
     const body = try p.parseBlock();
     return body;
 }
