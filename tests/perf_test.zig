@@ -574,3 +574,28 @@ test "duplicate-parameter check: hash-set path matches the pairwise scan" {
         }
     }
 }
+
+// ── Conditionals with arrow branches ────────────────────────────────
+
+test "perf: TS conditional chain `c ? (a) : b => …` reads each arrow once" {
+    // Each `(a) : b =>` is first tried as an arrow with a return type. Count
+    // allocations, of which every such reading makes at least one, so the
+    // bound does not depend on the machine. Reading the rest of the chain
+    // twice per link would take over a million of them at 20 links.
+    for ([_][]const u8{ "c ? (a) : b => ", "c ? async (a) : b => " }) |link| {
+        for ([_]usize{ 20, 40 }) |links| {
+            var b: Built = .{};
+            defer b.deinit();
+            try b.repeat(link, links);
+            try b.add("d : e;");
+            var counting = testing.FailingAllocator.init(testing.allocator, .{});
+            var t = try parseTimedWith(counting.allocator(), b.buf.items, .ts, false);
+            defer t.deinit();
+            try testing.expectEqual(@as(usize, 0), t.tree.errors.len);
+            try testing.expectEqual(links, countTag(&t.tree, .conditional));
+            // The lower bound fails if readings stop showing up in the count.
+            try testing.expect(counting.allocations >= links);
+            try testing.expect(counting.allocations <= 10 * links);
+        }
+    }
+}
