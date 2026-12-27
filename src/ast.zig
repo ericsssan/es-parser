@@ -759,6 +759,12 @@ pub const Ast = struct {
     /// the Ast — they are built on demand by semantic (`parent_indices`).
     parent_fixups: []const u32 = &.{},
     parent_fixups_cap: u32 = 0,
+    /// Root identifier of the JSX factory, set when the file has JSX under the
+    /// classic runtime and scope events were requested. Owned by the Ast.
+    jsx_factory_name: ?[]const u8 = null,
+    /// Same for the fragment factory, set when the file has a fragment and a
+    /// fragment factory is named. Owned by the Ast.
+    jsx_fragment_name: ?[]const u8 = null,
 
     pub const NodeList = std.MultiArrayList(Node);
     pub const TokenList = std.MultiArrayList(struct {
@@ -802,6 +808,8 @@ pub const Ast = struct {
         freeCapped(allocator, self.scope_events, self.scope_events_cap);
         freeCapped(allocator, self.node_end_toks, self.node_end_toks_cap);
         freeCapped(allocator, self.parent_fixups, self.parent_fixups_cap);
+        if (self.jsx_factory_name) |n| allocator.free(n);
+        if (self.jsx_fragment_name) |n| allocator.free(n);
         self.* = undefined;
     }
 

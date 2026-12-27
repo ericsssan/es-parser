@@ -688,9 +688,7 @@ fn parseJsxFragment(p: *Parser) Error!NodeIndex {
     defer p.in_conditional_consequent = saved_consequent;
     const open_tok: u32 = p.tokIdx();
     // Classic JSX transform: <> compiles to React.createElement(React.Fragment, null, …).
-    // With `jsx_fragment_name` / `@jsxFrag`, the fragment root is read too.
-    p.jsx_needs_factory_ref = true;
-    p.jsx_needs_fragment_ref = true;
+    try p.emitJsxFactorySite(.fragment);
     _ = try p.expect(.greater_than); // consume `>` to complete `<>`
 
     // Parse children.
@@ -780,6 +778,8 @@ const std = @import("std");
 /// analysis tracks that the variable is used.
 fn emitJsxComponentRef(p: *Parser, name_node: NodeIndex) !void {
     if (!p.emit_scope_events) return;
+    // The classic transform calls the factory for every element, intrinsic or not.
+    try p.emitJsxFactorySite(.element);
     // Walk down to the root identifier (lhs of member expressions).
     // Track whether the original name was a member expression — if so, the
     // root identifier is always a component ref regardless of case (e.g.
@@ -803,14 +803,9 @@ fn emitJsxComponentRef(p: *Parser, name_node: NodeIndex) !void {
     if (!is_member) {
         const root_tok = p.node_main_token_ptr[@intFromEnum(root)];
         const text = p.tokenText(root_tok);
-        if (text.len == 0 or text[0] < 'A' or text[0] > 'Z') {
-            // Intrinsic element: no component variable ref, but factory still used.
-            p.jsx_needs_factory_ref = true;
-            return;
-        }
+        // Intrinsic element: no component variable ref.
+        if (text.len == 0 or text[0] < 'A' or text[0] > 'Z') return;
     }
-    // Component or member-expression element: factory is called for these too.
-    p.jsx_needs_factory_ref = true;
     try p.emitReference(.read, root);
 }
 

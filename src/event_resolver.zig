@@ -254,6 +254,11 @@ fn resolveFullImpl(
     var unresolved_refs = std.ArrayList(UnresolvedRef).empty;
     // (freed by scope_arena.deinit)
 
+    // Where the JSX factory and fragment factory are called, in source order.
+    var jsx_sites: [2]std.ArrayList(JsxSite) = @splat(.empty);
+    // `import type * as x` symbols, which are declared as value imports.
+    var erased_imports: std.ArrayList(SymbolId) = .empty;
+
     // node_reachable — default all-alive (no CFG in event path yet).
     const reach_size: usize = ast.nodes.len;
     const node_reachable = try allocator.alloc(u8, reach_size);
@@ -552,6 +557,7 @@ fn resolveFullImpl(
                 // Default canonical = self.  Below we overwrite to the first sibling
                 // for var/function_decl redeclarations.
                 try sym_to_canonical.append(sa, sym_id);
+                if (e._pad == 1) try erased_imports.append(sa, sym_id);
                 // hoist_map is consulted by the retry pass at end-of-resolve to
                 // patch up forward-references (refs that fired before their
                 // binding was visible in the live scope_map).  Two flavours:
@@ -636,6 +642,21 @@ fn resolveFullImpl(
                     // Unresolved → retry pass handles forward refs (hoisted var/function).
                     try unresolved_refs.append(sa, .{ .ref_id = ref_id, .name_hash = name_hash });
                 }
+            },
+
+            .jsx_factory => {
+                if (sp == 0) continue;
+                const sites = &jsx_sites[@min(e.aux, 1)];
+                const scope_id = stack[sp - 1];
+                // A repeat of the previous site would resolve the same way.
+                if (sites.getLastOrNull()) |last| {
+                    if (last.scope == scope_id and last.in_params == e.node) continue;
+                }
+                try sites.append(sa, .{
+                    .scope = scope_id,
+                    .in_params = e.node,
+                    .seg_id = if (do_cfg) cpb.currentSegId() else std.math.maxInt(u32),
+                });
             },
 
             // ── If statement CodePath events ─────────────────────────
@@ -884,6 +905,12 @@ fn resolveFullImpl(
         }
     }
 
+    if (!skip_resolve) {
+        for ([_]?[]const u8{ ast.jsx_factory_name, ast.jsx_fragment_name }, jsx_sites) |name, sites| {
+            if (name) |n| try referenceJsxName(n, sites.items, erased_imports.items, &symbols, &scopes, &references, sa);
+        }
+    }
+
     // Resolve pre-declared globals (ES builtins + user-configured) as implicit_global
     // symbols in scope 0.  Eliminates the JS-side ~200-object builtin creation per
     // file and removes the need for the eager `void globalScope.through` in the runner.
@@ -978,6 +1005,91 @@ fn resolveFullImpl(
             .ref_by_sym = ref_by_sym,
         },
     };
+}
+
+const JsxSite = struct {
+    scope: ScopeId,
+    /// The `node` field of the `jsx_factory` event.
+    in_params: u32,
+    seg_id: u32,
+};
+
+/// The value bindings of the factory name in one scope.
+const JsxBinding = struct {
+    declared: ?u32 = null,
+    /// A function or class expression's own name, which is the outer of the two
+    /// when `declared` is set too.
+    own_name: ?u32 = null,
+};
+
+fn orderSymbolId(a: SymbolId, b: SymbolId) std.math.Order {
+    return std.math.order(a.toInt(), b.toInt());
+}
+
+/// Add the implicit read of a JSX factory, as typescript-eslint's scope manager
+/// does: one per file, on the binding that `name` means at the first JSX site
+/// where it is bound. No binding, no reference.
+fn referenceJsxName(
+    name: []const u8,
+    sites: []const JsxSite,
+    erased_imports: []const SymbolId,
+    symbols: *SymbolTable,
+    scopes: *const ScopeTree,
+    references: *ReferenceTable,
+    sa: std.mem.Allocator,
+) !void {
+    if (sites.len == 0) return;
+    const names = symbols.list.items(.name);
+    const kinds = symbols.list.items(.binding_kind);
+    const scope_ids = symbols.list.items(.scope_id);
+
+    var by_scope: std.AutoHashMapUnmanaged(ScopeId, JsxBinding) = .empty;
+    for (names, kinds, scope_ids, 0..) |symbol_name, kind, scope_id, i| {
+        switch (kind) {
+            .type_decl, .interface_decl, .type_param, .implicit_global => continue,
+            else => {},
+        }
+        if (!std.mem.eql(u8, symbol_name, name)) continue;
+        const entry = try by_scope.getOrPut(sa, scope_id);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        switch (kind) {
+            .fn_expr_name, .class_expr_name => entry.value_ptr.own_name = @intCast(i),
+            else => if (entry.value_ptr.declared == null) {
+                entry.value_ptr.declared = @intCast(i);
+            },
+        }
+    }
+    if (by_scope.count() == 0) return;
+
+    for (sites) |site| {
+        var scope_id = site.scope;
+        var depth: u32 = 0;
+        while (true) : (depth += 1) {
+            if (by_scope.get(scope_id)) |binding| found: {
+                // A parameter default cannot see the function body.
+                const in_params = depth < 32 and site.in_params & (@as(u32, 1) << @intCast(depth)) != 0;
+                const declared = if (binding.declared) |d|
+                    (if (in_params and kinds[d] != .parameter) null else d)
+                else
+                    null;
+                const i = declared orelse binding.own_name orelse break :found;
+                // A type-only import is erased, so it cannot be the factory.
+                const sym_id = SymbolId.fromInt(i);
+                // `erased_imports` is in declaration order, so sorted by id.
+                if (kinds[i] == .type_import_binding or
+                    std.sort.binarySearch(SymbolId, erased_imports, sym_id, orderSymbolId) != null) break;
+                const decl_node = symbols.list.items(.decl_node)[i];
+                const ref_id = try references.addReference(.read, decl_node, scope_id, .none);
+                references.list.items(.seg_id)[ref_id.toInt()] = site.seg_id;
+                references.resolve(ref_id, sym_id);
+                symbols.markRead(sym_id);
+                return;
+            }
+            const parent = scopes.parent(scope_id);
+            if (!parent.isValid() or parent == scope_id) break;
+            scope_id = parent;
+        }
+    }
 }
 
 /// The StringValue of a node's name. `escaped` is the tokens'

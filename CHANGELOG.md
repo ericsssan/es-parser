@@ -23,6 +23,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The JSX factory reference reaches every kind of binding (#77).** `const h`,
+  `function h` and parameters now get it, as imports do, and so does the
+  `@jsxFrag` / `jsx_fragment_name` binding. The name is resolved from the scope
+  of the first JSX element that sees a binding, so an inner binding that shadows
+  an import receives the reference. The reference's scope is the one that
+  declares the binding. `scope_events.EventKind` has a new `jsx_factory` variant,
+  and `Ast` carries the factory names.
+
 - **Names spelled with `\u` escapes are compared by value (#76).** `a` and
   `\u0061` are now one name for redeclarations, references, labels, private
   names, export names (including string export names), `__proto__`,

@@ -674,20 +674,11 @@ pub const Parser = struct {
     /// Root identifier of the fragment factory (`@jsxFrag` pragma, else
     /// `ParseOptions.jsx_fragment_name`). null = fragments use the factory.
     jsx_fragment_name: ?[]const u8 = null,
-    /// Import binding node matching `jsx_fragment_name`, or `.none`.
-    jsx_fragment_node: NodeIndex = .none,
-    /// Set true when a `<>…</>` fragment is parsed.
-    jsx_needs_fragment_ref: bool = false,
-    /// Identifier node for the JSX factory import binding.  Set the first time
-    /// an `import <factory> from '...'` or `import * as <factory> from '...'`
-    /// is parsed and the binding name matches `jsx_factory_name`.  `.none`
-    /// until then (or when JSX is not active).
-    jsx_factory_node: NodeIndex = .none,
-    /// Set true when any JSX element or fragment is parsed (intrinsic, component,
-    /// or `<>`).  Classic transform calls the factory for every element, so the
-    /// factory import must not be misidentified as type-only.  Triggers a
-    /// synthetic factory `read` reference at end of the program scope.
-    jsx_needs_factory_ref: bool = false,
+    /// Set when a JSX element or fragment emitted a `jsx_factory` event, so
+    /// the factory name has to travel with the Ast.
+    jsx_has_factory_site: bool = false,
+    /// Same, for `<>…</>` and the fragment factory name.
+    jsx_has_fragment_site: bool = false,
 
     // ────────────────────────────────────────────────────────────
     // Public API
@@ -831,22 +822,6 @@ pub const Parser = struct {
             }
         }
         return out;
-    }
-
-    /// Record an import binding that matches the JSX factory or fragment
-    /// name so a synthetic read reference can be emitted for it.
-    fn noteJsxImportBinding(self: *Parser, local_tok: u32, local_node: NodeIndex) void {
-        if (!self.is_jsx) return;
-        if (self.jsx_factory_node == .none) {
-            if (self.jsx_factory_name) |n| if (self.tokenNameIs(local_tok, n)) {
-                self.jsx_factory_node = local_node;
-            };
-        }
-        if (self.jsx_fragment_node == .none) {
-            if (self.jsx_fragment_name) |n| if (self.tokenNameIs(local_tok, n)) {
-                self.jsx_fragment_node = local_node;
-            };
-        }
     }
 
     fn parseInternal(
@@ -1076,8 +1051,22 @@ pub const Parser = struct {
         const ast_parent_fixups_cap: u32 = @intCast(ast_parent_fixups.len);
         errdefer if (ast_parent_fixups_cap > 0) allocator.free(ast_parent_fixups.ptr[0..ast_parent_fixups_cap]);
 
+        // Copied, so the Ast does not borrow the caller's option strings.
+        const factory_name: ?[]const u8 = if (p.jsx_has_factory_site)
+            try allocator.dupe(u8, p.jsx_factory_name.?)
+        else
+            null;
+        errdefer if (factory_name) |n| allocator.free(n);
+        const fragment_name: ?[]const u8 = if (p.jsx_has_fragment_site)
+            try allocator.dupe(u8, p.jsx_fragment_name.?)
+        else
+            null;
+        errdefer if (fragment_name) |n| allocator.free(n);
+
         return Ast{
             .source = source,
+            .jsx_factory_name = factory_name,
+            .jsx_fragment_name = fragment_name,
             .is_ts = p.is_ts,
             .nodes = p.nodes.toOwnedSlice(),
             .tokens = p.tokens,
@@ -1538,6 +1527,7 @@ pub const Parser = struct {
     /// Move the declarations that follow a value to the front of the list.
     pub fn finishParamList(self: *Parser) std.mem.Allocator.Error!void {
         if (!self.emit_scope_events) return;
+        self.markParamJsxSites(self.param_list.start, self.eventMark());
         const segments = self.param_segments.items[self.param_list.segments_base..];
         if (segments.len == 0) return;
         const scratch = &self.param_event_scratch;
@@ -1559,6 +1549,27 @@ pub const Parser = struct {
         self.reindexReferences(first, segments[segments.len - 1].end);
     }
 
+    /// Record on each JSX factory site in `[start, end)`, a parameter list,
+    /// that the function owning the list is still in its parameters there, so
+    /// declarations in its body are not visible. See `EventKind.jsx_factory`.
+    fn markParamJsxSites(self: *Parser, start: u32, end: u32) void {
+        if (!self.jsx_has_factory_site) return;
+        // Scopes opened inside the list and still open.
+        var depth: u32 = 0;
+        for (self.ev_ptr[start..end]) |*ev| {
+            switch (ev.kind) {
+                .scope_open => if (ev.aux != @intFromEnum(ScopeKindU8.elided)) {
+                    depth += 1;
+                },
+                .scope_close => depth -|= 1,
+                .jsx_factory => if (depth < 32) {
+                    ev.node |= @as(u32, 1) << @intCast(depth);
+                },
+                else => {},
+            }
+        }
+    }
+
     /// Open the scope of an arrow function whose parameters are already parsed.
     /// `mark` is the event mark before the parameters (and type parameters).
     /// With `cover_params` the parameters were parsed as expressions and are
@@ -1566,6 +1577,8 @@ pub const Parser = struct {
     pub fn openArrowScope(self: *Parser, mark: u32, cover_params: ?SubRange) std.mem.Allocator.Error!u32 {
         if (!self.emit_scope_events) return 0;
         const tail = self.eventMark();
+        // Without `cover_params`, `finishParamList` has already done this.
+        if (cover_params != null) self.markParamJsxSites(mark, tail);
         _ = try self.emitScopeOpen(.arrow_function, .none);
         if (cover_params) |range| {
             var i = range.start;
@@ -1671,6 +1684,19 @@ pub const Parser = struct {
         // nodes.capacity (kept in sync in addNode's grow path), and node indices
         // are always < nodes.len <= nodes.capacity, so the write is always in bounds.
         self.ref_event_idx[@intFromEnum(node)] = event_idx + 1;
+    }
+
+    /// Mark a JSX element, or with `.fragment` a `<>…</>`, at its position in
+    /// the event stream. Semantic analysis references the factory by name from
+    /// the scope that is open here.
+    pub fn emitJsxFactorySite(self: *Parser, site: enum(u8) { element, fragment }) !void {
+        if (!self.emit_scope_events or self.jsx_factory_name == null) return;
+        self.jsx_has_factory_site = true;
+        try self.evPush(.{ .kind = .jsx_factory, .aux = 0, .node = 0 });
+        if (site == .fragment and self.jsx_fragment_name != null) {
+            self.jsx_has_fragment_site = true;
+            try self.evPush(.{ .kind = .jsx_factory, .aux = 1, .node = 0 });
+        }
     }
 
     pub const TerminatorKind = enum(u8) { @"return", @"throw", @"break", @"continue" };
@@ -2518,19 +2544,6 @@ pub const Parser = struct {
                     seen_proto = true;
                 }
             }
-        }
-
-        // Classic JSX transform calls the factory for ALL elements, including
-        // intrinsics (<div>, <span>, …).  Emit one read reference so that
-        // `import React from 'react'` is not misidentified as type-only by
-        // `consistent-type-imports` when the file only uses intrinsic elements.
-        if (self.jsx_needs_factory_ref and self.jsx_factory_node != .none) {
-            try self.emitReference(.read, self.jsx_factory_node);
-        }
-        if (self.jsx_needs_fragment_ref and self.jsx_fragment_node != .none and
-            self.jsx_fragment_node != self.jsx_factory_node)
-        {
-            try self.emitReference(.read, self.jsx_fragment_node);
         }
 
         // Close module/global scope for event stream.
@@ -7007,7 +7020,6 @@ pub const Parser = struct {
                 .data = .{ .lhs = .none, .rhs = .none },
             });
 
-            if (!is_type_import) self.noteJsxImportBinding(local_tok, local_node);
 
             const spec = try self.addNode(.{
                 .tag = .import_default_specifier,
@@ -7188,7 +7200,6 @@ pub const Parser = struct {
             });
             try self.scratchPush(spec);
             try self.emitDeclare(if (specifier_is_type) .type_import_binding else .import_binding, local_node);
-            if (!specifier_is_type and !force_type) self.noteJsxImportBinding(local_tok, local_node);
 
             if (self.eat(.comma) == null) break;
         }
@@ -7224,9 +7235,11 @@ pub const Parser = struct {
             .data = .{ .lhs = .none, .rhs = .none },
         });
 
-        if (!is_type_import) self.noteJsxImportBinding(local_tok, local_node);
 
+        const declare_ev = self.ev_len;
         try self.emitDeclare(.import_binding, local_node);
+        // Declared as a value binding, but erased: mark it for the JSX factory lookup.
+        if (is_type_import and self.ev_len > declare_ev) self.ev_ptr[declare_ev]._pad = 1;
         return self.addNode(.{
             .tag = .import_namespace_specifier,
             .main_token = star_tok,
