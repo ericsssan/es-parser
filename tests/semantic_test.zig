@@ -2777,8 +2777,13 @@ test "a class expression reads its superclass as a value (#150)" {
     const sources = [_][]const u8{
         "const T = class extends Base {};",
         "const T = class extends Base<number> {};",
+        "const T = class extends Base<number> implements I {};",
         "const T = class extends Base.Inner {};",
         "const T = class extends Base() {};",
+        "const T = class extends Base[0] {};",
+        "const T = class extends Base[\"a\"] {};",
+        "const T = class extends [Base][0] {};",
+        "const T = class extends Base.a[\"b\"] {};",
     };
     for (sources) |source| {
         var buf: [96]u8 = undefined;
