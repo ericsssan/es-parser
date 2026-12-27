@@ -1527,6 +1527,7 @@ pub const Parser = struct {
     /// Move the declarations that follow a value to the front of the list.
     pub fn finishParamList(self: *Parser) std.mem.Allocator.Error!void {
         if (!self.emit_scope_events) return;
+        self.markParamJsxSites(self.param_list.start, self.eventMark());
         const segments = self.param_segments.items[self.param_list.segments_base..];
         if (segments.len == 0) return;
         const scratch = &self.param_event_scratch;
@@ -1548,6 +1549,27 @@ pub const Parser = struct {
         self.reindexReferences(first, segments[segments.len - 1].end);
     }
 
+    /// Record on each JSX factory site in `[start, end)`, a parameter list,
+    /// that the function owning the list is still in its parameters there, so
+    /// declarations in its body are not visible. See `EventKind.jsx_factory`.
+    fn markParamJsxSites(self: *Parser, start: u32, end: u32) void {
+        if (!self.jsx_has_factory_site) return;
+        // Scopes opened inside the list and still open.
+        var depth: u32 = 0;
+        for (self.ev_ptr[start..end]) |*ev| {
+            switch (ev.kind) {
+                .scope_open => if (ev.aux != @intFromEnum(ScopeKindU8.elided)) {
+                    depth += 1;
+                },
+                .scope_close => depth -|= 1,
+                .jsx_factory => if (depth < 32) {
+                    ev.node |= @as(u32, 1) << @intCast(depth);
+                },
+                else => {},
+            }
+        }
+    }
+
     /// Open the scope of an arrow function whose parameters are already parsed.
     /// `mark` is the event mark before the parameters (and type parameters).
     /// With `cover_params` the parameters were parsed as expressions and are
@@ -1555,6 +1577,8 @@ pub const Parser = struct {
     pub fn openArrowScope(self: *Parser, mark: u32, cover_params: ?SubRange) std.mem.Allocator.Error!u32 {
         if (!self.emit_scope_events) return 0;
         const tail = self.eventMark();
+        // Without `cover_params`, `finishParamList` has already done this.
+        if (cover_params != null) self.markParamJsxSites(mark, tail);
         _ = try self.emitScopeOpen(.arrow_function, .none);
         if (cover_params) |range| {
             var i = range.start;
@@ -1668,10 +1692,10 @@ pub const Parser = struct {
     pub fn emitJsxFactorySite(self: *Parser, site: enum(u8) { element, fragment }) !void {
         if (!self.emit_scope_events or self.jsx_factory_name == null) return;
         self.jsx_has_factory_site = true;
-        try self.evPush(.{ .kind = .jsx_factory, .aux = 0, .node = @intFromEnum(NodeIndex.none) });
+        try self.evPush(.{ .kind = .jsx_factory, .aux = 0, .node = 0 });
         if (site == .fragment and self.jsx_fragment_name != null) {
             self.jsx_has_fragment_site = true;
-            try self.evPush(.{ .kind = .jsx_factory, .aux = 1, .node = @intFromEnum(NodeIndex.none) });
+            try self.evPush(.{ .kind = .jsx_factory, .aux = 1, .node = 0 });
         }
     }
 

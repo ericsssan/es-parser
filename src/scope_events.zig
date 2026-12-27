@@ -24,7 +24,9 @@ pub const EventKind = enum(u8) {
     declare,      // aux = BindingKind; _pad = 1 for `import type * as x`
     reference,    // aux = ReferenceKind
     /// A JSX element or fragment that calls the classic-runtime factory.
-    /// aux: 0 = `Ast.jsx_factory_name`, 1 = `Ast.jsx_fragment_name`. node unused.
+    /// aux: 0 = `Ast.jsx_factory_name`, 1 = `Ast.jsx_fragment_name`.
+    /// node: not a node. Bit `n` is set when the function `n` scopes above the
+    /// site's scope has the site in its parameter list.
     jsx_factory,
     /// A statement that terminates the current control-flow path:
     /// return, throw, break, continue.  Used by the event-driven CFG

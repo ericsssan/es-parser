@@ -648,10 +648,13 @@ fn resolveFullImpl(
                 if (sp == 0) continue;
                 const sites = &jsx_sites[@min(e.aux, 1)];
                 const scope_id = stack[sp - 1];
-                // A repeat of the previous scope would resolve the same way.
-                if (sites.items.len > 0 and sites.items[sites.items.len - 1].scope == scope_id) continue;
+                // A repeat of the previous site would resolve the same way.
+                if (sites.getLastOrNull()) |last| {
+                    if (last.scope == scope_id and last.in_params == e.node) continue;
+                }
                 try sites.append(sa, .{
                     .scope = scope_id,
+                    .in_params = e.node,
                     .seg_id = if (do_cfg) cpb.currentSegId() else std.math.maxInt(u32),
                 });
             },
@@ -1004,7 +1007,24 @@ fn resolveFullImpl(
     };
 }
 
-const JsxSite = struct { scope: ScopeId, seg_id: u32 };
+const JsxSite = struct {
+    scope: ScopeId,
+    /// The `node` field of the `jsx_factory` event.
+    in_params: u32,
+    seg_id: u32,
+};
+
+/// The value bindings of the factory name in one scope.
+const JsxBinding = struct {
+    declared: ?u32 = null,
+    /// A function or class expression's own name, which is the outer of the two
+    /// when `declared` is set too.
+    own_name: ?u32 = null,
+};
+
+fn orderSymbolId(a: SymbolId, b: SymbolId) std.math.Order {
+    return std.math.order(a.toInt(), b.toInt());
+}
 
 /// Add the implicit read of a JSX factory, as typescript-eslint's scope manager
 /// does: one per file, on the binding that `name` means at the first JSX site
@@ -1023,8 +1043,7 @@ fn referenceJsxName(
     const kinds = symbols.list.items(.binding_kind);
     const scope_ids = symbols.list.items(.scope_id);
 
-    // The value binding of `name` in each scope that has one.
-    var by_scope: std.AutoHashMapUnmanaged(ScopeId, u32) = .empty;
+    var by_scope: std.AutoHashMapUnmanaged(ScopeId, JsxBinding) = .empty;
     for (names, kinds, scope_ids, 0..) |symbol_name, kind, scope_id, i| {
         switch (kind) {
             .type_decl, .interface_decl, .type_param, .implicit_global => continue,
@@ -1032,21 +1051,33 @@ fn referenceJsxName(
         }
         if (!std.mem.eql(u8, symbol_name, name)) continue;
         const entry = try by_scope.getOrPut(sa, scope_id);
-        // A function or class expression's own name is the outer of the two
-        // when the body declares the name again.
-        if (!entry.found_existing or kinds[entry.value_ptr.*] == .fn_expr_name or
-            kinds[entry.value_ptr.*] == .class_expr_name) entry.value_ptr.* = @intCast(i);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        switch (kind) {
+            .fn_expr_name, .class_expr_name => entry.value_ptr.own_name = @intCast(i),
+            else => if (entry.value_ptr.declared == null) {
+                entry.value_ptr.declared = @intCast(i);
+            },
+        }
     }
     if (by_scope.count() == 0) return;
 
     for (sites) |site| {
         var scope_id = site.scope;
-        while (true) {
-            if (by_scope.get(scope_id)) |i| {
+        var depth: u32 = 0;
+        while (true) : (depth += 1) {
+            if (by_scope.get(scope_id)) |binding| found: {
+                // A parameter default cannot see the function body.
+                const in_params = depth < 32 and site.in_params & (@as(u32, 1) << @intCast(depth)) != 0;
+                const declared = if (binding.declared) |d|
+                    (if (in_params and kinds[d] != .parameter) null else d)
+                else
+                    null;
+                const i = declared orelse binding.own_name orelse break :found;
                 // A type-only import is erased, so it cannot be the factory.
                 const sym_id = SymbolId.fromInt(i);
+                // `erased_imports` is in declaration order, so sorted by id.
                 if (kinds[i] == .type_import_binding or
-                    std.mem.indexOfScalar(SymbolId, erased_imports, sym_id) != null) break;
+                    std.sort.binarySearch(SymbolId, erased_imports, sym_id, orderSymbolId) != null) break;
                 const decl_node = symbols.list.items(.decl_node)[i];
                 const ref_id = try references.addReference(.read, decl_node, scope_id, .none);
                 references.list.items(.seg_id)[ref_id.toInt()] = site.seg_id;

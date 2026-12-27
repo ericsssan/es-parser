@@ -1829,6 +1829,53 @@ test "JSX factory reference follows scope from the JSX (#77)" {
     try expectJsxReads("/** @jsx h */ /** @jsxFrag h */ import { h } from 'p'; <></>;", "h", &.{2});
 }
 
+test "JSX factory in a parameter default does not see the function body (#77)" {
+    const imported = "/** @jsx h */ import { h } from 'p'; ";
+    const sources = [_][]const u8{
+        "function f(a = <a/>) { var h }",
+        "function f(a = <a/>) { let h }",
+        "function f(a = <a/>) { function h() {} }",
+        "const f = (a = <a/>) => { var h };",
+        "const f = async (a = <a/>) => { var h };",
+        "const f = ({ a = <a/> }) => { var h };",
+        "function f({ a } = <a/>) { var h }",
+        "function f([a = <a/>]) { var h }",
+        "const o = { m(a = <a/>) { var h } };",
+        "class C { m(a = <a/>) { var h } }",
+        "function f(a = () => <a/>) { var h }",
+        "const f = (a = () => <a/>) => { var h };",
+        "const f = (a = (b = <a/>) => 1) => { var h };",
+        "function f(a = <></>) { var h }",
+    };
+    for (sources) |source| {
+        var buf: [256]u8 = undefined;
+        try expectJsxReads(try std.fmt.bufPrint(&buf, "{s}{s}", .{ imported, source }), "h", &.{ 1, 0 });
+    }
+
+    // Parameters, the function's own name and the default's own scopes are visible.
+    try expectJsxReads(imported ++ "function f(h, a = <a/>) {}", "h", &.{ 0, 1 });
+    try expectJsxReads(imported ++ "const f = (h, a = <a/>) => 1;", "h", &.{ 0, 1 });
+    try expectJsxReads(imported ++ "const x = function h(a = <a/>) { var h };", "h", &.{ 0, 1, 0 });
+    try expectJsxReads(imported ++ "function f(a = () => { var h; return <a/>; }) { var h }", "h", &.{ 0, 1, 0 });
+    // The body still sees its own declarations.
+    try expectJsxReads(imported ++ "function f(a = 1) { <a/>; var h }", "h", &.{ 0, 1 });
+    try expectJsxReads(imported ++ "const f = (a = 1) => { <a/>; var h };", "h", &.{ 0, 1 });
+    try expectJsxReads(imported ++ "function f(a = <a/>) { var h; return <p/>; }", "h", &.{ 1, 0 });
+}
+
+test "JSX factory reference to an enum is on its declaration (#77)" {
+    var r = try analyzeTsxModuleSource("/** @jsx h */ enum h {} <a/>;");
+    defer r.deinit(testing.allocator);
+    const sym = findSymbolByKind(&r, "h", .enum_decl) orelse return error.EnumNotFound;
+    try testing.expectEqual(1, r.symbols.getRefRange(sym).len());
+    const ref_id = r.ref_by_sym[r.symbols.getRefRange(sym).start];
+    try testing.expectEqual(r.symbols.list.items(.decl_node)[sym.toInt()], r.references.list.items(.node_id)[ref_id.toInt()]);
+}
+
+test "import type equals gets the JSX factory reference (#77)" {
+    try expectJsxReads("/** @jsx h */ import type h = require('p'); <a/>;", "h", &.{1});
+}
+
 test "no JSX, no factory reference (#77)" {
     try expectJsxReads("/** @jsx h */ /** @jsxFrag F */ import { h } from 'p'; export const A = 1;", "h", &.{0});
     try expectJsxReads("import React from 'react'; export const a = 1 < 2;", "React", &.{0});

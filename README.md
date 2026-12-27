@@ -128,12 +128,17 @@ Pragmas override these options, as in Babel and TypeScript:
 `jsx_pragma = null`) or `@jsxRuntime classic` (uses `jsx_pragma`, or `"React"`
 if that is null).
 
-The name is looked up from the scope of the first JSX element (for the fragment
-factory, the first fragment), as `@typescript-eslint/scope-manager` does, so any
-binding can match: an import, a `const`, a function or a parameter. There is one
-reference per file for each factory. If nothing binds the name at that element,
-the next one is tried; if none does, no reference is added. Type declarations
-and type-only imports never match. Details:
+The factory name is looked up from the scope of the first JSX element or
+fragment, and the fragment factory name from the first fragment, as
+`@typescript-eslint/scope-manager` does, so any binding can match: an import, a
+`const`, a function or a parameter. A binding declared after the JSX matches too,
+though a parameter default does not see declarations in the function body. There
+is one reference per file for each factory. If nothing binds the name there, the
+next element or fragment is tried; if none does, no reference is added. Type
+declarations, `import type` and inline `type` specifiers never match, except
+`import type h = require("x")`, which gets the reference. For an enum the
+referenced node is the enum declaration; otherwise it is the binding identifier.
+Details:
 
 - Pragmas are read only from block comments in the file's leading comments,
   before the first token. Text in strings, templates or later comments is
