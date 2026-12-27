@@ -113,7 +113,7 @@ For Node.js CommonJS sources, pass `.{ .global_return = true }` to
 `false` and applies only in script mode (`.is_module = false`).
 
 JSX files (`.jsx`, `.tsx`) under the classic runtime call a factory for every
-element, so the parser adds a synthetic read reference to the import binding
+element, so semantic analysis adds a synthetic read reference to the binding
 named by the factory. This keeps `import React from "react"` from looking
 unused or type-only. Two options control it:
 
@@ -126,8 +126,14 @@ unused or type-only. Two options control it:
 Pragmas override these options, as in Babel and TypeScript:
 `@jsx h`, `@jsxFrag Fragment`, and `@jsxRuntime automatic` (same as
 `jsx_pragma = null`) or `@jsxRuntime classic` (uses `jsx_pragma`, or `"React"`
-if that is null). Default, namespace and named imports can match. Type-only
-imports never do. Details:
+if that is null).
+
+The name is looked up from the scope of the first JSX element (for the fragment
+factory, the first fragment), as `@typescript-eslint/scope-manager` does, so any
+binding can match: an import, a `const`, a function or a parameter. There is one
+reference per file for each factory. If nothing binds the name at that element,
+the next one is tried; if none does, no reference is added. Type declarations
+and type-only imports never match. Details:
 
 - Pragmas are read only from block comments in the file's leading comments,
   before the first token. Text in strings, templates or later comments is
