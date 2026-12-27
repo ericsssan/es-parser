@@ -1686,6 +1686,29 @@ pub const Parser = struct {
         self.ref_event_idx[@intFromEnum(node)] = event_idx + 1;
     }
 
+    /// Set `scope_events_mod.ref_pad` bits on the reference event of `node`. Does
+    /// nothing for a node that is not itself a reference.
+    pub fn setReferencePad(self: *Parser, node: NodeIndex, bits: u16) void {
+        if (!self.emit_scope_events or node == .none) return;
+        const idx = self.ref_event_idx[@intFromEnum(node)];
+        if (idx == 0 or idx > self.ev_len) return;
+        const ev = &self.ev_ptr[idx - 1];
+        if (ev.kind == .reference and ev.node == @intFromEnum(node)) ev._pad |= bits;
+    }
+
+    /// Turn the type reference that names `node` into a value read, for a
+    /// superclass that was parsed with the type grammar.
+    pub fn readTypeNameAsValue(self: *Parser, node: NodeIndex) void {
+        if (!self.emit_scope_events or self.node_tags_ptr[node.toInt()] != .ts_type_reference) return;
+        var name = self.node_data_ptr[node.toInt()].lhs;
+        while (name != .none and self.node_tags_ptr[name.toInt()] == .member_expr) name = self.node_data_ptr[name.toInt()].lhs;
+        if (name == .none) return;
+        const idx = self.ref_event_idx[name.toInt()];
+        if (idx == 0 or idx > self.ev_len) return;
+        const ev = &self.ev_ptr[idx - 1];
+        if (ev.kind == .reference and ev.node == name.toInt()) ev.aux = @intFromEnum(ReferenceKindU8.read);
+    }
+
     /// Mark a JSX element, or with `.fragment` a `<>…</>`, at its position in
     /// the event stream. Semantic analysis references the factory by name from
     /// the scope that is open here.
@@ -7386,6 +7409,7 @@ pub const Parser = struct {
             // raise it here; downstream type-aware tooling can.
             _ = self.advance(); // eat '='
             const expr = try self.parseAssignmentExpression();
+            self.setReferencePad(expr, scope_events_mod.ref_pad.either_space);
             _ = self.eat(.semicolon);
             return self.addNode(.{
                 .tag = .export_named,
@@ -7554,6 +7578,7 @@ pub const Parser = struct {
                     });
                 }
                 const expr = try self.parseAssignmentExpression();
+                self.setReferencePad(expr, scope_events_mod.ref_pad.either_space);
                 try self.expectSemicolon();
                 return self.addNode(.{
                     .tag = .export_default_expr,
@@ -7598,6 +7623,7 @@ pub const Parser = struct {
                     }
                 }
                 const expr = try self.parseAssignmentExpression();
+                self.setReferencePad(expr, scope_events_mod.ref_pad.either_space);
                 try self.expectSemicolon();
                 return self.addNode(.{
                     .tag = .export_default_expr,
@@ -7801,6 +7827,7 @@ pub const Parser = struct {
             if (spec_lhs != .none and self.nodeTag(@intFromEnum(spec_lhs)) == .property_ident) {
                 const kind: ReferenceKindU8 = if (specifier_is_type.items[i]) .type_read else .read;
                 try self.emitReference(kind, spec_lhs);
+                self.setReferencePad(spec_lhs, scope_events_mod.ref_pad.either_space);
             }
         }
         return self.addNode(.{

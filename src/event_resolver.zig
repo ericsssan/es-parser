@@ -36,6 +36,7 @@ const semantic_mod = @import("semantic.zig");
 const scope_events = @import("scope_events.zig");
 const Event = scope_events.Event;
 const EventKind = scope_events.EventKind;
+const ref_pad = scope_events.ref_pad;
 
 const code_path_mod = @import("code_path.zig");
 const CodePathBuilder = code_path_mod.CodePathBuilder;
@@ -132,6 +133,85 @@ fn ResultFor(comptime phase: ResolverPhase) type {
         .both => semantic_mod.SemanticResult,
         .scope_only => ScopePart,
     };
+}
+
+/// XORed into a name hash to key the type namespace apart from the value one.
+const type_space_salt: u64 = 0xd6e8feb86659fd93;
+
+/// The namespaces a declaration of each kind puts its name in, following
+/// typescript-eslint's scope manager.
+fn bindingSpaces(kind: BindingKind) struct { value: bool, type: bool } {
+    return switch (kind) {
+        .type_decl, .interface_decl, .type_param => .{ .value = false, .type = true },
+        .class_decl, .class_expr_name, .enum_decl, .enum_member, .namespace_decl, .import_binding, .type_import_binding, .implicit_global => .{ .value = true, .type = true },
+        .@"var", .let, .@"const", .function_decl, .function_decl_annex_b, .parameter, .catch_param, .fn_expr_name => .{ .value = true, .type = false },
+    };
+}
+
+/// The namespaces a reference looks its name up in.
+const RefSpace = enum {
+    value,
+    type,
+    /// Whichever binding of the two is nearer.
+    either,
+    /// The type, or failing that the value.
+    type_first,
+
+    inline fn of(kind: ReferenceKind, pad: u16) RefSpace {
+        if (pad & ref_pad.value_space != 0) return .value;
+        const either = pad & ref_pad.either_space != 0;
+        if (kind == .type_read) return if (either) .type_first else .type;
+        return if (either) .either else .value;
+    }
+};
+
+/// Of two bindings visible from one place, the one in the inner scope (scopes
+/// are numbered as they open). Within a scope, `tie` picks by declaration order:
+/// the latest so far while events are read, the first for a forward reference.
+fn nearerBinding(symbols: *const SymbolTable, a: ?SymbolId, b: ?SymbolId, tie: enum { first, latest }) ?SymbolId {
+    const x = a orelse return b;
+    const y = b orelse return a;
+    const xs = symbols.getScope(x).toInt();
+    const ys = symbols.getScope(y).toInt();
+    if (xs != ys) return if (xs > ys) x else y;
+    return if ((x.toInt() > y.toInt()) == (tie == .latest)) x else y;
+}
+
+/// Find a binding declared after its reference, by its namespace key.
+fn hoistedBinding(hoist_map: anytype, scopes: *const ScopeTree, ref_scope: ScopeId, key: u64) ?SymbolId {
+    const scope_count: u32 = @intCast(scopes.len());
+
+    // Walk var-scope ancestors first — O(1) hash lookup per level.
+    // This catches forward refs to var/function_decl (their decl_map
+    // entries are keyed by var-scope id).
+    // nearestVarScope and outerVarScope are O(1) via the precomputed
+    // var_scope field on each scope entry.
+    var vsid = scopes.nearestVarScope(ref_scope);
+    while (vsid.toInt() < scope_count) {
+        const hk = key ^ (@as(u64, vsid.toInt()) *% 0x9e3779b97f4a7c15);
+        if (hoist_map.get(hk)) |sym_id| return sym_id;
+        const next = scopes.outerVarScope(vsid);
+        if (!next.isValid() or next.toInt() == vsid.toInt()) break;
+        vsid = next;
+    }
+
+    // If the var-scope walk didn't resolve, walk the FULL lexical
+    // ancestor chain — block scopes too. This catches forward refs
+    // to let/const/class bindings (their decl_map entries are
+    // keyed by lexical scope id, not the enclosing var-scope id).
+    // Pattern this fixes: `compilerHost = { writeFile: (n,t) => {
+    // sourceMapText = t; }, ... }; let sourceMapText;` — the
+    // closure captures the let-declared var even though the
+    // .reference fires before the .declare in source order.
+    var lid = ref_scope;
+    while (lid.toInt() < scope_count) {
+        const hk = key ^ (@as(u64, lid.toInt()) *% 0x9e3779b97f4a7c15);
+        if (hoist_map.get(hk)) |sym_id| return sym_id;
+        const p = scopes.parent(lid);
+        if (!p.isValid() or p.toInt() == lid.toInt()) break;
+        lid = p;
+    }
+    return null;
 }
 
 /// Public entry: full pass — produces a complete `SemanticResult`.
@@ -238,7 +318,6 @@ fn resolveFullImpl(
     // for the same identifier (common in any function body) without hitting the
     // HashMap.  512 entries × 16 bytes = 8 KB — stays hot in L1D.
     // Entry is "empty" when hash == 0 (Wyhash(0, name) == 0 is negligibly rare).
-    const RefCacheEntry = struct { hash: u64, sym: SymbolId };
     var ref_cache: [512]RefCacheEntry = @splat(.{ .hash = 0, .sym = .none });
 
     // Per-depth undo stacks: on declare we record (name_hash, sym_id, prev) at
@@ -250,7 +329,7 @@ fn resolveFullImpl(
 
     // Unresolved ref ids collected during the main pass so the retry pass can
     // iterate only the small set (~5-20K) instead of scanning all refs (245K).
-    const UnresolvedRef = struct { ref_id: ReferenceId, name_hash: u64 };
+    const UnresolvedRef = struct { ref_id: ReferenceId, name_hash: u64, space: RefSpace };
     var unresolved_refs = std.ArrayList(UnresolvedRef).empty;
     // (freed by scope_arena.deinit)
 
@@ -571,29 +650,44 @@ fn resolveFullImpl(
                 //     E.g. `let x; const cb = () => { x = 1; };` where the
                 //     callback's body fires its `.reference` event before the
                 //     `let x` declare event in the parent scope.
-                const hk = name_hash ^ (@as(u64, scope_id.toInt()) *% 0x9e3779b97f4a7c15);
-                if (kind == .@"var" or kind == .function_decl) {
-                    const ghop = try hoist_map.getOrPut(sa, hk);
-                    if (!ghop.found_existing) {
-                        ghop.value_ptr.* = sym_id;
-                    } else {
-                        // Sibling redeclaration — route refs to the first one.
-                        sym_to_canonical.items[sym_id.toInt()] = ghop.value_ptr.*;
-                    }
-                } else {
-                    // First-write wins for non-redeclarable decls — preserves
-                    // the canonical-by-source-order property for downstream
-                    // resolution. Subsequent same-name decls in the same scope
-                    // are duplicate-decl errors (the parser handles those
-                    // separately) and shouldn't shadow the original entry.
-                    const ghop = try hoist_map.getOrPut(sa, hk);
-                    if (!ghop.found_existing) ghop.value_ptr.* = sym_id;
+                // A name is keyed once per namespace the binding belongs to.
+                const spaces = bindingSpaces(kind);
+                var keys: [2]u64 = undefined;
+                var key_count: usize = 0;
+                if (spaces.value) {
+                    keys[key_count] = name_hash;
+                    key_count += 1;
                 }
-                const gop = try scope_map.getOrPut(sa, name_hash);
-                const prev: ?SymbolId = if (gop.found_existing) gop.value_ptr.* else null;
-                try undo_stacks[target_depth].append(sa, .{ .name_hash = name_hash, .sym_id = sym_id, .prev = prev });
-                gop.value_ptr.* = sym_id;
-                ref_cache[name_hash & 511] = .{ .hash = name_hash, .sym = sym_id };
+                // Only TypeScript has type references.
+                if (spaces.type and ast.is_ts) {
+                    keys[key_count] = name_hash ^ type_space_salt;
+                    key_count += 1;
+                }
+                for (keys[0..key_count]) |key| {
+                    const hk = key ^ (@as(u64, scope_id.toInt()) *% 0x9e3779b97f4a7c15);
+                    if (kind == .@"var" or kind == .function_decl) {
+                        const ghop = try hoist_map.getOrPut(sa, hk);
+                        if (!ghop.found_existing) {
+                            ghop.value_ptr.* = sym_id;
+                        } else {
+                            // Sibling redeclaration — route refs to the first one.
+                            sym_to_canonical.items[sym_id.toInt()] = ghop.value_ptr.*;
+                        }
+                    } else {
+                        // First-write wins for non-redeclarable decls — preserves
+                        // the canonical-by-source-order property for downstream
+                        // resolution. Subsequent same-name decls in the same scope
+                        // are duplicate-decl errors (the parser handles those
+                        // separately) and shouldn't shadow the original entry.
+                        const ghop = try hoist_map.getOrPut(sa, hk);
+                        if (!ghop.found_existing) ghop.value_ptr.* = sym_id;
+                    }
+                    const gop = try scope_map.getOrPut(sa, key);
+                    const prev: ?SymbolId = if (gop.found_existing) gop.value_ptr.* else null;
+                    try undo_stacks[target_depth].append(sa, .{ .name_hash = key, .sym_id = sym_id, .prev = prev });
+                    gop.value_ptr.* = sym_id;
+                    ref_cache[key & 511] = .{ .hash = key, .sym = sym_id };
+                }
                 // Track running per-scope count — used by downstream code that
                 // expects `bindings_count` to be populated (see semantic.zig).
                 scopes.list.items(.bindings_count)[scope_id.toInt()] += 1;
@@ -618,19 +712,20 @@ fn resolveFullImpl(
                 const name_hash = std.hash.Wyhash.hash(0, try nameValue(ast, escaped, @fromBackingInt(@intCast(e.node)), &transient_names, sa));
 
                 // O(1) resolve via the scope_map (name_hash → sym_id for all visible names).
+                const space = RefSpace.of(ref_kind, e._pad);
                 if (sp == 0) {
-                    try unresolved_refs.append(sa, .{ .ref_id = ref_id, .name_hash = name_hash });
+                    try unresolved_refs.append(sa, .{ .ref_id = ref_id, .name_hash = name_hash, .space = space });
                     continue;
                 }
-                const cache_slot = &ref_cache[name_hash & 511];
-                const sym_id: ?SymbolId = if (cache_slot.hash == name_hash) blk: {
-                    // Cache hit — sym may be .none (known-unresolved in current scope).
-                    break :blk if (cache_slot.sym != .none) cache_slot.sym else null;
-                } else blk: {
-                    // Cache miss — probe scope_map and populate cache.
-                    const result = scope_map.get(name_hash);
-                    cache_slot.* = .{ .hash = name_hash, .sym = result orelse .none };
-                    break :blk result;
+                const sym_id: ?SymbolId = switch (space) {
+                    .value => visibleBinding(&ref_cache, &scope_map, name_hash),
+                    .type, .type_first => visibleBinding(&ref_cache, &scope_map, name_hash ^ type_space_salt),
+                    .either => nearerBinding(
+                        &symbols,
+                        visibleBinding(&ref_cache, &scope_map, name_hash),
+                        visibleBinding(&ref_cache, &scope_map, name_hash ^ type_space_salt),
+                        .latest,
+                    ),
                 };
                 if (sym_id) |sid| {
                     const csid = sym_to_canonical.items[sid.toInt()];
@@ -640,7 +735,7 @@ fn resolveFullImpl(
                     if (ref_kind == .type_of) symbols.markTypeOf(csid);
                 } else {
                     // Unresolved → retry pass handles forward refs (hoisted var/function).
-                    try unresolved_refs.append(sa, .{ .ref_id = ref_id, .name_hash = name_hash });
+                    try unresolved_refs.append(sa, .{ .ref_id = ref_id, .name_hash = name_hash, .space = space });
                 }
             },
 
@@ -847,61 +942,30 @@ fn resolveFullImpl(
     // using hoist_map (O(1) per level) instead of all_entries binary search
     // (O(log N) per level across every lexical scope).
     if (!skip_resolve) {
-        const scope_count: u32 = @intCast(scopes.len());
         for (unresolved_refs.items) |ur| {
             const ref_id = ur.ref_id;
             const ref_scope = references.getScope(ref_id);
             if (!ref_scope.isValid()) continue;
-            const name_hash = ur.name_hash;
-
-            // Walk var-scope ancestors first — O(1) hash lookup per level.
-            // This catches forward refs to var/function_decl (their decl_map
-            // entries are keyed by var-scope id).
-            // nearestVarScope and outerVarScope are O(1) via the precomputed
-            // var_scope field on each scope entry.
-            var resolved_in_var_walk = false;
-            var vsid = scopes.nearestVarScope(ref_scope);
-            while (vsid.toInt() < scope_count) {
-                const hk = name_hash ^ (@as(u64, vsid.toInt()) *% 0x9e3779b97f4a7c15);
-                if (hoist_map.get(hk)) |sym_id| {
-                    references.resolve(ref_id, sym_id);
-                    const rk = references.getKind(ref_id);
-                    if (rk.isRead()) symbols.markRead(sym_id);
-                    if (rk.isWrite() and rk != .write_init) symbols.markWritten(sym_id);
-                    if (rk == .type_of) symbols.markTypeOf(sym_id);
-                    resolved_in_var_walk = true;
-                    break;
-                }
-                const next = scopes.outerVarScope(vsid);
-                if (!next.isValid() or next.toInt() == vsid.toInt()) break;
-                vsid = next;
-            }
-
-            // If the var-scope walk didn't resolve, walk the FULL lexical
-            // ancestor chain — block scopes too. This catches forward refs
-            // to let/const/class bindings (their decl_map entries are
-            // keyed by lexical scope id, not the enclosing var-scope id).
-            // Pattern this fixes: `compilerHost = { writeFile: (n,t) => {
-            // sourceMapText = t; }, ... }; let sourceMapText;` — the
-            // closure captures the let-declared var even though the
-            // .reference fires before the .declare in source order.
-            if (!resolved_in_var_walk) {
-                var lid = ref_scope;
-                while (lid.toInt() < scope_count) {
-                    const hk = name_hash ^ (@as(u64, lid.toInt()) *% 0x9e3779b97f4a7c15);
-                    if (hoist_map.get(hk)) |sym_id| {
-                        references.resolve(ref_id, sym_id);
-                        const rk = references.getKind(ref_id);
-                        if (rk.isRead()) symbols.markRead(sym_id);
-                        if (rk.isWrite() and rk != .write_init) symbols.markWritten(sym_id);
-                        if (rk == .type_of) symbols.markTypeOf(sym_id);
-                        break;
-                    }
-                    const p = scopes.parent(lid);
-                    if (!p.isValid() or p.toInt() == lid.toInt()) break;
-                    lid = p;
-                }
-            }
+            const value_key = ur.name_hash;
+            const type_key = ur.name_hash ^ type_space_salt;
+            const found: ?SymbolId = switch (ur.space) {
+                .value => hoistedBinding(&hoist_map, &scopes, ref_scope, value_key),
+                .type => hoistedBinding(&hoist_map, &scopes, ref_scope, type_key),
+                .either => nearerBinding(
+                    &symbols,
+                    hoistedBinding(&hoist_map, &scopes, ref_scope, value_key),
+                    hoistedBinding(&hoist_map, &scopes, ref_scope, type_key),
+                    .first,
+                ),
+                .type_first => hoistedBinding(&hoist_map, &scopes, ref_scope, type_key) orelse
+                    hoistedBinding(&hoist_map, &scopes, ref_scope, value_key),
+            };
+            const sym_id = found orelse continue;
+            references.resolve(ref_id, sym_id);
+            const rk = references.getKind(ref_id);
+            if (rk.isRead()) symbols.markRead(sym_id);
+            if (rk.isWrite() and rk != .write_init) symbols.markWritten(sym_id);
+            if (rk == .type_of) symbols.markTypeOf(sym_id);
         }
     }
 
@@ -1005,6 +1069,16 @@ fn resolveFullImpl(
             .ref_by_sym = ref_by_sym,
         },
     };
+}
+
+const RefCacheEntry = struct { hash: u64, sym: SymbolId };
+
+/// The binding a key names at this point of the event stream. A cached `.none`
+/// means known-unresolved in the current scope.
+inline fn visibleBinding(cache: *[512]RefCacheEntry, scope_map: anytype, key: u64) ?SymbolId {
+    const slot = &cache[key & 511];
+    if (slot.hash != key) slot.* = .{ .hash = key, .sym = scope_map.get(key) orelse .none };
+    return if (slot.sym != .none) slot.sym else null;
 }
 
 const JsxSite = struct {

@@ -5266,7 +5266,7 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
             {
                 _ = try p.parseAssignmentExpression();
             } else {
-                _ = try ts_mod.parseType(p);
+                p.readTypeNameAsValue(try ts_mod.parseType(p));
             }
             // Handle mixin call after type: extends Base<T>()
             if (p.peek() == .l_paren) {

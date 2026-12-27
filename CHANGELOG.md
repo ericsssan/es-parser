@@ -23,6 +23,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Type and value names resolve in their own namespaces (#150).** A type
+  reference no longer resolves to a same-named parameter or variable, and a
+  value reference no longer resolves to a type alias, interface or type
+  parameter. Classes, enums, namespaces and imports are both. The operand of a
+  `typeof` query resolves to a value, including one named like a keyword type
+  (`typeof object`), and `export { x }`, `export default x` and `export = x`
+  take either. The superclass of a TypeScript class expression is now a `read`
+  reference rather than a `type_read`.
+
 - **The JSX factory reference reaches every kind of binding (#77).** `const h`,
   `function h` and parameters now get it, as imports do, and so does the
   `@jsxFrag` / `jsx_fragment_name` binding. The name is resolved from the scope

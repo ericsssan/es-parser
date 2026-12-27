@@ -2635,3 +2635,167 @@ test "issue #76 escaped declarations and references resolve to one name" {
         try testing.expectEqual(1, reads);
     }
 }
+
+// ── Value and type namespaces (#150) ───────────────────────────────────────
+
+/// How many references each of the two same-named bindings receives.
+const SpaceCase = struct {
+    src: []const u8,
+    name: []const u8 = "T",
+    first: BindingKind,
+    first_refs: u32,
+    second: BindingKind,
+    second_refs: u32,
+};
+
+fn expectSpaceCases(cases: []const SpaceCase) !void {
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.src});
+        var r = try analyzeTsModuleSource(c.src);
+        defer r.deinit(testing.allocator);
+        const first = findSymbolByKind(&r, c.name, c.first) orelse return error.SymbolNotFound;
+        const second = findSymbolByKind(&r, c.name, c.second) orelse return error.SymbolNotFound;
+        try testing.expectEqual(c.first_refs, r.symbols.getRefRange(first).len());
+        try testing.expectEqual(c.second_refs, r.symbols.getRefRange(second).len());
+    }
+}
+
+test "type references skip value-only bindings (#150)" {
+    try expectSpaceCases(&.{
+        .{ .src = "type T = 1; function f(T: T) {}", .first = .type_decl, .first_refs = 1, .second = .parameter, .second_refs = 0 },
+        .{ .src = "interface T {} const g = (T: T[]) => {};", .first = .interface_decl, .first_refs = 1, .second = .parameter, .second_refs = 0 },
+        .{ .src = "type T = 1; { declare const T: any; let a: T; }", .first = .type_decl, .first_refs = 1, .second = .@"const", .second_refs = 0 },
+        .{ .src = "type T = 1; function f() { let a: T; var T; }", .first = .type_decl, .first_refs = 1, .second = .@"var", .second_refs = 0 },
+        .{ .src = "type T = 1; function f() { let T; return null as any as T; }", .first = .type_decl, .first_refs = 1, .second = .let, .second_refs = 0 },
+        .{ .src = "type T = 1; const x = function T() { let a: T; };", .first = .type_decl, .first_refs = 1, .second = .fn_expr_name, .second_refs = 0 },
+        .{ .src = "type T = 1; try {} catch (T) { let a: T; }", .first = .type_decl, .first_refs = 1, .second = .catch_param, .second_refs = 0 },
+        .{ .src = "function T() {} function f<T>(x: T) {}", .first = .type_param, .first_refs = 1, .second = .function_decl, .second_refs = 0 },
+        // The type is declared after the reference.
+        .{ .src = "function f(T: T) {} interface T {}", .first = .interface_decl, .first_refs = 1, .second = .parameter, .second_refs = 0 },
+        .{ .src = "declare const T: any; function f() { { let a: T; type T = 1; } }", .first = .type_decl, .first_refs = 1, .second = .@"const", .second_refs = 0 },
+        // Declarations of one name in one scope.
+        .{ .src = "type T = 1; declare const T: any; let a: T;", .first = .type_decl, .first_refs = 1, .second = .@"const", .second_refs = 0 },
+        .{ .src = "let a: T; declare const T: any; type T = 1;", .first = .type_decl, .first_refs = 1, .second = .@"const", .second_refs = 0 },
+        // `implements`, `extends` and qualified names are type references too.
+        .{ .src = "interface T {} function f(T: any) { class C implements T {} }", .first = .interface_decl, .first_refs = 1, .second = .parameter, .second_refs = 0 },
+        .{ .src = "interface T {} function f(T: any) { interface J extends T {} }", .first = .interface_decl, .first_refs = 1, .second = .parameter, .second_refs = 0 },
+        .{ .src = "namespace T { export type A = 1; } function f(T: T.A) {}", .first = .namespace_decl, .first_refs = 1, .second = .parameter, .second_refs = 0 },
+    });
+}
+
+test "value references skip type-only bindings (#150)" {
+    try expectSpaceCases(&.{
+        .{ .src = "declare const T: any; type T = 1; T;", .first = .@"const", .first_refs = 1, .second = .type_decl, .second_refs = 0 },
+        .{ .src = "declare const T: any; { interface T {} T; }", .first = .@"const", .first_refs = 1, .second = .interface_decl, .second_refs = 0 },
+        .{ .src = "declare const T: any; function f<T>() { T; }", .first = .@"const", .first_refs = 1, .second = .type_param, .second_refs = 0 },
+        .{ .src = "let T; { type T = 1; T = 2; }", .first = .let, .first_refs = 1, .second = .type_decl, .second_refs = 0 },
+        .{ .src = "function f() { T(); type T = 1; } function T() {}", .first = .function_decl, .first_refs = 1, .second = .type_decl, .second_refs = 0 },
+    });
+}
+
+test "typeof type queries resolve to values (#150)" {
+    try expectSpaceCases(&.{
+        .{ .src = "declare const T: any; type T = typeof T;", .first = .@"const", .first_refs = 1, .second = .type_decl, .second_refs = 0 },
+        .{ .src = "declare const T: any; { interface T {} let x: typeof T.a; }", .first = .@"const", .first_refs = 1, .second = .interface_decl, .second_refs = 0 },
+        .{ .src = "type T = 1; function f(T: number): typeof T { return 0; }", .first = .parameter, .first_refs = 1, .second = .type_decl, .second_refs = 0 },
+        .{ .src = "let x: typeof T; declare const T: any; type T = 1;", .first = .@"const", .first_refs = 1, .second = .type_decl, .second_refs = 0 },
+        // The type arguments of a query are types.
+        .{ .src = "declare function g<U>(): U; type T = 1; function f(T: any) { let x: typeof g<T>; }", .first = .type_decl, .first_refs = 1, .second = .parameter, .second_refs = 0 },
+    });
+}
+
+test "typeof resolves a value named like a keyword type (#150)" {
+    var r = try analyzeTsSource("const object = {}; let a: typeof object; let b: object;");
+    defer r.deinit(testing.allocator);
+    const sym = findSymbolByKind(&r, "object", .@"const") orelse return error.SymbolNotFound;
+    // The declarator's write and the query, but not the `object` keyword type.
+    try testing.expectEqual(@as(u32, 2), r.symbols.getRefRange(sym).len());
+}
+
+test "export references may name a type or a value (#150)" {
+    const exports = [_][]const u8{
+        "export { T };", "export default T;", "export = T;", "export type { T };", "export { type T };",
+    };
+    const bindings = [_]struct { src: []const u8, kind: BindingKind }{
+        .{ .src = "type T = 1;", .kind = .type_decl },
+        .{ .src = "interface T {}", .kind = .interface_decl },
+        .{ .src = "const T = 0;", .kind = .@"const" },
+    };
+    for (bindings) |b| for (exports) |e| for ([_]bool{ false, true }) |forward| {
+        var buf: [64]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "{s} {s}", .{ if (forward) e else b.src, if (forward) b.src else e });
+        errdefer std.debug.print("case: {s}\n", .{src});
+        var r = try analyzeTsModuleSource(src);
+        defer r.deinit(testing.allocator);
+        const sym = findSymbolByKind(&r, "T", b.kind) orelse return error.SymbolNotFound;
+        const writes: u32 = if (b.kind == .@"const") 1 else 0;
+        try testing.expectEqual(writes + 1, r.symbols.getRefRange(sym).len());
+    };
+    // `export type` takes the type when the name is both.
+    try expectSpaceCases(&.{
+        .{ .src = "type T = 1; const T = 0; export type { T };", .first = .type_decl, .first_refs = 1, .second = .@"const", .second_refs = 1 },
+    });
+}
+
+test "declarations that are both a type and a value take either reference (#150)" {
+    const sources = [_]struct { src: []const u8, kind: BindingKind }{
+        .{ .src = "class T {}", .kind = .class_decl },
+        .{ .src = "enum T {}", .kind = .enum_decl },
+        .{ .src = "namespace T { export const a = 1; }", .kind = .namespace_decl },
+        .{ .src = "import { T } from 'm';", .kind = .import_binding },
+        .{ .src = "import type { T } from 'm';", .kind = .type_import_binding },
+        .{ .src = "import T = require('m');", .kind = .import_binding },
+    };
+    for (sources) |s| {
+        var buf: [96]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "{s} let a: T; T;", .{s.src});
+        errdefer std.debug.print("case: {s}\n", .{src});
+        var r = try analyzeTsModuleSource(src);
+        defer r.deinit(testing.allocator);
+        const sym = findSymbolByKind(&r, "T", s.kind) orelse return error.SymbolNotFound;
+        try testing.expectEqual(@as(u32, 2), r.symbols.getRefRange(sym).len());
+    }
+}
+
+test "pre-declared globals take type and value references (#150)" {
+    const allocator = testing.allocator;
+    const source = "function f(Promise: any): Promise<void> {}";
+    var _lr = try Lexer.tokenizeWithLanguage(allocator, source, .ts);
+    defer _lr.deinit(allocator);
+    var tokens = _lr.tokens;
+    var tree = try Parser.parseWithOptions(allocator, source, tokens.slice(), .{ .language = .ts, .emit_events = true });
+    defer tree.deinit(allocator);
+    var r = try semantic.SemanticAnalyzer.analyzeWithGlobals(allocator, &tree, "Promise");
+    defer r.deinit(allocator);
+    const global = findSymbolByKind(&r, "Promise", .implicit_global) orelse return error.SymbolNotFound;
+    const param = findSymbolByKind(&r, "Promise", .parameter) orelse return error.SymbolNotFound;
+    try testing.expectEqual(@as(u32, 1), r.symbols.getRefRange(global).len());
+    try testing.expectEqual(@as(u32, 0), r.symbols.getRefRange(param).len());
+}
+
+test "a class expression reads its superclass as a value (#150)" {
+    const sources = [_][]const u8{
+        "const T = class extends Base {};",
+        "const T = class extends Base<number> {};",
+        "const T = class extends Base.Inner {};",
+        "const T = class extends Base() {};",
+    };
+    for (sources) |source| {
+        var buf: [96]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "declare const Base: any; type Base = 1; {s}", .{source});
+        errdefer std.debug.print("case: {s}\n", .{src});
+        var r = try analyzeTsSource(src);
+        defer r.deinit(testing.allocator);
+        const value = findSymbolByKind(&r, "Base", .@"const") orelse return error.SymbolNotFound;
+        const range = r.symbols.getRefRange(value);
+        try testing.expectEqual(@as(u32, 1), range.len());
+        try testing.expectEqual(ReferenceKind.read, r.references.getKind(r.ref_by_sym[range.start]));
+    }
+}
+
+test "a forward export takes the first of two declarations in a scope (#150)" {
+    try expectSpaceCases(&.{
+        .{ .src = "export = T; declare function T(): void; declare namespace T {}", .first = .function_decl, .first_refs = 1, .second = .namespace_decl, .second_refs = 0 },
+        .{ .src = "declare function T(): void; declare namespace T {} export = T;", .first = .function_decl, .first_refs = 0, .second = .namespace_decl, .second_refs = 1 },
+    });
+}
