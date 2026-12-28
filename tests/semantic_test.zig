@@ -2533,7 +2533,8 @@ test "every place that goes back drops the parent links of its nodes (#151)" {
 }
 
 test "a rejected type parameter list does not make later ones declare names (#151)" {
-    const class = " class C { m<T>(v: T) {} y: T } type T = 1;";
+    // Object methods parse type parameters without opting into declarations.
+    const suffix = " const obj = { m<T>(v: T) {} }; let y: T; type T = 1;";
     for ([_]struct { head: []const u8, valid: bool = false }{
         .{ .head = "q0 < { p: 1 < m };", .valid = true }, // call signature
         .{ .head = "q0 < { m < 1 };" }, // method signature
@@ -2546,7 +2547,7 @@ test "a rejected type parameter list does not make later ones declare names (#15
         .{ .head = "x = function <m 1>() {};" },
         .{ .head = "x = async function <m 1>() {};" },
     }) |case| {
-        const source = try std.mem.concat(testing.allocator, u8, &.{ case.head, class });
+        const source = try std.mem.concat(testing.allocator, u8, &.{ case.head, suffix });
         defer testing.allocator.free(source);
         errdefer std.debug.print("{s}\n", .{source});
         var t = try Analyzed.init(source, .ts);
