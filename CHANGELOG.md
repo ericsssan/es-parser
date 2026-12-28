@@ -18,6 +18,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **AST token indexing for TypeScript angle splits (#148).** Use `Ast.tokens`
+  with AST token indices. The parser inserts each committed split piece into
+  the AST token stream, so indices after the split can differ from the original
+  lexer indices. When the AST contains splits, the lexer token buffer is restored
+  and the AST owns its expanded token buffer, released by `Ast.deinit`. Other
+  ASTs borrow lexer tokens. Keep the lexer result and source alive while using
+  the AST to cover both cases.
+
 - **zbc is a lazy, opt-in dependency (#81).** The self-check moved from the
   install step to `zig build zbc -Dzbc`. Other builds, including those of
   dependents, no longer request zbc, and conformance steps no longer run it.
@@ -30,6 +38,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that `typeof a.b<string>` keeps its type arguments under `ts_typeof_type`.
 
 ### Fixed
+
+- **TypeScript angle-token ranges (#148).** Split angle operators now have
+  correct byte offsets and text in nested types, calls and decorators, including
+  next to assignment. Failed lookahead, including JSX type-argument parsing,
+  restores the original operator token.
 
 - **References find declarations that follow them (#168).** A reference in a
   scope that declares the name later, as in `let x; { x; let x; }`, no longer

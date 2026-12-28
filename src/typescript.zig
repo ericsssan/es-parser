@@ -149,7 +149,6 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
     if (p.peek() == .kw_extends and !(try p.extendsKnownToFail(&p.ts_failed_conditional_extends, p.tok_i))) {
         const frame = p.beginSpecFrame(p.speculationKey(p.tok_i));
         const snap = p.saveSpeculative();
-        const mj = beginMutJournal(p);
 
         const extends_tok = p.advance(); // consume `extends`
         // `infer` types in the clause are declared in a scope that also covers
@@ -173,7 +172,6 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
         const check_type = check_type_result catch {
             // Backtrack if extends clause fails to parse
             p.restoreSpeculative(snap);
-            undoMutJournal(p, mj);
             p.noteSpeculationFailed(&p.ts_failed_conditional_extends, frame, 0);
             return result;
         };
@@ -181,12 +179,10 @@ pub fn parseType(p: *Parser) Error!NodeIndex {
         if (p.peek() != .question) {
             // Not a conditional type — backtrack
             p.restoreSpeculative(snap);
-            undoMutJournal(p, mj);
             p.noteSpeculationFailed(&p.ts_failed_conditional_extends, frame, 0);
             return result;
         }
 
-        keepMutJournal(p, mj);
         const has_infer = p.ts_infer_types_parsed != infer_types_before;
         if (!has_infer) p.elideScope(infer_scope_ev);
         _ = p.advance(); // consume `?`
@@ -447,7 +443,6 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
             if (p.peek() == .kw_extends and !(try p.extendsKnownToFail(&p.ts_failed_infer_constraints, p.tok_i))) {
                 const frame = p.beginSpecFrame(p.speculationKey(p.tok_i));
                 const snap = p.saveSpeculative();
-                const mj = beginMutJournal(p);
                 _ = p.advance(); // consume `extends`
                 const prev_bail = p.ts_type_literal_bail;
                 p.ts_type_literal_bail = true;
@@ -460,10 +455,9 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
                     // Backtrack: either parse failed or `?` follows in a context
                     // where conditional types are allowed (not in extends check type)
                     p.restoreSpeculative(snap);
-                    undoMutJournal(p, mj);
                     constraint = .none;
                     p.noteSpeculationFailed(&p.ts_failed_infer_constraints, frame, 0);
-                } else keepMutJournal(p, mj);
+                }
             }
             try p.emitInferDeclare(type_param);
             return p.addNode(.{
@@ -658,20 +652,17 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
             const prefix_tok = p.advance(); // consume `?` or `!`
             // Speculatively parse inner type; bare `?` or `!` is also valid JSDoc.
             const snap = p.saveSpeculative();
-            const mj = beginMutJournal(p);
             const maybe_inner = parsePrimaryType(p) catch null;
             // If parsing failed OR new diagnostics were added (parse emitted errors without Zig error),
             // restore state and return a dummy node for the `?`/`!` token.
             if (maybe_inner == null or p.diagnostics.items.len > snap.diag_len) {
                 p.restoreSpeculative(snap);
-                undoMutJournal(p, mj);
                 return p.addNode(.{
                     .tag = .ts_type_reference,
                     .main_token = prefix_tok,
                     .data = .{ .lhs = .none, .rhs = .none },
                 });
             }
-            keepMutJournal(p, mj);
             return maybe_inner.?;
         },
 
@@ -1742,32 +1733,6 @@ fn parseTypeParameterListImpl(p: *Parser, allow_const: bool) Error!SubRange {
     return range;
 }
 
-/// Journal of in-place token splits (`>>` → `>` `>`, `<<` → `<` `<`) made
-/// by a type speculation, as `tryParseTsTypeArguments` keeps one. A rejected
-/// attempt undoes its splits and restores `tok_mut_end`: left in place they
-/// change the tokens the parser re-reads, and `tok_mut_end` past earlier
-/// tokens turns the failure memos off for them (`Parser.speculationKey`).
-/// An accepted attempt keeps the splits; the entries stay in the journal
-/// only for an enclosing recorder.
-const MutJournal = struct { top: usize, end: u32, prev: bool };
-
-fn beginMutJournal(p: *Parser) MutJournal {
-    const j: MutJournal = .{ .top = p.tok_mut_log.items.len, .end = p.tok_mut_end, .prev = p.record_tok_muts };
-    p.record_tok_muts = true;
-    return j;
-}
-
-fn undoMutJournal(p: *Parser, j: MutJournal) void {
-    p.undoTokMuts(j.top);
-    p.tok_mut_end = j.end;
-    p.record_tok_muts = j.prev;
-}
-
-fn keepMutJournal(p: *Parser, j: MutJournal) void {
-    p.record_tok_muts = j.prev;
-    if (!j.prev) p.tok_mut_log.shrinkRetainingCapacity(j.top);
-}
-
 /// Expression parsers for the expressions a type can contain (computed
 /// member names, parameter defaults, `import()` options). They turn
 /// `Parser.ts_type_literal_bail` off: expression parsing has speculations
@@ -1840,10 +1805,7 @@ pub fn parseTypeArguments(p: *Parser) Error!SubRange {
     // Handle '<<' — e.g. foo<<T>() => R> where '<T>() => R' is a generic function type arg.
     // Split the first '<' as the opening bracket; leave the second '<' for the inner type.
     if (p.peek() == .less_less) {
-        p.recordTokMut(p.tok_i);
-        p.tags_ptr[p.tok_i] = .less_than;
-        p.tok_starts_ptr[p.tok_i] += 1;
-        // tok_i unchanged — the second '<' is now the current token for inner parsing.
+        try p.splitAngleToken(.less_than);
     } else {
         _ = try p.expect(.less_than);
     }
@@ -2851,40 +2813,12 @@ fn isClosingAngleBracket(tag: @import("token.zig").Tag) bool {
 pub fn expectClosingAngleBracket(p: *Parser) Error!void {
     switch (p.peek()) {
         .greater_than => _ = p.advance(),
-        .greater_greater => {
-            // `>>` → consume first `>`, leave second as `>`
-            p.recordTokMut(p.tok_i);
-            p.tags_ptr[p.tok_i] = .greater_than;
-            // Advance the start position by 1 byte so the remaining `>` is correct
-            p.tok_starts_ptr[p.tok_i] += 1;
-        },
-        .greater_greater_greater => {
-            // `>>>` → consume first `>`, leave `>>`
-            p.recordTokMut(p.tok_i);
-            p.tags_ptr[p.tok_i] = .greater_greater;
-            p.tok_starts_ptr[p.tok_i] += 1;
-        },
-        .greater_equal => {
-            // `>=` → consume first `>`, leave `=`
-            p.recordTokMut(p.tok_i);
-            p.tags_ptr[p.tok_i] = .equal;
-            p.tok_starts_ptr[p.tok_i] += 1;
-        },
-        .greater_greater_equal => {
-            // `>>=` → consume first `>`, leave `>=`
-            p.recordTokMut(p.tok_i);
-            p.tags_ptr[p.tok_i] = .greater_equal;
-            p.tok_starts_ptr[p.tok_i] += 1;
-        },
-        .greater_greater_greater_equal => {
-            // `>>>=` → consume first `>`, leave `>>=`
-            p.recordTokMut(p.tok_i);
-            p.tags_ptr[p.tok_i] = .greater_greater_equal;
-            p.tok_starts_ptr[p.tok_i] += 1;
-        },
-        else => {
-            _ = try p.expect(.greater_than);
-        },
+        .greater_greater => try p.splitAngleToken(.greater_than),
+        .greater_greater_greater => try p.splitAngleToken(.greater_greater),
+        .greater_equal => try p.splitAngleToken(.equal),
+        .greater_greater_equal => try p.splitAngleToken(.greater_equal),
+        .greater_greater_greater_equal => try p.splitAngleToken(.greater_greater_equal),
+        else => _ = try p.expect(.greater_than),
     }
 }
 

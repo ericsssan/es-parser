@@ -733,7 +733,9 @@ pub const Ast = struct {
     /// duplicate `function f` overloads are not flagged as redeclarations.
     is_ts: bool = false,
     nodes: NodeList.Slice,
+    /// Usually borrowed from the lexer. Owned if the parser expanded TS angle tokens.
     tokens: TokenList.Slice,
+    owns_tokens: bool = false,
     extra_data: []const u32,
     /// True allocation capacity behind extra_data (>= extra_data.len). Non-zero
     /// only when the parser transferred the buffer without shrink-realloc (the
@@ -791,7 +793,7 @@ pub const Ast = struct {
 
     pub fn deinit(self: *Ast, allocator: std.mem.Allocator) void {
         self.nodes.deinit(allocator);
-        // tokens are NOT owned by Ast — the caller manages their lifetime
+        if (self.owns_tokens) self.tokens.deinit(allocator);
         // Free extra_data using the true backing allocation size. When the parser
         // transferred the buffer without shrink-realloc, extra_data_cap records the
         // actual allocation capacity (>= extra_data.len); otherwise cap == 0 and

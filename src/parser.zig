@@ -316,10 +316,13 @@ const Language = @import("token.zig").Language;
 pub const Parser = struct {
     const LabelEntry = struct { name: []const u8, fn_depth: u16, is_loop: bool = false };
 
-    /// A single recorded token rewrite, used to undo TS `>>`→`>` / `<<`→`<`
-    /// splits when a speculative type-argument parse backtracks. See
-    /// `tok_mut_log` / `recordTokMut`.
-    pub const TokMut = struct { idx: u32, tag: TokenTag, start: u32 };
+    const TokenSplit = struct {
+        idx: u32,
+        tag: TokenTag,
+        start: u32,
+        len: u32,
+        newline: bool,
+    };
 
     source: []const u8,
     tokens: TokenList.Slice,
@@ -329,14 +332,14 @@ pub const Parser = struct {
     tags_ptr: [*]TokenTag,
     /// Cached pointer to has_newline_before — used by isOnNewLine (called once
     /// per parseExpressionPrec iteration).
-    newlines_ptr: [*]const bool,
+    newlines_ptr: [*]bool,
     /// Cached pointer to has_unicode_escape — lets isStrictReservedWord skip
     /// the O(n) indexOfScalar backslash scan for plain identifiers.
     has_escape_ptr: [*]const bool,
     /// Cached pointer to token byte starts (mutable for TS `>>` splitting).
     tok_starts_ptr: [*]u32,
     /// Cached pointer to token byte lengths.
-    tok_lens_ptr: [*]const u32,
+    tok_lens_ptr: [*]u32,
     tok_i: usize,
     /// Visible token count for the parser. Equals `tokens.len` (the lexer has
     /// finalized the token array before parsing begins).
@@ -436,22 +439,12 @@ pub const Parser = struct {
     gpa: std.mem.Allocator,
     max_nodes: usize,
 
-    /// Journal of in-place token rewrites (the TS `>>`→`>` / `<<`→`<` splits)
-    /// made while speculatively parsing type arguments. The mutation helpers
-    /// in typescript.zig append the original (tag, start) here, but ONLY while
-    /// `record_tok_muts` is true. When a speculative `tryParseTsTypeArguments`
-    /// backtracks it replays this journal in reverse to undo the splits, which
-    /// would otherwise corrupt the token stream for later parses (e.g. a
-    /// trailing `>>` in a sibling enum member). Zero cost on the committed path.
-    tok_mut_log: std.ArrayList(TokMut) = .empty,
-    record_tok_muts: bool = false,
-    /// One past the highest token index rewritten in place (`recordTokMut`)
-    /// and not since undone: tokens from this index on are exactly as lexed.
-    /// An upper bound: a speculation that undoes its rewrites restores it.
+    /// Consumed angle bytes, recorded without moving later tokens. The saved
+    /// fields let speculation undo each split and let the final AST materialize
+    /// each committed byte as its own token.
+    token_splits: std.ArrayList(TokenSplit) = .empty,
+    /// One past the highest rewritten token index. Speculation restores it.
     tok_mut_end: u32 = 0,
-    /// A rewrite could not be journaled (OOM), so an undo may have left it in
-    /// place and `tok_mut_end` can under-report. Disables the failure memos.
-    tok_mut_untracked: bool = false,
 
     // Failure memos for TS speculative parses that start at a `<`. A key is
     // `(byte offset of the '<') << 32 | speculationContext()`. A parse that
@@ -908,7 +901,10 @@ pub const Parser = struct {
         defer if (p.node_end_toks.len > 0) allocator.free(p.node_end_toks);
         defer p.private_decls.deinit(allocator);
         defer p.private_refs.deinit(allocator);
-        defer p.tok_mut_log.deinit(allocator);
+        defer p.token_splits.deinit(allocator);
+        // The input buffer belongs to the caller. Also restore it on errors
+        // before the expanded token slice can be handed to the AST.
+        defer p.restoreTokenSplits(.{ .len = 0, .end = 0 });
         defer p.ts_failed_type_args.deinit(allocator);
         defer p.ts_failed_type_args_no_infer.deinit(allocator);
         defer p.ts_failed_generic_arrows.deinit(allocator);
@@ -982,6 +978,9 @@ pub const Parser = struct {
 
         p.syncYieldLex();
         try p.parseProgram();
+
+        const owns_tokens = try p.expandTokenSplits();
+        errdefer if (owns_tokens) p.tokens.deinit(allocator);
 
         // TSX only: rewrite the token stream so each JSX text child is one jsx_text
         // token (matching .jsx), remapping all token-index references (#70). Runs
@@ -1070,6 +1069,7 @@ pub const Parser = struct {
             .is_ts = p.is_ts,
             .nodes = p.nodes.toOwnedSlice(),
             .tokens = p.tokens,
+            .owns_tokens = owns_tokens,
             .extra_data = extra_data_slice,
             .extra_data_cap = extra_data_cap,
             .errors = errors,
@@ -1295,7 +1295,7 @@ pub const Parser = struct {
         self.node_main_token_ptr[result] = node.main_token;
         self.node_data_ptr[result]       = node.data;
         self.nodes.len += 1;
-        self.node_end_toks[result] = if (self.tok_i > 0) @intCast(self.tok_i - 1) else 0;
+        self.node_end_toks[result] = self.lastConsumedToken();
         // Emit a `throwable` event for call/member/new/yield expressions evaluated in
         // a try body, so the CFG makes the catch reachable (#57). `in_try_body` is
         // almost always false — a single predictable bool read on the hot path.
@@ -2507,7 +2507,7 @@ pub const Parser = struct {
             .rhs = NodeIndex.fromInt(range.end),
         };
         self.node_data_ptr[0] = root_data;
-        self.node_end_toks[0] = if (self.tok_i > 0) @intCast(self.tok_i - 1) else 0;
+        self.node_end_toks[0] = self.lastConsumedToken();
 
         // Validate that named exports without 'from' refer to declared bindings.
         // Spec: It is a SyntaxError if any element of ExportedBindings does
@@ -4711,7 +4711,7 @@ pub const Parser = struct {
                         self.node_data_ptr[catch_param.toInt()].rhs = type_ann;
                         // Extend the identifier range through the annotation so rules
                         // reporting `node: identifier` get the full typed span.
-                        self.node_end_toks[catch_param.toInt()] = if (self.tok_i > 0) @intCast(self.tok_i - 1) else 0;
+                        self.node_end_toks[catch_param.toInt()] = self.lastConsumedToken();
                     }
                     // Check if the type is `any` or `unknown` — only those are valid.
                     const tok_tag = self.tokenTagAt(type_tok);
@@ -4970,7 +4970,7 @@ pub const Parser = struct {
                 // Extend identifier range through the type annotation so rules
                 // that report `node: identifier` get the full typed span.
                 // (Same treatment as parameter identifiers at parseParam.)
-                self.node_end_toks[binding.toInt()] = if (self.tok_i > 0) @intCast(self.tok_i - 1) else 0;
+                self.node_end_toks[binding.toInt()] = self.lastConsumedToken();
                 // The annotation now lives in the identifier's data.rhs, so its
                 // parent is derivable by buildParentsOnly — no fixup needed.
             }
@@ -5697,17 +5697,9 @@ pub const Parser = struct {
                 }
                 // TS type args + call: @g<number>()
                 if (self.is_ts and self.peek() == .less_than) {
-                    const saved_tok = self.tok_i;
-                    const saved_diag = self.diagnostics.items.len;
-                    const saved_nodes = self.nodes.len;
-                    const saved_extra = self.extra_data.items.len;
-                    const saved_ev = self.eventMark();
+                    const saved = self.saveSpeculative();
                     _ = typescript.parseTypeArguments(self) catch {
-                        self.tok_i = saved_tok;
-                        self.truncateDiagnostics(saved_diag);
-                        self.truncateNodes(@intCast(saved_nodes));
-                        self.extra_data.shrinkRetainingCapacity(saved_extra);
-                        self.resetEventsTo(saved_ev);
+                        self.restoreSpeculative(saved);
                     };
                 }
                 // call: @dec() or @dec(args)
@@ -6834,7 +6826,7 @@ pub const Parser = struct {
                 // @typescript-eslint extends the parameter Identifier's range
                 // through its typeAnnotation. Update end_tok so rules calling
                 // sourceCode.getText(param) get `name: Type`, not just `name`.
-                self.node_end_toks[binding.toInt()] = if (self.tok_i > 0) @intCast(self.tok_i - 1) else 0;
+                self.node_end_toks[binding.toInt()] = self.lastConsumedToken();
                 // Annotation lives in the identifier's data.rhs → parent is
                 // derivable by buildParentsOnly, no fixup needed.
             }
@@ -6852,7 +6844,7 @@ pub const Parser = struct {
             const ann_idx = param_type_annotation.toInt();
             try self.parent_fixups.append(self.gpa, ann_idx);
             try self.parent_fixups.append(self.gpa, @intCast(binding.toInt()));
-            self.node_end_toks[binding.toInt()] = if (self.tok_i > 0) @intCast(self.tok_i - 1) else 0;
+            self.node_end_toks[binding.toInt()] = self.lastConsumedToken();
         }
 
         // TS1015: Parameter cannot have question mark and initializer.
@@ -9289,20 +9281,34 @@ pub const Parser = struct {
         try self.emitDiagnostic(self.currentSpan(), "{s}", .{message});
     }
 
-    /// Record the current (tag, start) of token `idx` before an in-place
-    /// rewrite, so a backtracking speculative type-argument parse can undo it.
-    /// Journals only while `record_tok_muts` is set (i.e. inside speculation);
-    /// always raises `tok_mut_end`.
-    pub fn recordTokMut(self: *Parser, idx: usize) void {
-        if (idx >= self.tok_mut_end) self.tok_mut_end = @intCast(idx + 1);
-        if (!self.record_tok_muts) return;
-        self.tok_mut_log.append(self.gpa, .{
+    /// Consume the leading angle byte, leaving the suffix at the cursor.
+    pub fn splitAngleToken(self: *Parser, remainder: TokenTag) Error!void {
+        const idx = self.tok_i;
+        // The expanded token indices and the temporary indices counting
+        // backwards from maxInt(u32) must both fit.
+        if (self.parsed_len + self.token_splits.items.len >= std.math.maxInt(u32)) return error.OutOfMemory;
+        try self.token_splits.append(self.gpa, .{
             .idx = @intCast(idx),
             .tag = self.tags_ptr[idx],
             .start = self.tok_starts_ptr[idx],
-        }) catch {
-            self.tok_mut_untracked = true;
-        };
+            .len = self.tok_lens_ptr[idx],
+            .newline = self.newlines_ptr[idx],
+        });
+        self.tok_mut_end = @max(self.tok_mut_end, @as(u32, @intCast(idx + 1)));
+        self.tags_ptr[idx] = remainder;
+        self.tok_starts_ptr[idx] += 1;
+        self.tok_lens_ptr[idx] = @intCast(remainder.lexeme().?.len);
+        self.newlines_ptr[idx] = false;
+    }
+
+    pub fn lastConsumedToken(self: *const Parser) callconv(hot_inline) TokenIndex {
+        const splits = self.token_splits.items;
+        if (splits.len != 0 and splits[splits.len - 1].idx == self.tok_i) {
+            // The cursor still points to the suffix. Refer to the consumed
+            // prefix until expandTokenSplits assigns it a real token index.
+            return ~@as(u32, @intCast(splits.len - 1));
+        }
+        return if (self.tok_i > 0) @intCast(self.tok_i - 1) else 0;
     }
 
     /// Inside brackets or a function body a `:` can no longer be taken for the
@@ -9347,7 +9353,7 @@ pub const Parser = struct {
     /// null when no memo applies: tokens from `idx` on were rewritten, so the
     /// parse would not see the tokens a recorded result was computed from.
     pub fn speculationKey(self: *const Parser, idx: usize) ?u64 {
-        if (self.tok_mut_untracked or self.tok_mut_end > idx) return null;
+        if (self.tok_mut_end > idx) return null;
         return (@as(u64, self.tok_starts_ptr[idx]) << 32) | self.speculationContext();
     }
 
@@ -9535,17 +9541,75 @@ pub const Parser = struct {
         return 2 * b >= @as(u32, self.nestingBudget());
     }
 
-    /// Undo all token rewrites recorded at or after `log_top` (in reverse),
-    /// then truncate the journal back to `log_top`.
-    pub fn undoTokMuts(self: *Parser, log_top: usize) void {
-        var i = self.tok_mut_log.items.len;
-        while (i > log_top) {
+    pub const TokenSplitMark = struct { len: usize, end: u32 };
+
+    pub fn markTokenSplits(self: *const Parser) TokenSplitMark {
+        return .{ .len = self.token_splits.items.len, .end = self.tok_mut_end };
+    }
+
+    pub fn restoreTokenSplits(self: *Parser, mark: TokenSplitMark) void {
+        var i = self.token_splits.items.len;
+        while (i > mark.len) {
             i -= 1;
-            const m = self.tok_mut_log.items[i];
+            const m = self.token_splits.items[i];
             self.tags_ptr[m.idx] = m.tag;
             self.tok_starts_ptr[m.idx] = m.start;
+            self.tok_lens_ptr[m.idx] = m.len;
+            self.newlines_ptr[m.idx] = m.newline;
         }
-        self.tok_mut_log.shrinkRetainingCapacity(log_top);
+        self.token_splits.shrinkRetainingCapacity(mark.len);
+        self.tok_mut_end = mark.end;
+    }
+
+    /// Give committed prefixes their own tokens in source order. During parsing
+    /// the original token indices stayed fixed, so only this pass remaps them.
+    fn expandTokenSplits(self: *Parser) !bool {
+        const splits = self.token_splits.items;
+        if (splits.len == 0) return false;
+
+        const gpa = self.gpa;
+        const map = try gpa.alloc(u32, self.parsed_len);
+        defer gpa.free(map);
+        @memset(map, 0);
+        for (splits) |split| map[split.idx] += 1;
+
+        const prefixes = try gpa.alloc(u32, splits.len);
+        defer gpa.free(prefixes);
+        const spare = if (self.has_jsx_text) self.tokens.capacity - self.parsed_len else 0;
+        var expanded = try TokenList.initCapacity(gpa, self.parsed_len + splits.len + spare);
+        errdefer expanded.deinit(gpa);
+        expanded.len = self.parsed_len + splits.len;
+        var out = expanded.slice();
+        var next: u32 = 0;
+        for (map, 0..) |*mapped, i| {
+            next += mapped.*;
+            mapped.* = next;
+            out.set(next, self.tokens.get(i));
+            next += 1;
+        }
+        for (splits, prefixes) |split, *prefix| {
+            // Each split advanced the suffix by one byte. The distance to its
+            // final start is also the distance in the expanded token array.
+            const idx = map[split.idx] - (self.tok_starts_ptr[split.idx] - split.start);
+            prefix.* = idx;
+            out.set(idx, .{
+                .tag = if (split.tag == .less_less) .less_than else .greater_than,
+                .start = split.start,
+                .len = 1,
+                .has_newline_before = split.newline,
+            });
+        }
+        self.remapTokenReferences(map, prefixes);
+
+        self.restoreTokenSplits(.{ .len = 0, .end = 0 });
+        self.tokens = expanded.toOwnedSlice();
+        self.parsed_len = self.tokens.len;
+        self.tags_ptr = self.tokens.items(.tag).ptr;
+        self.tok_starts_ptr = self.tokens.items(.start).ptr;
+        self.tok_lens_ptr = self.tokens.items(.len).ptr;
+        self.newlines_ptr = self.tokens.items(.has_newline_before).ptr;
+        self.has_escape_ptr = self.tokens.items(.has_unicode_escape).ptr;
+        return true;
     }
 
     /// One rewrite of the TSX token stream derived from a JSX text/gap node (#70):
@@ -9564,9 +9628,8 @@ pub const Parser = struct {
     /// `jsx_text_node`/`jsx_gap_node`s (speculative ones were rolled back via
     /// `nodes.len`, so no stale edits). Two in-place cursor passes — forward to
     /// collapse runs (shrink), backward to insert gap tokens (grow, within the
-    /// lexer's spare capacity) — build an old→new token-index map, then every
-    /// token-index reference in the AST is remapped. In place because the token
-    /// array is owned by the caller (the Ast only borrows it).
+    /// token buffer's spare capacity) — build an old→new token-index map, then
+    /// every token-index reference in the AST is remapped.
     pub fn rewriteTsxJsxTextTokens(self: *Parser) !void {
         if (!self.has_jsx_text) return;
         const gpa = self.gpa;
@@ -9701,10 +9764,29 @@ pub const Parser = struct {
             self.parsed_len = len1;
         }
 
-        // 4. Remap every token-index reference in the AST.
-        for (self.nodes.items(.main_token)) |*mt| mt.* = map[mt.*];
+        self.remapTokenReferences(map, &.{});
+    }
+
+    fn remapTokenReferences(self: *Parser, map: []const u32, prefixes: []const u32) void {
+        const node_tags = self.nodes.items(.tag);
+        for (self.nodes.items(.main_token), node_tags) |*mt, tag| {
+            const old = mt.*;
+            mt.* = map[old];
+            // An instantiation headed by `<<` owns the first opener; the
+            // generic function type inside it starts at the second.
+            if (prefixes.len != 0 and tag == .ts_instantiation_expr and
+                self.tags_ptr[old] == .less_than and
+                mt.* > (if (old == 0) @as(u32, 0) else map[old - 1] + 1))
+            {
+                mt.* -= 1;
+            }
+        }
         for (self.node_end_toks[0..self.nodes.len]) |*et| {
-            if (et.* < map.len) et.* = map[et.*];
+            if (et.* < map.len) {
+                et.* = map[et.*];
+            } else if (prefixes.len != 0) {
+                et.* = prefixes[~et.*];
+            }
         }
         // The token-index references that live OUTSIDE main_token/node_end_toks.
         // Everything not listed here (break/continue labels, import/export
@@ -9855,16 +9937,15 @@ pub const Parser = struct {
     }
 
     /// Snapshot of the mutable parse state that speculative parsing must be
-    /// able to undo: token cursor plus the high-water marks of the diagnostic,
-    /// node, extra_data, and scope event buffers. Restoring rewinds the cursor
-    /// and discards anything appended since the snapshot. Used by TS type
-    /// parsing to backtrack a trial parse (e.g. conditional-type `extends`, JSDoc `?`/`!`).
+    /// able to undo: token cursor, token splits, and the high-water marks of
+    /// the diagnostic, node, extra_data, and scope event buffers.
     pub const SpeculativeState = struct {
         tok_i: usize,
         diag_len: usize,
         nodes_len: usize,
         extra_len: usize,
         ev_mark: u32,
+        split_mark: TokenSplitMark,
     };
 
     pub fn saveSpeculative(self: *const Parser) SpeculativeState {
@@ -9874,10 +9955,12 @@ pub const Parser = struct {
             .nodes_len = self.nodes.len,
             .extra_len = self.extra_data.items.len,
             .ev_mark = self.eventMark(),
+            .split_mark = self.markTokenSplits(),
         };
     }
 
     pub fn restoreSpeculative(self: *Parser, s: SpeculativeState) void {
+        self.restoreTokenSplits(s.split_mark);
         self.tok_i = s.tok_i;
         self.truncateDiagnostics(s.diag_len);
         self.truncateNodes(@intCast(s.nodes_len));
