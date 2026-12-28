@@ -111,11 +111,7 @@ fn parseJsxOpeningElement(p: *Parser) Error!NodeIndex {
     // so we don't break invalid forms; on failure, restore state and let attribute
     // parsing handle whatever follows.
     if (p.is_ts and p.peek() == .less_than) {
-        const saved_tok = p.tok_i;
-        const saved_diag = p.diagnostics.items.len;
-        const saved_nodes = p.nodes.len;
-        const saved_extra = p.extra_data.items.len;
-        const saved_ev = p.eventMark();
+        const saved = p.saveSpeculative();
         const typescript = @import("typescript.zig");
         const ok = blk: {
             _ = typescript.parseTypeArguments(p) catch break :blk false;
@@ -128,11 +124,7 @@ fn parseJsxOpeningElement(p: *Parser) Error!NodeIndex {
                     p.peek() != .l_brace and
                     p.peek() != .identifier and !p.peek().isKeyword()))
         {
-            p.tok_i = saved_tok;
-            p.truncateDiagnostics(saved_diag);
-            p.truncateNodes(@intCast(saved_nodes));
-            p.extra_data.shrinkRetainingCapacity(saved_extra);
-            p.resetEventsTo(saved_ev);
+            p.restoreSpeculative(saved);
         }
     }
 

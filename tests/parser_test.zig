@@ -1376,6 +1376,10 @@ test "#148 split angle tokens and their enclosing nodes have exact ranges" {
             .{ .ts_type_reference, "B<C>" },
             .{ .ts_type_reference, "A<B<C>>" },
         } },
+        .{ .source = "type async = string; type A<T> = T; type B<T> = T; type T = A<B<async>>;", .pieces = ">>", .nodes = &.{
+            .{ .ts_type_reference, "B<async>" },
+            .{ .ts_type_reference, "A<B<async>>" },
+        } },
         .{ .source = "f<A<B<C>>>(x);", .pieces = ">>>", .nodes = &.{
             .{ .ts_type_reference, "B<C>" },
             .{ .ts_type_reference, "A<B<C>>" },
@@ -1412,15 +1416,21 @@ test "#148 split angle tokens and their enclosing nodes have exact ranges" {
         } },
     }) |case| {
         errdefer std.debug.print("source: {s}\n", .{case.source});
+        const split_start = std.mem.indexOf(u8, case.source, case.pieces).?;
         var lexed = try Lexer.tokenizeWithLanguage(testing.allocator, case.source, case.language);
         defer lexed.deinit(testing.allocator);
+        const lexed_starts = lexed.tokens.items(.start);
+        const lexed_index = std.mem.indexOfScalar(u32, lexed_starts, @intCast(split_start)) orelse return error.MissingCompoundToken;
+        const original = lexed.tokens.get(lexed_index);
         var tree = try dumpChecked(Parser.parseWithLanguage(testing.allocator, case.source, lexed.tokens.slice(), case.language, false));
         defer tree.deinit(testing.allocator);
         try expectNoErrors(&tree);
+        try testing.expectEqual(@as(u32, @intCast(case.pieces.len)), original.len);
+        try testing.expectEqual(original, lexed.tokens.get(lexed_index));
+        try testing.expect(tree.owns_tokens);
 
         const starts = tree.tokens.items(.start);
         const lengths = tree.tokens.items(.len);
-        const split_start = std.mem.indexOf(u8, case.source, case.pieces).?;
         const first = std.mem.indexOfScalar(u32, starts, @intCast(split_start)) orelse return error.MissingSplitToken;
         for (case.pieces, first..) |piece, i| {
             const tag: es_parser.token.Tag = switch (piece) {
@@ -1470,6 +1480,28 @@ test "#148 discarded type arguments restore the original operator tokens" {
             if (original.tag == .eof) continue;
             try testing.expectEqualStrings(source[original.start..][0..original.len], parsed.tree.tokenText(@intCast(i)));
         }
+    }
+}
+
+test "#148 rejected JSX type arguments restore the original token ranges" {
+    // The trial consumes both '>' bytes of '>>=', then rejects '=' as the
+    // next token of an opening tag. Recovery must see the unsplit operator.
+    const source = "const el = <Foo<A<B>>=x />;";
+    var expected = try Lexer.tokenizeWithLanguage(testing.allocator, source, .tsx);
+    defer expected.deinit(testing.allocator);
+    var lexed = try Lexer.tokenizeWithLanguage(testing.allocator, source, .tsx);
+    defer lexed.deinit(testing.allocator);
+    var tree = try Parser.parseWithLanguage(testing.allocator, source, lexed.tokens.slice(), .tsx, false);
+    defer tree.deinit(testing.allocator);
+
+    try testing.expect(tree.errors.len != 0);
+    try testing.expectEqual(expected.tokens.len, tree.tokens.len);
+    for (0..expected.tokens.len) |i| {
+        const original = expected.tokens.get(i);
+        try testing.expectEqual(original, tree.tokens.get(i));
+        try testing.expectEqual(original, lexed.tokens.get(i));
+        if (original.tag == .eof) continue;
+        try testing.expectEqualStrings(source[original.start..][0..original.len], tree.tokenText(@intCast(i)));
     }
 }
 
