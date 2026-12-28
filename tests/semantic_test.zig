@@ -2858,6 +2858,45 @@ test "a reference finds an inner declaration that follows it (#168)" {
     for (cases) |c| try expectFirstUseTo(c[0], c[1], c[2]);
 }
 
+test "class method type parameters shadow outer types (#154)" {
+    try expectFirstUseTo("type T = 1; class C { m<T>(v: T) {} }", "T", "<T>");
+    try expectFirstUseTo("type T = 1; const C = class { ['m']<T>(v: T) {} };", "T", "<T>");
+    try expectFirstUseTo("type T = 1; class C { m<U extends T, T>(): U { throw 0; } }", "T", ", T>");
+    try expectFirstUseTo("type T = 1; declare class C { static m<T, U = T>(v: U): U; }", "T", "<T,");
+    try expectFirstUseTo("type T = 'm'; const C = class { ['m' as T]<T>(v: T) {} };", "T", "type T");
+}
+
+test "class method type parameters are local to each signature and body (#154)" {
+    var r = try analyzeTsSource(
+        \\type T = string;
+        \\class C {
+        \\  static m<T>(v: T): T;
+        \\  static m<T>(v: T): T { const result: T = v; return result; }
+        \\  field!: T;
+        \\  other(v: T): T { return v; }
+        \\}
+        \\type After = T;
+    );
+    defer r.deinit(testing.allocator);
+
+    const outer = findSymbolByKind(&r, "T", .type_decl).?;
+    try testing.expectEqual(@as(u32, 4), r.symbols.getRefRange(outer).len());
+
+    var scopes: [2]ScopeId = undefined;
+    var count: usize = 0;
+    for (0..r.symbols.count()) |i| {
+        const sym = SymbolId.fromInt(@intCast(i));
+        if (r.symbols.getBindingKind(sym) != .type_param) continue;
+        try testing.expect(count < scopes.len);
+        scopes[count] = r.symbols.getScope(sym);
+        try testing.expectEqual(ScopeKind.function, r.scopes.kind(scopes[count]));
+        try testing.expectEqual(@as(u32, if (count == 0) 2 else 3), r.symbols.getRefRange(sym).len());
+        count += 1;
+    }
+    try testing.expectEqual(scopes.len, count);
+    try testing.expect(scopes[0] != scopes[1]);
+}
+
 test "a reference keeps an outer binding that is not shadowed for it (#168)" {
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         // Parameters and return types cannot see the function body.
