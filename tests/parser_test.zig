@@ -1458,6 +1458,58 @@ test "#148 split angle tokens and their enclosing nodes have exact ranges" {
     }
 }
 
+test "TypeScript async type references have an identifier" {
+    for ([_][]const u8{
+        "type async = string; type Result = async;",
+        "type async = string; type Box<T> = T; type Result = Box<Box<async>>;",
+    }) |source| {
+        errdefer std.debug.print("source: {s}\n", .{source});
+        var lexed = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+        defer lexed.deinit(testing.allocator);
+        var tree = try dumpChecked(Parser.parseWithLanguage(testing.allocator, source, lexed.tokens.slice(), .ts, false));
+        defer tree.deinit(testing.allocator);
+        try expectNoErrors(&tree);
+
+        for (tree.nodes.items(.tag), tree.nodes.items(.main_token), tree.nodes.items(.data)) |tag, main, data| {
+            if (tag != .ts_type_reference or !std.mem.eql(u8, tree.tokenText(main), "async")) continue;
+            try testing.expect(data.lhs != .none);
+            try expectNodeTag(&tree, data.lhs, .identifier);
+            break;
+        } else return error.MissingAsyncTypeReference;
+    }
+}
+
+test "TypeScript generic async type references work inside type arguments" {
+    const source = "type async<T> = T; type Box<T> = T; type Result = Box<async<string>>;";
+    var lexed = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+    defer lexed.deinit(testing.allocator);
+    var tree = try dumpChecked(Parser.parseWithLanguage(testing.allocator, source, lexed.tokens.slice(), .ts, false));
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+
+    for (tree.nodes.items(.tag), tree.nodes.items(.main_token), tree.nodes.items(.data)) |tag, main, data| {
+        if (tag != .ts_type_reference or !std.mem.eql(u8, tree.tokenText(main), "async")) continue;
+        try testing.expect(data.rhs != .none);
+        const args = tree.extraSlice(tree.extraData(ast.SubRange, data.rhs.toInt()));
+        try testing.expectEqual(@as(usize, 1), args.len);
+        const arg = NodeIndex.fromInt(args[0]);
+        try expectNodeTag(&tree, arg, .ts_type_reference);
+        try testing.expectEqualStrings("string", tree.tokenText(tree.nodeMainToken(arg)));
+        break;
+    } else return error.MissingAsyncTypeReference;
+}
+
+test "TypeScript async arrows accept nested references to an async type" {
+    const source =
+        "type async = string; type Box<T> = T;" ++
+        "const plain = async (x: Box<async>) => x;" ++
+        "const generic = async <T extends Box<Box<async>>>(x: T) => x;";
+    var tree = try parseTs(source);
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(Node.Tag, tree.nodes.items(.tag), &.{.async_arrow_fn}));
+}
+
 test "#148 discarded type arguments restore the original operator tokens" {
     for ([_][]const u8{
         "a << b;",
