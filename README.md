@@ -170,7 +170,16 @@ defer sem.deinit(allocator);
 
 ```sh
 zig build test    # unit + lexer + parser + semantic tests + tc39/test262-parser-tests
+zig build check -Dzbc    # static analysis of src/ with zbc (Zig 0.17)
 ```
+
+[zbc](https://github.com/ericsssan/zbc) is a lazy dependency that only the
+`check` step uses. It is requested only with `-Dzbc`, so building es-parser or
+depending on it does not need zbc.
+
+zbc 0.1.4 does not build on Zig master. Running `check` leaves a copy in
+`zig-pkg/`, which master reads even without `-Dzbc`, so delete `zig-pkg/`
+before switching to master.
 
 ### Conformance suites
 

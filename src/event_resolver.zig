@@ -310,12 +310,12 @@ fn resolveFullImpl(
             return a == b;
         }
     };
-    var scope_map = std.HashMapUnmanaged(u64, SymbolId, NameHashCtx, 80){};
+    var scope_map: std.HashMapUnmanaged(u64, SymbolId, NameHashCtx, 80) = .empty;
     try scope_map.ensureTotalCapacity(sa, @intCast(est_syms));
     // Hoisting map: var/function_decl declarations keyed by
     // (name_hash ^ scope_id * prime) → SymbolId.  The retry pass uses this
     // for O(1) lookups per var-scope level instead of O(log N) binary search.
-    var hoist_map = std.HashMapUnmanaged(u64, SymbolId, NameHashCtx, 80){};
+    var hoist_map: std.HashMapUnmanaged(u64, SymbolId, NameHashCtx, 80) = .empty;
     try hoist_map.ensureTotalCapacity(sa, @intCast(est_syms / 2));
 
     // Sibling-canonical map: when `var x` is redeclared in the same scope,
@@ -1064,7 +1064,7 @@ fn resolveFullImpl(
                 return a == b;
             }
         };
-        var global_lookup = std.HashMapUnmanaged(u64, symbol_mod.SymbolId, NameHashCtx2, 80){};
+        var global_lookup: std.HashMapUnmanaged(u64, symbol_mod.SymbolId, NameHashCtx2, 80) = .empty;
         // Capacity must cover ES builtins + user-configured globals
         // (browser env alone is ~1100 entries).  Grow up-front so
         // putAssumeCapacity inside the loop doesn't silently truncate.
@@ -1384,7 +1384,7 @@ fn checkRedeclarations(
     if (ast.is_ts) return &.{};
 
     const Cat = enum { lexical, varlike };
-    var map = std.HashMapUnmanaged(RedeclKey, bool, RedeclCtx, std.hash_map.default_max_load_percentage){};
+    var map: std.HashMapUnmanaged(RedeclKey, bool, RedeclCtx, std.hash_map.default_max_load_percentage) = .empty;
     defer map.deinit(sa);
 
     var diags: std.ArrayList(Diagnostic) = .empty;
@@ -1438,7 +1438,7 @@ fn checkRedeclarations(
     // (it hoists to that nested function, not here) — avoiding false positives.
     {
         const VarEntry = struct { scope: u32, pos: u32 };
-        var var_map = std.HashMapUnmanaged([]const u8, std.ArrayList(VarEntry), std.hash_map.StringContext, std.hash_map.default_max_load_percentage){};
+        var var_map: std.HashMapUnmanaged([]const u8, std.ArrayList(VarEntry), std.hash_map.StringContext, std.hash_map.default_max_load_percentage) = .empty;
         defer {
             var it = var_map.valueIterator();
             while (it.next()) |v| v.deinit(sa);
@@ -1524,7 +1524,7 @@ fn checkRedeclarations(
     {
         const main_tokens = ast.nodes.items(.main_token);
         const tok_tags = ast.tokens.items(.tag);
-        var fmap = std.HashMapUnmanaged(RedeclKey, bool, RedeclCtx, std.hash_map.default_max_load_percentage){};
+        var fmap: std.HashMapUnmanaged(RedeclKey, bool, RedeclCtx, std.hash_map.default_max_load_percentage) = .empty;
         defer fmap.deinit(sa);
         var fi: u32 = 0;
         while (fi < n) : (fi += 1) {
@@ -1586,7 +1586,7 @@ fn checkRedeclarations(
     // arrow/catch scope) means a NESTED block legally shadows the param. `var`
     // is allowed to redeclare a param, so only let/const/class are checked.
     {
-        var pmap = std.HashMapUnmanaged(RedeclKey, void, RedeclCtx, std.hash_map.default_max_load_percentage){};
+        var pmap: std.HashMapUnmanaged(RedeclKey, void, RedeclCtx, std.hash_map.default_max_load_percentage) = .empty;
         defer pmap.deinit(sa);
         var pi: u32 = 0;
         while (pi < n) : (pi += 1) {

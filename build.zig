@@ -1,8 +1,18 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    // Zig 0.18 renamed `packed struct` to `bitpack struct`, so the bit-packed
+    // types live in one file per spelling.
+    const layout_mod = b.createModule(.{
+        .root_source_file = b.path(if (builtin.zig_version.minor >= 18)
+            "src/bit_layout/bitpack.zig"
+        else
+            "src/bit_layout/packed.zig"),
+    });
 
     // ── Parser library module ─────────────────────────────
     const lib_mod = b.createModule(.{
@@ -11,14 +21,16 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    lib_mod.addImport("layout", layout_mod);
 
     // Expose as a named module so external projects can depend on it.
-    _ = b.addModule("es-parser", .{
+    const public_mod = b.addModule("es-parser", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    public_mod.addImport("layout", layout_mod);
 
     // ── Unit tests (embedded in src/) ────────────────────
     const unit_tests = b.addTest(.{ .root_module = lib_mod });
@@ -91,6 +103,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .link_libc = true,
     });
+    conf_releaseFast.addImport("layout", layout_mod);
     const ptr_mod = b.createModule(.{
         .root_source_file = b.path("tests/conformance/parser_tests_runner.zig"),
         .target = target,
@@ -122,23 +135,31 @@ pub fn build(b: *std.Build) void {
     semantic_test_step.dependOn(&run_semantic_tests.step);
 
     // ── Static analysis: zbc ─────────────────────────────
-    const zbc_dep = b.dependency("zbc", .{ .target = target, .optimize = optimize });
-    const zbc_engine_mod = b.createModule(.{
-        .root_source_file = zbc_dep.path("src/type_engine/engine.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const zbc_exe_mod = b.createModule(.{
-        .root_source_file = zbc_dep.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    zbc_exe_mod.addImport("type_engine", zbc_engine_mod);
-    const zbc_exe = b.addExecutable(.{ .name = "zbc", .root_module = zbc_exe_mod });
-    const zbc_run = b.addRunArtifact(zbc_exe);
-    zbc_run.addDirectoryArg(b.path("src"));
-    b.getInstallStep().dependOn(&zbc_run.step);
+    // `zig build check -Dzbc` runs zbc over src/. zbc is a lazy dependency
+    // requested only with -Dzbc, so other builds, including those of packages
+    // that depend on es-parser, neither fetch nor configure it.
+    const check_step = b.step("check", "Run the zbc static analyzer over src/ (requires -Dzbc)");
+    const use_zbc = b.option(bool, "zbc", "Fetch zbc and enable the check step") orelse false;
+    if (!use_zbc) {
+        check_step.dependOn(&b.addFail("the check step needs zbc: run `zig build check -Dzbc`").step);
+    } else if (b.lazyDependency("zbc", .{ .target = target, .optimize = optimize })) |zbc_dep| {
+        const zbc_engine_mod = b.createModule(.{
+            .root_source_file = zbc_dep.path("src/type_engine/engine.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const zbc_exe_mod = b.createModule(.{
+            .root_source_file = zbc_dep.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        zbc_exe_mod.addImport("type_engine", zbc_engine_mod);
+        const zbc_exe = b.addExecutable(.{ .name = "zbc", .root_module = zbc_exe_mod });
+        const zbc_run = b.addRunArtifact(zbc_exe);
+        zbc_run.addDirectoryArg(b.path("src"));
+        check_step.dependOn(&zbc_run.step);
+    }
 
     // ── Conformance runners ───────────────────────────────
     // Standalone conformance steps use their default corpus unless overridden.
@@ -193,7 +214,6 @@ fn addConformanceRunner(
     mod.addImport("es_parser", dep);
     const exe = b.addExecutable(.{ .name = name, .root_module = mod });
     const cmd = b.addRunArtifact(exe);
-    cmd.step.dependOn(b.getInstallStep());
     // Preserve legacy argument forwarding when the build API exposes it.
     const legacy_args: ?[]const []const u8 = if (@hasField(std.Build, "args")) b.args else null;
     if (fixture) |path| {

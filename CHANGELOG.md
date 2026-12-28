@@ -18,6 +18,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **zbc is a lazy, opt-in dependency (#81).** The self-check moved from the
+  install step to `zig build check -Dzbc`. Other builds, including those of
+  dependents, no longer request zbc, and conformance steps no longer run it.
+- **Builds on current Zig master.** The bit-packed types (`ScopeFlags`,
+  `SymbolFlags`, scope `Event`) come from a `layout` module that `build.zig`
+  picks by Zig version, because 0.18 spells them `bitpack struct`. Code that
+  compiles `src/root.zig` without `build.zig` has to supply that module. Hash
+  maps use the unmanaged `.empty` form.
 - **`ts_type_query` documented as never emitted (#110).** A new test checks
   that `typeof a.b<string>` keeps its type arguments under `ts_typeof_type`.
 

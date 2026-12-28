@@ -880,9 +880,9 @@ pub const CodePathBuilder = struct {
     /// Pathological path — input produces >32 distinct segments.  Uses HashMap.
     fn flattenLarge(self: *CodePathBuilder, segments: []const SegmentId) ![]SegmentId {
         var result: std.ArrayList(SegmentId) = .empty;
-        var seen = std.AutoHashMap(SegmentId, void).init(self.allocator);
-        defer seen.deinit();
-        try seen.ensureTotalCapacity(@intCast(segments.len));
+        var seen: std.AutoHashMapUnmanaged(SegmentId, void) = .empty;
+        defer seen.deinit(self.allocator);
+        try seen.ensureTotalCapacity(self.allocator, @intCast(segments.len));
         try result.ensureTotalCapacity(self.allocator, segments.len);
 
         const aps_arr = self.segments.items(.all_prev_start);
@@ -895,12 +895,12 @@ pub const CodePathBuilder = struct {
                 const prev = self.all_prev_targets.items[aps_arr[seg_id]..ape_arr[seg_id]];
                 for (prev) |p| {
                     if (p != NONE_SEG and !seen.contains(p)) {
-                        try seen.put(p, {});
+                        try seen.put(self.allocator, p, {});
                         try result.append(self.allocator, p);
                     }
                 }
             } else {
-                try seen.put(seg_id, {});
+                try seen.put(self.allocator, seg_id, {});
                 try result.append(self.allocator, seg_id);
             }
         }

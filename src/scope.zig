@@ -1,4 +1,5 @@
 const std = @import("std");
+const layout = @import("layout");
 const ast = @import("ast.zig");
 
 // ── Scope Identifiers ──────────────────────────────────────
@@ -81,21 +82,7 @@ pub const ScopeKind = enum(u8) {
 ///                         (not arrow functions).
 ///   - `has_this_binding`: function / class / global provide `this`
 ///                         (not arrow functions).
-pub const ScopeFlags = packed struct(u16) {
-    strict_mode: bool = false,
-    is_var_scope: bool = false,
-    has_use_strict: bool = false,
-    is_async: bool = false,
-    is_generator: bool = false,
-    has_arguments: bool = false,
-    has_this_binding: bool = false,
-    /// Body of a TypeScript `namespace`/`module` declaration. Set automatically
-    /// for `ScopeKind.ts_namespace` scopes (see addScope). Used by no-shadow to
-    /// suppress reports when the outer symbol is declared inside a
-    /// namespace/module body (declare namespace).
-    is_namespace_body: bool = false,
-    _padding: u8 = 0,
-};
+pub const ScopeFlags = layout.ScopeFlags;
 
 // ── Scope Tree ─────────────────────────────────────────────
 

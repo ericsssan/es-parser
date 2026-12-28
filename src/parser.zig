@@ -2516,7 +2516,7 @@ pub const Parser = struct {
         if (self.is_module and self.pending_export_local_toks.items.len > 0 and
             self.emit_scope_events)
         {
-            var decl_names = std.StringHashMapUnmanaged(void){};
+            var decl_names: std.StringHashMapUnmanaged(void) = .empty;
             defer decl_names.deinit(self.gpa);
             {
                 const evs_ee = self.ev_ptr[0..self.ev_len][program_scope_ev + 1 ..];
@@ -5406,8 +5406,8 @@ pub const Parser = struct {
         // Also collects this class's private decls into self.private_decls so
         // AllPrivateNamesValid can resolve references.
         {
-            var seen = std.StringHashMap(u32).init(self.gpa);
-            defer seen.deinit();
+            var seen: std.StringHashMapUnmanaged(u32) = .empty;
+            defer seen.deinit(self.gpa);
             for (members) |idx_int| {
                 const m = NodeIndex.fromInt(idx_int);
                 if (m == .none) continue;
@@ -5437,7 +5437,7 @@ pub const Parser = struct {
                     .setter_def => if (is_static_member) @as(u32, 8) else @as(u32, 2),
                     else => if (is_static_member) @as(u32, 32) else @as(u32, 16),
                 };
-                const gop = try seen.getOrPut(name_text);
+                const gop = try seen.getOrPut(self.gpa, name_text);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = bit;
                     try self.private_decls.append(self.gpa, name_text);

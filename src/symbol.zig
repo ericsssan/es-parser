@@ -1,4 +1,5 @@
 const std = @import("std");
+const layout = @import("layout");
 const ast = @import("ast.zig");
 const ScopeId = @import("scope.zig").ScopeId;
 
@@ -23,29 +24,7 @@ pub const SymbolId = enum(u32) {
 
 // ── Symbol flags (packed into u16) ─────────────────────────
 
-pub const SymbolFlags = packed struct(u16) {
-    is_var: bool = false,
-    is_let: bool = false,
-    is_const: bool = false,
-    is_function: bool = false,
-    is_class: bool = false,
-    is_parameter: bool = false,
-    is_catch_param: bool = false,
-    is_import: bool = false,
-    is_export: bool = false,
-    is_hoisted: bool = false,
-    is_written: bool = false,
-    is_read: bool = false,
-    is_type_of: bool = false,
-    is_implicit_global: bool = false,
-    is_member_written: bool = false, // a member of this symbol was written (e.g. ns.prop = 0)
-    /// True for named function-expression and named class-expression name bindings.
-    /// These names live inside the expression's own scope (self-reference only) and
-    /// must not be treated as shadows of an outer variable with the same name.
-    is_expr_name: bool = false,
-
-    pub const EMPTY: SymbolFlags = .{};
-};
+pub const SymbolFlags = layout.SymbolFlags;
 
 // ── Binding kind ───────────────────────────────────────────
 
