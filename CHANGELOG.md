@@ -39,6 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Nested functions in `using` and `await using` initializers (#164).**
+  A nested function in a sloppy script can use an escaped `let` binding in
+  these initializers, just as it can in a `let` or `const` initializer.
+
 - **Escaped keywords in import and export names (#163).** JavaScript and
   TypeScript accept names like `d\u0065fault` in named imports, export aliases,
   and re-exports wherever the grammar accepts any identifier name.

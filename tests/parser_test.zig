@@ -3554,6 +3554,53 @@ test "issue #76 escaped `let` in a function inside a lexical declaration" {
     }) |source| try expectEscapeVerdict(source, .js, false, false);
 }
 
+test "using initializer allows escaped let in a nested sloppy function" {
+    try expectEscapeVerdict(
+        \\{ using resource = function () { try {} catch (\u006cet) {} }; }
+    , .js, false, true);
+}
+
+test "await using initializer allows escaped let in a nested sloppy function" {
+    try expectEscapeVerdict(
+        \\async function f() {
+        \\    await using resource = function () { try {} catch (\u006cet) {} };
+        \\}
+    , .js, false, true);
+}
+
+test "using initializers preserve strict and module binding checks" {
+    for ([_][]const u8{
+        \\{ using resource = function () { "use strict"; try {} catch (\u006cet) {} }; }
+        ,
+        \\async function f() {
+        \\    await using resource = function () { "use strict"; try {} catch (\u006cet) {} };
+        \\}
+    }) |source| try expectEscapeVerdict(source, .js, false, false);
+
+    for ([_][]const u8{
+        \\using resource = function () { try {} catch (\u006cet) {} };
+        ,
+        \\await using resource = function () { try {} catch (\u006cet) {} };
+    }) |source| try expectEscapeVerdict(source, .js, true, false);
+}
+
+test "using declarations at top level require module goal" {
+    for ([_][]const u8{ "using resource = null;", "await using resource = null;" }) |source| {
+        try expectEscapeVerdict(source, .js, false, false);
+        try expectEscapeVerdict(source, .js, true, true);
+    }
+}
+
+test "using initializers in classic for heads allow escaped let in nested functions" {
+    for ([_][]const u8{
+        \\for (const resource = function (\u006cet) {};;) {}
+        ,
+        \\for (using resource = function (\u006cet) {};;) {}
+        ,
+        \\async function f() { for (await using resource = function (\u006cet) {};;) {} }
+    }) |source| try expectEscapeVerdict(source, .js, false, true);
+}
+
 test "a constructor spelled as a string with escapes is the constructor" {
     try expectEscapeVerdict(
         \\class B extends A { "constr\x75ctor"() { super(); } }

@@ -7967,7 +7967,7 @@ pub const Parser = struct {
             }
 
             const init: NodeIndex = if (self.eat(.equal) != null)
-                try self.parseAssignmentExpression()
+                try self.parseOutsideLexicalDecl()
             else .none;
             // Using declarations require an initializer.
             if (init == .none) {
@@ -8008,7 +8008,7 @@ pub const Parser = struct {
                     self.node_data_ptr[binding.toInt()].rhs = using_list_type_annotation;
                 }
             }
-            const init: NodeIndex = if (self.eat(.equal) != null) try self.parseAssignmentExpression() else .none;
+            const init: NodeIndex = if (self.eat(.equal) != null) try self.parseOutsideLexicalDecl() else .none;
             const decl = try self.addNode(.{ .tag = .declarator, .main_token = main_tok, .data = .{ .lhs = binding, .rhs = init } });
             try self.scratchPush(decl);
             try self.emitDeclareFromDeclarator(decl, .@"const");
