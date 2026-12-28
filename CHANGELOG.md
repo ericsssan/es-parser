@@ -19,7 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - **zbc is a lazy, opt-in dependency (#81).** The self-check moved from the
-  install step to `zig build check -Dzbc`. Other builds, including those of
+  install step to `zig build zbc -Dzbc`. Other builds, including those of
   dependents, no longer request zbc, and conformance steps no longer run it.
 - **Builds on current Zig master.** The bit-packed types (`ScopeFlags`,
   `SymbolFlags`, scope `Event`) come from a `layout` module that `build.zig`

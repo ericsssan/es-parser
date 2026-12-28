@@ -135,13 +135,14 @@ pub fn build(b: *std.Build) void {
     semantic_test_step.dependOn(&run_semantic_tests.step);
 
     // ── Static analysis: zbc ─────────────────────────────
-    // `zig build check -Dzbc` runs zbc over src/. zbc is a lazy dependency
+    // `zig build zbc -Dzbc` runs zbc over src/. zbc is a lazy dependency
     // requested only with -Dzbc, so other builds, including those of packages
-    // that depend on es-parser, neither fetch nor configure it.
-    const check_step = b.step("check", "Run the zbc static analyzer over src/ (requires -Dzbc)");
-    const use_zbc = b.option(bool, "zbc", "Fetch zbc and enable the check step") orelse false;
+    // that depend on es-parser, do not configure it. Zig 0.17 can still unpack
+    // it into zig-pkg/ from the global cache.
+    const zbc_step = b.step("zbc", "Run the zbc static analyzer over src/ (requires -Dzbc)");
+    const use_zbc = b.option(bool, "zbc", "Fetch zbc and enable the zbc step") orelse false;
     if (!use_zbc) {
-        check_step.dependOn(&b.addFail("the check step needs zbc: run `zig build check -Dzbc`").step);
+        zbc_step.dependOn(&b.addFail("the zbc step needs zbc: run `zig build zbc -Dzbc`").step);
     } else if (b.lazyDependency("zbc", .{ .target = target, .optimize = optimize })) |zbc_dep| {
         const zbc_engine_mod = b.createModule(.{
             .root_source_file = zbc_dep.path("src/type_engine/engine.zig"),
@@ -158,7 +159,7 @@ pub fn build(b: *std.Build) void {
         const zbc_exe = b.addExecutable(.{ .name = "zbc", .root_module = zbc_exe_mod });
         const zbc_run = b.addRunArtifact(zbc_exe);
         zbc_run.addDirectoryArg(b.path("src"));
-        check_step.dependOn(&zbc_run.step);
+        zbc_step.dependOn(&zbc_run.step);
     }
 
     // ── Conformance runners ───────────────────────────────
