@@ -39,6 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Escaped keywords in import and export names (#163).** JavaScript and
+  TypeScript accept names like `d\u0065fault` in named imports, export aliases,
+  and re-exports wherever the grammar accepts any identifier name.
+
 - **TypeScript references to `async` (#172).** Direct type references named
   `async` now retain their identifier node and any type arguments, including
   inside nested generics such as `Box<async<string>>`.
@@ -82,8 +86,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   export names are reported for `export … from` too. Symbol names hold the
   decoded value; `Ast.nodeName` and `tokenText` still return the source text.
   `Parser.identifierName`, `Parser.tokenNameIs` and `Ast.nodeNameToken` are new
-  public functions. Escaped keywords are still rejected as import and export
-  names (#163).
+  public functions.
 
 - **TypeScript accepts `await` as a name (#155).** As typescript-estree does,
   TypeScript files accept `await` for variables, parameters, function, class and
