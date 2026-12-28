@@ -39,6 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **TypeScript class method type parameters (#154, #168).** Methods in class
+  declarations and class expressions now declare their type parameters in
+  their own scope, where they can shadow same-named outer types.
+
 - **Nested functions in `using` and `await using` initializers (#164).**
   A nested function in a sloppy script can use an escaped `let` binding in
   these initializers, just as it can in a `let` or `const` initializer.
