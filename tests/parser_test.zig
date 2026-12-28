@@ -3431,6 +3431,8 @@ test "issue #163 escaped keywords in module export names" {
             "export { d\\u0065fault } from 'm';",
             "export { x as fr\\u006fm } from 'm';",
             "export * as \\u{63}lass from 'm';",
+            "import { from as value } from 'm';",
+            "const value = 1; export { value as async };",
         }) |source| try expectEscapeVerdict(source, lang, true, true);
 
         for ([_][]const u8{
@@ -3461,6 +3463,16 @@ test "issue #163 escaped keywords in type-only module export names" {
         "import { type T as \\u0069f } from 'm';",
         "export { type \\u0069f as T };",
     }) |source| try expectEscapeVerdict(source, .ts, true, false);
+}
+
+test "issue #163 TypeScript enum binding names" {
+    try expectEscapeVerdict("enum \\u0069f { A }", .ts, true, false);
+    try expectEscapeVerdict("enum async { A }", .ts, true, true);
+}
+
+test "issue #163 TypeScript type alias binding names" {
+    try expectEscapeVerdict("export type \\u0069f = string;", .ts, true, false);
+    try expectEscapeVerdict("export type module = string;", .ts, true, true);
 }
 
 test "issue #163 duplicate JavaScript exports compare decoded keywords" {

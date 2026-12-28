@@ -7153,7 +7153,7 @@ pub const Parser = struct {
                 try self.validateModuleExportName(imported_tok);
                 _ = self.advance();
             } else {
-                _ = try self.expectIdentifierOrKeyword();
+                _ = try self.expectModuleIdentifierName();
             }
 
             // Create imported_node BEFORE consuming `as local` so its end_tok
@@ -7706,7 +7706,7 @@ pub const Parser = struct {
                 try self.validateModuleExportName(local_tok);
                 _ = self.advance();
             } else {
-                _ = try self.expectIdentifierOrKeyword();
+                _ = try self.expectModuleIdentifierName();
             }
             try local_token_list.append(self.gpa, local_tok);
             try specifier_is_type.append(self.gpa, this_spec_is_type);
@@ -7737,7 +7737,7 @@ pub const Parser = struct {
                     try self.validateModuleExportName(exported_tok);
                     _ = self.advance();
                 } else {
-                    _ = try self.expectIdentifierOrKeyword();
+                    _ = try self.expectModuleIdentifierName();
                 }
             }
 
@@ -7880,7 +7880,7 @@ pub const Parser = struct {
                     .data = .{ .lhs = .none, .rhs = .none },
                 });
             } else {
-                _ = try self.expectIdentifierOrKeyword();
+                _ = try self.expectModuleIdentifierName();
                 exported_node = try self.addNode(.{
                     .tag = .property_ident,
                     .main_token = name_tok,
@@ -9070,9 +9070,15 @@ pub const Parser = struct {
 
     /// Consume a name in an import/export specifier where any IdentifierName
     /// is allowed. Callers check local bindings and references separately.
+    fn expectModuleIdentifierName(self: *Parser) Error!TokenIndex {
+        if (self.peek() == .escaped_keyword) return self.advance();
+        return self.expectIdentifierOrKeyword();
+    }
+
+    /// Consume a name for a declaration that validates its keyword set.
     pub fn expectIdentifierOrKeyword(self: *Parser) Error!TokenIndex {
         const tag = self.peek();
-        if (tag == .identifier or tag == .escaped_keyword or tag.isKeyword() or tag == .string_literal) {
+        if (tag == .identifier or tag.isKeyword() or tag == .string_literal) {
             return self.advance();
         }
         try self.emitDiagnostic(self.currentSpan(), "expected identifier", .{});
