@@ -1331,8 +1331,7 @@ test "#96 regex u flag rejects class escapes as range endpoints" {
 
 const NamedMember = struct { label: []const u8, optional: bool };
 
-/// Parse TS while keeping the token list alive — `Ast` does not own its tokens,
-/// so reading token *text* (tokenText) requires the lexer result to outlive it.
+/// Keep the lexer result alive for trees that borrow the token list.
 const TsParse = struct {
     lexed: Lexer.TokenizeResult,
     tree: ast.Ast,
@@ -1364,6 +1363,115 @@ const TsParse = struct {
         }
     }
 };
+
+test "#148 split angle tokens and their enclosing nodes have exact ranges" {
+    const Case = struct {
+        source: []const u8,
+        pieces: []const u8,
+        nodes: []const struct { Node.Tag, []const u8 },
+        language: es_parser.token.Language = .ts,
+    };
+    for ([_]Case{
+        .{ .source = "type T = A<B<C>>;", .pieces = ">>", .nodes = &.{
+            .{ .ts_type_reference, "B<C>" },
+            .{ .ts_type_reference, "A<B<C>>" },
+        } },
+        .{ .source = "f<A<B<C>>>(x);", .pieces = ">>>", .nodes = &.{
+            .{ .ts_type_reference, "B<C>" },
+            .{ .ts_type_reference, "A<B<C>>" },
+            .{ .ts_instantiation_expr, "<A<B<C>>>" },
+            .{ .call_expr, "(x)" },
+        } },
+        .{ .source = "@d<A<B>>() class C {}", .pieces = ">>", .nodes = &.{
+            .{ .ts_type_reference, "A<B>" },
+            .{ .ts_instantiation_expr, "<A<B>>" },
+            .{ .call_expr, "()" },
+        } },
+        .{ .source = "let x: A<B>=y;", .pieces = ">=", .nodes = &.{
+            .{ .ts_type_reference, "A<B>" },
+            .{ .ts_type_annotation, ": A<B>" },
+        } },
+        .{ .source = "let x: A<B<C>>= y;", .pieces = ">>=", .nodes = &.{
+            .{ .ts_type_reference, "B<C>" },
+            .{ .ts_type_reference, "A<B<C>>" },
+            .{ .ts_type_annotation, ": A<B<C>>" },
+        } },
+        .{ .source = "let x: A<B<C<D>>>= y;", .pieces = ">>>=", .nodes = &.{
+            .{ .ts_type_reference, "C<D>" },
+            .{ .ts_type_reference, "B<C<D>>" },
+            .{ .ts_type_reference, "A<B<C<D>>>" },
+        } },
+        .{ .source = "f<<T>(x: T) => T>();", .pieces = "<<", .nodes = &.{
+            .{ .ts_instantiation_expr, "<<T>(x: T) => T>" },
+            .{ .ts_function_type, "(x: T) => T" },
+        } },
+        .{ .source = "const x = <p>hello world{f<A<B>>()}</p>;", .pieces = ">>", .language = .tsx, .nodes = &.{
+            .{ .jsx_text_node, "hello world" },
+            .{ .ts_type_reference, "A<B>" },
+            .{ .ts_instantiation_expr, "<A<B>>" },
+        } },
+    }) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case.source});
+        var lexed = try Lexer.tokenizeWithLanguage(testing.allocator, case.source, case.language);
+        defer lexed.deinit(testing.allocator);
+        var tree = try dumpChecked(Parser.parseWithLanguage(testing.allocator, case.source, lexed.tokens.slice(), case.language, false));
+        defer tree.deinit(testing.allocator);
+        try expectNoErrors(&tree);
+
+        const starts = tree.tokens.items(.start);
+        const lengths = tree.tokens.items(.len);
+        const split_start = std.mem.indexOf(u8, case.source, case.pieces).?;
+        const first = std.mem.indexOfScalar(u32, starts, @intCast(split_start)) orelse return error.MissingSplitToken;
+        for (case.pieces, first..) |piece, i| {
+            const tag: es_parser.token.Tag = switch (piece) {
+                '<' => .less_than,
+                '>' => .greater_than,
+                '=' => .equal,
+                else => unreachable,
+            };
+            try testing.expectEqual(tag, tree.tokenTag(@intCast(i)));
+            try testing.expectEqual(@as(u32, @intCast(split_start + i - first)), starts[i]);
+            try testing.expectEqual(@as(u32, 1), lengths[i]);
+            try testing.expectEqualStrings(&.{piece}, tree.tokenText(@intCast(i)));
+        }
+        for (case.nodes) |expected| {
+            const tag, const text = expected;
+            const start = std.mem.indexOf(u8, case.source, text).?;
+            const end = start + text.len;
+            for (tree.nodes.items(.tag), tree.nodes.items(.main_token), tree.node_end_toks) |actual, main, last| {
+                if (actual == tag and starts[main] == start and starts[last] + lengths[last] == end) break;
+            } else {
+                std.debug.print("missing {t} at [{d}, {d}): {s}\n", .{ tag, start, end, text });
+                return error.MissingNodeRange;
+            }
+        }
+    }
+}
+
+test "#148 discarded type arguments restore the original operator tokens" {
+    for ([_][]const u8{
+        "a << b;",
+        "a < b\n>> c;",
+        "a < b >>> c;",
+        "a < B<C>> d;",
+        "a < B<C>>> d;",
+        "async < b >> c;",
+    }) |source| {
+        errdefer std.debug.print("source: {s}\n", .{source});
+        var expected = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+        defer expected.deinit(testing.allocator);
+        var parsed = try TsParse.init(source);
+        defer parsed.deinit();
+        try expectNoErrors(&parsed.tree);
+        try testing.expectEqual(expected.tokens.len, parsed.tree.tokens.len);
+        for (0..expected.tokens.len) |i| {
+            const original = expected.tokens.get(i);
+            try testing.expectEqual(original, parsed.tree.tokens.get(i));
+            if (original.tag == .eof) continue;
+            try testing.expectEqualStrings(source[original.start..][0..original.len], parsed.tree.tokenText(@intCast(i)));
+        }
+    }
+}
 
 test "#15 labeled tuple members retain name and optional flag" {
     var p = try TsParse.init("type T = [a: number, b?: string];");

@@ -3067,11 +3067,7 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
     // async <TypeParams>(params) => body (TS generic async arrow)
     if (p.is_ts and next_tag == .less_than) {
         const ts_mod = @import("typescript.zig");
-        const saved_tok = p.tok_i;
-        const saved_diag = p.diagnostics.items.len;
-        const saved_nodes = p.nodes.len;
-        const saved_extra = p.extra_data.items.len;
-        const ev_mark = p.eventMark();
+        const saved = p.saveSpeculative();
         const prev_eftp = p.emit_fn_type_params;
         p.emit_fn_type_params = true;
         var async_arrow_type_params = ast.SubRange{ .start = 0, .end = 0 };
@@ -3081,14 +3077,10 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
         };
         p.emit_fn_type_params = prev_eftp;
         if (type_params_ok and p.peek() == .l_paren) {
-            return parseAsyncParenArrowOrCall(p, async_tok, async_arrow_type_params, ev_mark);
+            return parseAsyncParenArrowOrCall(p, async_tok, async_arrow_type_params, saved.ev_mark);
         }
         // Backtrack — not a generic arrow
-        p.resetEventsTo(ev_mark);
-        p.tok_i = saved_tok;
-        p.truncateDiagnostics(saved_diag);
-        p.truncateNodes(@intCast(saved_nodes));
-        p.extra_data.shrinkRetainingCapacity(saved_extra);
+        p.restoreSpeculative(saved);
     }
 
     // async (params) => body
@@ -3338,9 +3330,7 @@ const Checkpoint = struct {
     extra_len: usize,
     ev: u32,
     param_ev_mark: u32,
-    mut_top: usize,
-    mut_end: @FieldType(Parser, "tok_mut_end"),
-    record_muts: bool,
+    split_mark: Parser.TokenSplitMark,
     /// Tags of the nodes from `first_node` on: reading them as patterns
     /// rewrites them.
     first_node: usize,
@@ -3356,8 +3346,6 @@ const Checkpoint = struct {
             try p.gpa.dupe(ScopeEvent, p.ev_ptr[param_ev_mark..ev])
         else
             &.{};
-        const record_muts = p.record_tok_muts;
-        p.record_tok_muts = true;
         return .{
             .tok = p.tok_i,
             .diag_len = p.diagnostics.items.len,
@@ -3365,9 +3353,7 @@ const Checkpoint = struct {
             .extra_len = p.extra_data.items.len,
             .ev = ev,
             .param_ev_mark = param_ev_mark,
-            .mut_top = p.tok_mut_log.items.len,
-            .mut_end = p.tok_mut_end,
-            .record_muts = record_muts,
+            .split_mark = p.markTokenSplits(),
             .first_node = first_node,
             .tags = tags,
             .events = events,
@@ -3375,15 +3361,12 @@ const Checkpoint = struct {
     }
 
     fn release(c: Checkpoint, p: *Parser) void {
-        p.record_tok_muts = c.record_muts;
-        if (!c.record_muts) p.tok_mut_log.shrinkRetainingCapacity(@min(c.mut_top, p.tok_mut_log.items.len));
         p.gpa.free(c.tags);
         p.gpa.free(c.events);
     }
 
     fn rewind(c: Checkpoint, p: *Parser) void {
-        p.undoTokMuts(c.mut_top);
-        p.tok_mut_end = c.mut_end;
+        p.restoreTokenSplits(c.split_mark);
         p.tok_i = c.tok;
         p.truncateDiagnostics(c.diag_len);
         p.truncateNodes(@intCast(c.nodes_len));
@@ -6845,7 +6828,7 @@ fn parseBindingElement(p: *Parser, comptime position: BindingPosition) Error!Nod
                 // @typescript-eslint extends the parameter Identifier's range
                 // through its typeAnnotation; rules call sourceCode.getText(param)
                 // and expect `name: Type`, not just `name`.
-                p.node_end_toks[node.toInt()] = if (p.tok_i > 0) @intCast(p.tok_i - 1) else 0;
+                p.node_end_toks[node.toInt()] = p.lastConsumedToken();
                 // The annotation lives in the identifier's data.rhs, so its
                 // parent is derivable from the tree — no fixup needed.
             } else if (node_tag == .object_pattern or node_tag == .array_pattern) {
@@ -6862,7 +6845,7 @@ fn parseBindingElement(p: *Parser, comptime position: BindingPosition) Error!Nod
                 // record it for Ast.parent_fixups → lossless buildParentsOnly.
                 try p.parent_fixups.append(p.gpa, ann_idx);
                 try p.parent_fixups.append(p.gpa, @intCast(node.toInt()));
-                p.node_end_toks[node.toInt()] = if (p.tok_i > 0) @intCast(p.tok_i - 1) else 0;
+                p.node_end_toks[node.toInt()] = p.lastConsumedToken();
             }
         }
         // Encode optional `?` marker in lhs (lhs=root/0 means optional; lhs=none means not).
@@ -7435,13 +7418,7 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
         const saved_diag = p.diagnostics.items.len;
         const saved_nodes = p.nodes.len;
         const saved_extra = p.extra_data.items.len;
-        // Journal in-place `>>` splits made while speculating, as
-        // `tryParseTsTypeArguments` does, so a failed attempt hands the
-        // type-assertion re-parse below the tokens it started from.
-        const saved_mut_top = p.tok_mut_log.items.len;
-        const saved_mut_end = p.tok_mut_end;
-        const prev_record = p.record_tok_muts;
-        p.record_tok_muts = true;
+        const saved_splits = p.markTokenSplits();
 
         // The arrow scope opens here once the arrow is confirmed.
         const param_ev_mark = p.eventMark();
@@ -7468,11 +7445,8 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
                 break :blk false;
             };
             if (arrow_ok) {
-                // Committed: the splits stick (journal kept for an outer recorder).
                 p.spec_depth -= 1;
                 p.spec_start_tok = outer_spec_start;
-                p.record_tok_muts = prev_record;
-                if (!prev_record) p.tok_mut_log.shrinkRetainingCapacity(saved_mut_top);
                 _ = p.advance(); // consume `=>`
                 const saved_fn = p.in_function;
                 const saved_async_ts2 = p.in_async;
@@ -7504,9 +7478,7 @@ fn parseTsTypeAssertion(p: *Parser) Error!NodeIndex {
 
         p.spec_depth -= 1;
         p.spec_start_tok = outer_spec_start;
-        p.undoTokMuts(saved_mut_top);
-        p.tok_mut_end = saved_mut_end;
-        p.record_tok_muts = prev_record;
+        p.restoreTokenSplits(saved_splits);
         p.noteSpeculationFailed(&p.ts_failed_generic_arrows, frame, 0);
         p.resetEventsTo(param_ev_mark);
         p.tok_i = saved_tok;
@@ -7672,37 +7644,10 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
         p.spec_depth -= 1;
         p.spec_start_tok = outer_spec_start;
     }
-    const saved_mut_end = p.tok_mut_end;
-    const saved_diag_len = p.diagnostics.items.len;
-    const saved_nodes_len = p.nodes.len;
-    const saved_extra_len = p.extra_data.items.len;
-    // Types such as `(b, c) => T` open scopes and declare names (#144).
-    const saved_ev = p.eventMark();
-    // Record any in-place `>>`→`>` / `<<`→`<` token splits performed while
-    // speculating, so we can undo them if we backtrack. Without this, a split
-    // applied to a token past the failure point (e.g. a sibling enum member's
-    // `>>`) would corrupt the token stream permanently. `prev_record` supports
-    // nested speculation: an inner success keeps its journal entries so an
-    // outer attempt can still undo them.
-    const saved_mut_top = p.tok_mut_log.items.len;
-    const prev_record = p.record_tok_muts;
-    p.record_tok_muts = true;
-
-    // Try parsing type arguments
+    const saved = p.saveSpeculative();
     const range = typescript.parseTypeArguments(p) catch {
-        // Failed — backtrack.
         typescript.noteTypeArgsFailed(p, frame, saved_tok, 0);
-        // Free any diagnostic messages allocated during the failed attempt
-        // before shrinking the list; shrinkRetainingCapacity does not free them.
-        for (p.diagnostics.items[saved_diag_len..]) |d| p.gpa.free(d.message);
-        p.undoTokMuts(saved_mut_top);
-        p.tok_mut_end = saved_mut_end;
-        p.record_tok_muts = prev_record;
-        p.tok_i = saved_tok;
-        p.diagnostics.shrinkRetainingCapacity(saved_diag_len);
-        p.truncateNodes(@intCast(saved_nodes_len));
-        p.extra_data.shrinkRetainingCapacity(saved_extra_len);
-        p.resetEventsTo(saved_ev);
+        p.restoreSpeculative(saved);
         return null;
     };
 
@@ -7721,23 +7666,12 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
         next == .kw_extends or next == .kw_as or next == .kw_satisfies or
         next == .kw_instanceof or next == .kw_in)
     {
-        // Committed: the splits stick. Discard the journal only if we are the
-        // outermost recorder; otherwise leave entries for the outer attempt.
-        p.record_tok_muts = prev_record;
-        if (!prev_record) p.tok_mut_log.shrinkRetainingCapacity(saved_mut_top);
         return range;
     }
 
     // Not a valid type argument context — backtrack
     typescript.noteTypeArgsFailed(p, frame, saved_tok, 0);
-    p.undoTokMuts(saved_mut_top);
-    p.tok_mut_end = saved_mut_end;
-    p.record_tok_muts = prev_record;
-    p.tok_i = saved_tok;
-    p.truncateDiagnostics(saved_diag_len);
-    p.truncateNodes(@intCast(saved_nodes_len));
-    p.extra_data.shrinkRetainingCapacity(saved_extra_len);
-    p.resetEventsTo(saved_ev);
+    p.restoreSpeculative(saved);
     return null;
 }
 
