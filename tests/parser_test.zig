@@ -3422,6 +3422,70 @@ test "issue #76 escaped and string export names" {
     }) |source| try expectEscapeVerdict(source, .js, true, true);
 }
 
+test "issue #163 escaped keywords in module export names" {
+    for ([_]es_parser.token.Language{ .js, .ts }) |lang| {
+        for ([_][]const u8{
+            "import { d\\u0065fault as value } from 'm';",
+            "const value = 1; export { value as d\\u0065fault };",
+            "export { \\u0069f as cl\\u0061ss } from 'm';",
+            "export { d\\u0065fault } from 'm';",
+            "export { x as fr\\u006fm } from 'm';",
+            "export * as \\u{63}lass from 'm';",
+        }) |source| try expectEscapeVerdict(source, lang, true, true);
+
+        for ([_][]const u8{
+            "import { d\\u0065fault } from 'm';",
+            "import { value as \\u0069f } from 'm';",
+            "import d\\u0065fault from 'm';",
+            "import * as cl\\u0061ss from 'm';",
+            "export { \\u0069f as value };",
+            "export { d\\u0065fault };",
+            "import { value \\u0061s alias } from 'm';",
+            "export { value } fr\\u006fm 'm';",
+        }) |source| try expectEscapeVerdict(source, lang, true, false);
+    }
+}
+
+test "issue #163 escaped keywords in type-only module export names" {
+    for ([_][]const u8{
+        "import type { \\u0069f as T } from 'm';",
+        "import { type \\u0069f as T } from 'm';",
+        "export type { d\\u0065fault } from 'm';",
+        "export { type \\u0069f as cl\\u0061ss } from 'm';",
+        "export type * as \\u0069f from 'm';",
+        "type T = string; export type { T as d\\u0065fault };",
+    }) |source| try expectEscapeVerdict(source, .ts, true, true);
+
+    for ([_][]const u8{
+        "import { type d\\u0065fault } from 'm';",
+        "import { type T as \\u0069f } from 'm';",
+        "export { type \\u0069f as T };",
+    }) |source| try expectEscapeVerdict(source, .ts, true, false);
+}
+
+test "issue #163 duplicate JavaScript exports compare decoded keywords" {
+    for ([_]struct { source: []const u8, diagnostic: []const u8 }{
+        .{
+            .source = "export default 1; const value = 2; export { value as d\\u0065fault };",
+            .diagnostic = "Duplicate export 'default'",
+        },
+        .{
+            .source = "export { if } from 'm'; export { \\u0069f } from 'n';",
+            .diagnostic = "Duplicate export 'if'",
+        },
+        .{
+            .source = "export * as cl\\u0061ss from 'm'; export { value as 'class' } from 'n';",
+            .diagnostic = "Duplicate export 'class'",
+        },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.source});
+        var tree = try parseModule(case.source);
+        defer tree.deinit(testing.allocator);
+        try testing.expect(tree.errors.len > 0);
+        try testing.expectEqualStrings(case.diagnostic, tree.errors[0].message);
+    }
+}
+
 test "issue #76 escaped names in TypeScript" {
     try expectEscapeVerdict(
         \\class C { #a; f() { this.#\u0061; } }

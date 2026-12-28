@@ -7140,7 +7140,7 @@ pub const Parser = struct {
             var specifier_is_type = force_type;
             if (self.is_ts and self.peek() == .kw_type) {
                 const next = self.peekAt(1);
-                if (next == .identifier or next.isTsContextualKeyword() or
+                if (next == .identifier or next == .escaped_keyword or next.isTsContextualKeyword() or
                     next == .kw_default or next == .string_literal)
                 {
                     _ = self.advance(); // skip 'type' modifier
@@ -7683,7 +7683,7 @@ pub const Parser = struct {
             var this_spec_is_type = is_type_export;
             if (self.is_ts and self.peek() == .kw_type) {
                 const next = self.peekAt(1);
-                if (next == .identifier or next.isTsContextualKeyword() or
+                if (next == .identifier or next == .escaped_keyword or next.isTsContextualKeyword() or
                     next == .kw_default or next == .string_literal or
                     next == .kw_as or next == .kw_from)
                 {
@@ -9068,10 +9068,11 @@ pub const Parser = struct {
         }
     }
 
-    /// Expect an identifier or a keyword that can serve as an identifier
-    /// (for import/export specifiers where keywords are legal names).
+    /// Consume a name in an import/export specifier where any IdentifierName
+    /// is allowed. Callers check local bindings and references separately.
     pub fn expectIdentifierOrKeyword(self: *Parser) Error!TokenIndex {
-        if (self.peek() == .identifier or self.peek().isKeyword() or self.peek() == .string_literal) {
+        const tag = self.peek();
+        if (tag == .identifier or tag == .escaped_keyword or tag.isKeyword() or tag == .string_literal) {
             return self.advance();
         }
         try self.emitDiagnostic(self.currentSpan(), "expected identifier", .{});
