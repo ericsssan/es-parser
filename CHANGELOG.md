@@ -39,6 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **TypeScript references to `async` (#172).** Direct type references named
+  `async` now retain their identifier node and any type arguments, including
+  inside nested generics such as `Box<async<string>>`.
+
 - **TypeScript angle-token ranges (#148).** Split angle operators now have
   correct byte offsets and text in nested types, calls and decorators, including
   next to assignment. Failed lookahead, including JSX type-argument parsing,

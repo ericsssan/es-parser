@@ -334,7 +334,7 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
     const tag = p.peek();
     return switch (tag) {
         // ── Named type reference (identifier) ────────────────────
-        .identifier => try parseTypeReference(p, .type),
+        .identifier, .kw_async => try parseTypeReference(p, .type),
 
         // ── Keyword/literal types that map directly to ts_type_reference ─
         .kw_void, .kw_null, .kw_this,
@@ -343,7 +343,7 @@ fn parsePrimaryTypeInner(p: *Parser) Error!NodeIndex {
         .kw_type, .kw_namespace, .kw_declare, .kw_module,
         .kw_interface, .kw_implements, .kw_enum, .kw_as, .kw_satisfies,
         .kw_is, .kw_override, .kw_const,
-        .kw_await, .kw_yield, .kw_async,
+        .kw_await, .kw_yield,
         // Error recovery: TypeScript treats reserved keywords as identifier-like type references
         // and emits a semantic error (TS2304) rather than a parse error. This lets the parser
         // continue and allows downstream syntax to be checked normally.
