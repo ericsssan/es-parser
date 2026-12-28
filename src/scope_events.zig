@@ -17,6 +17,7 @@
 //!
 //! The consumer resolves names lazily via the node's main_token.
 const std = @import("std");
+const layout = @import("layout");
 
 pub const EventKind = enum(u8) {
     scope_open,   // aux = ScopeKind
@@ -140,12 +141,7 @@ pub const ref_pad = struct {
     pub const either_space: u16 = 2;
 };
 
-pub const Event = packed struct(u64) {
-    kind: EventKind,
-    aux: u8,
-    _pad: u16 = 0,
-    node: u32,
-};
+pub const Event = layout.Event(EventKind);
 
 /// Growable, unmanaged event buffer.  Caller provides the allocator.
 pub const EventStream = struct {

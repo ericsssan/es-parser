@@ -5357,8 +5357,8 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
 
     // Collect this class's private decls and check for duplicates.
     {
-        var seen = std.StringHashMap(u32).init(p.gpa);
-        defer seen.deinit();
+        var seen: std.StringHashMapUnmanaged(u32) = .empty;
+        defer seen.deinit(p.gpa);
         for (members) |idx_int| {
             const m = NodeIndex.fromInt(idx_int);
             if (m == .none) continue;
@@ -5384,7 +5384,7 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
                 .setter_def => if (is_static_member) @as(u32, 8) else @as(u32, 2),
                 else => if (is_static_member) @as(u32, 32) else @as(u32, 16),
             };
-            const gop = try seen.getOrPut(name_text);
+            const gop = try seen.getOrPut(p.gpa, name_text);
             if (!gop.found_existing) {
                 gop.value_ptr.* = bit;
                 try p.private_decls.append(p.gpa, name_text);

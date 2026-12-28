@@ -5,6 +5,7 @@
         .zbc = .{
             .url = "https://github.com/ericsssan/zbc/archive/refs/tags/v0.1.4.tar.gz",
             .hash = "zbc-0.1.4-cIta9Ue5OABWVIebXV3vW-2FunHZYjsn1Koo7aMogARi",
+            .lazy = true,
         },
     },
     .minimum_zig_version = "0.17.0",

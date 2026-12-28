@@ -37,8 +37,11 @@ they run under the TypeScript suite instead.
 
 ## Requirements
 
-Zig `0.17.0`. Zig 0.18-dev is not supported yet: it renames `packed struct` to
-`bitpack struct`, which 0.17 rejects.
+Zig `0.17.0`. Zig master (0.18-dev) also builds; `build.zig` picks the
+`bitpack struct` spelling of the bit-packed types for it. On master,
+`zig build zbc -Dzbc` does not run, because zbc 0.1.4 does not build there.
+Delete any unpacked copy of zbc in `zig-pkg/` before building with master (see
+[Building and testing](#building-and-testing)).
 
 ## Limits
 
@@ -170,7 +173,21 @@ defer sem.deinit(allocator);
 
 ```sh
 zig build test    # unit + lexer + parser + semantic tests + tc39/test262-parser-tests
+zig build zbc -Dzbc    # static analysis of src/ with zbc (Zig 0.17)
 ```
+
+[zbc](https://github.com/ericsssan/zbc) is a lazy dependency that only the
+`zbc` step uses. It is requested only with `-Dzbc`, so other builds of es-parser
+or of packages that depend on it do not run it. On Zig 0.17, however:
+
+- Once zbc is in the global cache, any build, including a dependent's, unpacks
+  it into `zig-pkg/`.
+- `zig build --system <dir>` needs zbc to be present in `<dir>`, even without
+  `-Dzbc`.
+
+zbc 0.1.4 does not build on Zig master, and master reads a copy in `zig-pkg/`
+even without `-Dzbc`. Delete `zig-pkg/` before using master, however the copy
+got there.
 
 ### Conformance suites
 

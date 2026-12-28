@@ -41,6 +41,14 @@ jobs:
       - name: Unit tests + conformance (test262-parser-tests)
         run: zig build test --summary all
 
+      - name: Static analysis (zbc)
+        run: zig build zbc -Dzbc --summary all
+
+      # The two layout files must differ only in their header line and in
+      # `packed struct` versus `bitpack struct`.
+      - name: Layout files match
+        run: diff <(tail -n +2 src/bit_layout/packed.zig | sed '/^ *\/\//!s/packed struct/bitpack struct/g') <(tail -n +2 src/bit_layout/bitpack.zig)
+
       # Report the other parser suites so their counts can be compared with the
       # README. These runners exit non-zero only when they find fewer input files
       # than their `--min-files` floor (build.zig), not on individual test failures.
