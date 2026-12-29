@@ -45,6 +45,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decorator with bare type arguments followed by a member name on the same
   line, such as `@d<T> x`, now reports a syntax error.
 
+- **TypeScript decorator compatibility.** Uncalled generic decorators can
+  precede a generator method on the same line. Nested class expressions use
+  their enclosing `await` context for decorators.
+
 - **Nested functions in `using` and `await using` initializers (#164).**
   A nested function in a sloppy script can use an escaped `let` binding in
   these initializers, just as it can in a `let` or `const` initializer.

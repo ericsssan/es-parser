@@ -5346,6 +5346,9 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     const prev_in_class = p.in_class;
     const prev_heritage = p.class_has_heritage;
     const prev_in_static_block_ce = p.in_static_block;
+    const prev_decorator_await_reserved = p.class_decorator_await_reserved;
+    p.class_decorator_await_reserved = p.tsAwaitContext();
+    defer p.class_decorator_await_reserved = prev_decorator_await_reserved;
     p.class_has_heritage = had_extends;
     defer p.class_has_heritage = prev_heritage;
     p.in_class = true;
@@ -7705,6 +7708,8 @@ fn tryParseTsTypeArguments(p: *Parser, comptime decorator: bool) ?ast.SubRange {
 
     // Check what follows — if it's a valid continuation for type arguments, accept
     const next = p.peek();
+    // A generator method can start immediately after a bare instantiation.
+    if (decorator and next == .asterisk) return range;
     // A line break can separate a bare instantiation from its decorated name.
     // Same-line '!' and '{' can start an expression, so the TypeScript parser
     // doesn't take '<...>' as a type argument list before them here.
