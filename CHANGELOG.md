@@ -39,6 +39,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **JavaScript arrow parameter early errors (#93).** Plain and async arrows
+  now reject illegal `yield` and `await` expressions throughout parameter
+  patterns, including computed keys and nested defaults. Nested functions
+  retain their own grammar for `yield` and `await`.
+
 - **TypeScript class expression type parameters (#168).** Class expressions
   now bind their type parameters in the class scope, including references
   in constraints, defaults, and members.

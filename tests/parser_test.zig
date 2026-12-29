@@ -1084,6 +1084,57 @@ test "arrow default walk: inputs that crashed, hung or were wrongly rejected" {
     }
 }
 
+test "arrow parameter patterns reject yield and await expressions (#93)" {
+    const rejected = [_][]const u8{
+        "function* g() { ({a = yield}) => {}; }",
+        "function* g() { ([a = yield]) => {}; }",
+        "function* g() { async ({a: [b = yield* xs]}) => {}; }",
+        "function* g() { async (...[a = yield]) => {}; }",
+        "async function f() { ({a = await x}) => {}; }",
+        "async function f() { ([a = await x]) => {}; }",
+        "async function f() { async ({a = await x}) => {}; }",
+        "async function f() { async ([{a = await x}]) => {}; }",
+        "async function f() { ({[await x]: a}) => {}; }",
+    };
+    var missed: usize = 0;
+    for (rejected) |src| {
+        var tree = try parseJs(src, false);
+        defer tree.deinit(testing.allocator);
+        if (tree.errors.len == 0) {
+            std.debug.print("expected an error for: {s}\n", .{src});
+            missed += 1;
+        }
+    }
+    try testing.expectEqual(0, missed);
+}
+
+test "module arrow parameter patterns reject top-level await expressions (#93)" {
+    var tree = try parseJs("([a = await x]) => {};", true);
+    defer tree.deinit(testing.allocator);
+    try testing.expect(tree.errors.len != 0);
+}
+
+test "arrow parameter early errors preserve valid yield and await uses (#93)" {
+    const accepted = [_][]const u8{
+        "function* g() { ({a = function* () { yield x; }}) => {}; }",
+        "function* g() { async ([a = function* () { yield* xs; }]) => {}; }",
+        "async function f() { ([a = async () => await x]) => {}; }",
+        "async function f() { async ({a = async function () { await x; }}) => {}; }",
+        "({a = yield}, [b = await]) => {};",
+        "async ([a = yield], {await: b = () => await}) => {};",
+        "function* g() { async({a: yield x}, [yield* xs]); }",
+        "async function f() { async({a: await x}, [await y]); }",
+    };
+    for (accepted) |src| {
+        var tree = try parseJs(src, false);
+        defer tree.deinit(testing.allocator);
+        if (tree.errors.len != 0) {
+            std.debug.print("unexpected error for: {s}\n  {s}\n", .{ src, tree.errors[0].message });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "arrow default walk still finds yield and await through nested nodes" {
     const rejected = [_][]const u8{
         // Overflowed the stack even in a script before the fix.
