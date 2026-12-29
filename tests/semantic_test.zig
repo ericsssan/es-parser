@@ -889,6 +889,26 @@ test "typed-return arrow in a conditional consequent still parses cleanly (#60)"
     try testing.expectEqual(@as(usize, 0), r.diagnostics.len);
 }
 
+test "global_return allows return in a function inside a static block (#138)" {
+    const source = "class A { static { (function () { return; }); } }";
+    var lr = try Lexer.tokenize(testing.allocator, source);
+    defer lr.deinit(testing.allocator);
+    var tree = try Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .global_return = true, .emit_events = true });
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), tree.errors.len);
+    var r = try semantic.SemanticAnalyzer.analyzeModule(testing.allocator, &tree, false);
+    defer r.deinit(testing.allocator);
+
+    // global, the CommonJS wrapper, class, static block, function, its body.
+    const kinds = [_]ScopeKind{ .global, .function, .class, .static_block, .function, .block };
+    try testing.expectEqual(@as(u32, kinds.len), r.scopes.len());
+    for (kinds, 0..) |kind, id| {
+        const scope = ScopeId.fromInt(@intCast(id));
+        try testing.expectEqual(kind, r.scopes.kind(scope));
+        if (id > 0) try testing.expectEqual(ScopeId.fromInt(@intCast(id - 1)), r.scopes.parent(scope));
+    }
+}
+
 /// Count scopes of a given kind in the tree.
 fn countScopesOfKind(result: *const semantic.SemanticResult, want: ScopeKind) u32 {
     var n: u32 = 0;

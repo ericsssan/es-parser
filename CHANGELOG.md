@@ -39,6 +39,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`return` inside `with` in JavaScript (#138).** A `return` inside a `with`
+  statement but outside any function, including in a class static block, is now
+  an error in JavaScript scripts parsed without `global_return`. TypeScript
+  behavior is unchanged.
+
 - **CommonJS `new.target` and object methods in static blocks (#138).**
   Scripts parsed with `global_return` now accept top-level `new.target`, and
   object methods inside a class static block can use `arguments`. Plain

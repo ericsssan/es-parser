@@ -112,6 +112,46 @@ test "global_return does not allow return in class static blocks (#96)" {
     try testing.expectEqualStrings("'return' outside of function", tree.errors[0].message);
 }
 
+test "return inside with outside a function is an error in JavaScript (#138)" {
+    for ([_][]const u8{
+        @embedFile("fixtures/with_return_script.js"),
+        @embedFile("fixtures/with_return_static_block.js"),
+    }) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("with fixture: {s}\n", .{source});
+        try testing.expectEqual(@as(usize, 1), tree.errors.len);
+        try testing.expectEqualStrings("'return' outside of function", tree.errors[0].message);
+    }
+}
+
+test "return in a function inside with is valid (#138)" {
+    var tree = try parseSource(@embedFile("fixtures/with_return_in_function.js"));
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+}
+
+test "TypeScript still accepts return inside with (#138)" {
+    for ([_][]const u8{
+        @embedFile("fixtures/with_return_script.js"),
+        @embedFile("fixtures/with_return_static_block.js"),
+    }) |source| {
+        var tree = try parseTs(source);
+        defer tree.deinit(testing.allocator);
+        try expectNoErrors(&tree);
+    }
+}
+
+test "global_return does not allow return in a TypeScript namespace (#138)" {
+    const source = "namespace N { return; }";
+    var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+    defer lr.deinit(testing.allocator);
+    var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{ .language = .ts, .global_return = true }));
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), tree.errors.len);
+    try testing.expectEqualStrings("'return' outside of function", tree.errors[0].message);
+}
+
 test "object methods in static blocks have their own arguments (#138)" {
     for ([_][]const u8{
         @embedFile("fixtures/static_block_object_method_arguments.js"),
