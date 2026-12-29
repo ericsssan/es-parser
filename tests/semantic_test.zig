@@ -3015,3 +3015,39 @@ test "a TypeScript class expression keeps its superclass node (#168)" {
     }
     return error.ClassNotFound;
 }
+
+test "an anonymous class expression binds its type parameters (#168)" {
+    try expectFirstUseTo("type T = string; const C = class<T> { field!: T; };", "T", "<T>");
+    try expectFirstUseTo("type T = string; const C = class<U extends T, T> {};", "T", ", T>");
+}
+
+test "a named class expression keeps its name and type parameters local (#168)" {
+    var r = try analyzeTsModuleSource(
+        \\type T = string;
+        \\type Inner = number;
+        \\const C = class Inner<T, U extends T = T> {
+        \\  self!: Inner<T, U>;
+        \\  method<V extends T>(value: V): V { return value; }
+        \\};
+        \\type After = [T, Inner];
+    );
+    defer r.deinit(testing.allocator);
+
+    const name = findSymbolByKind(&r, "Inner", .class_expr_name).?;
+    const class_scope = r.symbols.getScope(name);
+    try testing.expectEqual(ScopeKind.class, r.scopes.kind(class_scope));
+    try testing.expectEqual(@as(u32, 1), r.symbols.getRefRange(name).len());
+
+    for ([_][]const u8{ "T", "Inner" }) |outer_name| {
+        const outer = findSymbolByKind(&r, outer_name, .type_decl).?;
+        try testing.expectEqual(@as(u32, 1), r.symbols.getRefRange(outer).len());
+    }
+    for ([_][]const u8{ "T", "U" }, [_]u32{ 4, 1 }) |param_name, refs| {
+        const param = findSymbolByKind(&r, param_name, .type_param) orelse return error.SymbolNotFound;
+        try testing.expectEqual(class_scope, r.symbols.getScope(param));
+        try testing.expectEqual(refs, r.symbols.getRefRange(param).len());
+    }
+    const method_param = findSymbolByKind(&r, "V", .type_param).?;
+    try testing.expectEqual(ScopeKind.function, r.scopes.kind(r.symbols.getScope(method_param)));
+    try testing.expectEqual(@as(u32, 2), r.symbols.getRefRange(method_param).len());
+}

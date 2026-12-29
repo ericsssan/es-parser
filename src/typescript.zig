@@ -1706,10 +1706,7 @@ fn parseTypeParameterListImpl(p: *Parser, allow_const: bool) Error!SubRange {
             .data = .{ .lhs = constraint, .rhs = default_type },
         });
 
-        // Emit declare for type parameters when we're specifically in a
-        // function's type-parameter position (set by parseFunctionDeclaration
-        // and method parsers). NOT set for class-level type params, type
-        // aliases, or interface declarations.
+        // Emit declarations when the caller opts into type parameter bindings.
         if (p.emit_fn_type_params) try p.emitDeclare(.type_param, param_node);
 
         try p.scratchPush(param_node);
