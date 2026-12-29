@@ -1195,6 +1195,87 @@ test "ts: decorator on a class declaration is accepted" {
     try expectNoErrors(&c);
 }
 
+test "ts: class member decorator expressions" {
+    // TypeScript and typescript-estree parse these even when the checker
+    // requires parentheses around the decorator expression (TS1497).
+    const sources = [_][]const u8{
+        "class C { @d()() x = 1; }",
+        "class C { @a?.b x = 1; }",
+        "class C { @a?.[key] @d()() [k]() {} }",
+        "class C { @d!().p! accessor x = 1; }",
+        "class C { @tag`x${a[b]}` get x() { return 1; } }",
+        "class C { @tag<T>`x` m() {} }",
+        "class C { @d<A<B>>()().p x = 1; }",
+        "class C { @d<T>?.[key] x = 1; }",
+        "class C { @d<T>\n[k] = 1; }",
+        "class C { @new D<T>\n[k]() {} }",
+        "const C = class { @(a[b], d)() [k]() {} };",
+    };
+    for (sources) |source| {
+        var tree = try parseTs(source);
+        defer tree.deinit(testing.allocator);
+        errdefer if (tree.errors.len > 0) std.debug.print("{s}: {s}\n", .{ source, tree.errors[0].message });
+        try expectNoErrors(&tree);
+    }
+
+    var tree = try parseTs("class C { @d()() [key]() {} }\nconst after = 1;");
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+    try expectRootStatementsInRange(&tree, 2);
+}
+
+test "ts: legacy class parameter decorator expressions" {
+    const cases = [_]struct { source: []const u8, accepts: bool }{
+        .{ .source = "class C { m(@d()() x: T, @d<T>() @a?.b [y]: T) {} }", .accepts = true },
+        .{ .source = "class C { set x(@tag`x` @d! v: T) {} }", .accepts = true },
+        .{ .source = "class C { constructor(@a?.<T>() public x: T) {} }", .accepts = true },
+        .{ .source = "class C { [key](@d()() {x}: T, @d<T>\ny: T) {} }", .accepts = true },
+        .{ .source = "class C { m(@d<T> x: T) {} }", .accepts = false },
+        .{ .source = "class C { set x(@d + e v: T) {} }", .accepts = false },
+        .{ .source = "function outer() { class C { m(@await x: T) {} } }", .accepts = true },
+        .{ .source = "class C { [key](@await x: T) {} }", .accepts = true },
+        .{ .source = "async function outer() { class C { m(@await x: T) {} } }", .accepts = false },
+    };
+    for (cases) |case| {
+        const source = case.source;
+        var lr = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+        defer lr.deinit(testing.allocator);
+        var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, source, lr.tokens.slice(), .{
+            .language = .ts,
+            .experimental_decorators = true,
+        }));
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Unexpected decorator parsing result for {s}\n", .{source});
+        try testing.expectEqual(case.accepts, tree.errors.len == 0);
+    }
+}
+
+test "ts: class member decorators respect expression and placement boundaries" {
+    const sources = [_][]const u8{
+        "class C { @d + e x = 1; }",
+        "class C { @d = e m() {} }",
+        "class C { @d++ get x() { return 1; } }",
+        "class C { @!d x = 1; }",
+        "class C { @d<T>.x x = 1; }",
+        "class C { @d<T>?.x x = 1; }",
+        "class C { @d<T> x = 1; }",
+        "class C { @d<T>!() x = 1; }",
+        "class C { @d<>() x = 1; }",
+        "class C { #key; @d?.#key x = 1; }",
+        "class C { #key; @d?.p!.#key x = 1; }",
+        "class C { @d\n!x; }",
+        "class C { @d?.p`x` m() {} }",
+        "class C { @d()() static {} }",
+        "class C { m(@d()() x: T) {} }",
+    };
+    for (sources) |source| {
+        var tree = try parseTs(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Expected an error for {s}\n", .{source});
+        try testing.expect(tree.errors.len > 0);
+    }
+}
+
 // ── Robustness: malformed class body must not exhaust memory ────────────────
 
 test "parser: conflict markers in a class body recover without OOM" {
