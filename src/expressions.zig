@@ -5266,12 +5266,6 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     else
         .none;
 
-    // TS type parameters: class<T> or class Foo<T, U>
-    const class_expr_type_params: ast.SubRange = if (p.is_ts and p.peek() == .less_than) blk: {
-        const ts_mod = @import("typescript.zig");
-        break :blk try ts_mod.parseTypeParameterList(p);
-    } else .{ .start = 0, .end = 0 };
-
     // Per ES spec, the class expression's name binding is created BEFORE
     // the extends clause is evaluated (the name is visible to extends in a
     // TDZ).  ESLint's scope-analyzer reflects this — `class C extends C {}`
@@ -5279,7 +5273,10 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     // scope and declare the name BEFORE parsing extends so the reference
     // resolves to the class-expr-name binding.
     const class_expr_scope_ev = try p.emitScopeOpen(.class, .none);
+    errdefer p.resetEventsTo(class_expr_scope_ev);
     if (name_node != .none) try p.emitDeclare(.class_expr_name, name_node);
+
+    const class_expr_type_params = try p.parseBindingTypeParameters();
 
     // All parts of a class, including the heritage, are strict mode code.
     const prev_strict = p.in_strict;

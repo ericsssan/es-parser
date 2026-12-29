@@ -5241,16 +5241,7 @@ pub const Parser = struct {
         const class_scope_ev = try self.emitScopeOpen(.class, .none);
         if (name != .none) try self.emitDeclare(.class_decl, name);
 
-        // TS type parameters: class Foo<T, U> — emit as type_param symbols so
-        // rules like no-unnecessary-type-parameters can find them in the class scope.
-        // Save/restore (rather than reset-to-false) keeps the flag correct under
-        // nesting, and `defer` restores it even if parseTypeParameterList errors.
-        const class_type_params = if (self.is_ts and self.peek() == .less_than) blk: {
-            const prev_eftp = self.emit_fn_type_params;
-            self.emit_fn_type_params = true;
-            defer self.emit_fn_type_params = prev_eftp;
-            break :blk try typescript.parseTypeParameterList(self);
-        } else ast.SubRange{ .start = 0, .end = 0 };
+        const class_type_params = try self.parseBindingTypeParameters();
 
         // Class definitions (including extends clause and body) are always strict mode code.
         const prev_strict_class = self.in_strict;
@@ -9956,9 +9947,10 @@ pub const Parser = struct {
         return typescript.parseTypeParameterList(self);
     }
 
-    /// Parse the optional type parameters of a function and declare them in the
-    /// current scope.
-    pub fn parseFunctionTypeParameters(self: *Parser) Error!ast.SubRange {
+    pub const parseFunctionTypeParameters = parseBindingTypeParameters;
+
+    /// Parse optional type parameters and declare them in the current scope.
+    pub fn parseBindingTypeParameters(self: *Parser) Error!ast.SubRange {
         const prev_eftp = self.emit_fn_type_params;
         self.emit_fn_type_params = true;
         defer self.emit_fn_type_params = prev_eftp;

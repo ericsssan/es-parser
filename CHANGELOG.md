@@ -39,6 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **TypeScript class expression type parameters (#168).** Class expressions
+  now bind their type parameters in the class scope, including references
+  in constraints, defaults, and members.
+
 - **TypeScript class method type parameters (#154, #168).** Methods in class
   declarations and class expressions now declare their type parameters in
   their own scope, where they can shadow same-named outer types.
