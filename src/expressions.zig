@@ -2245,17 +2245,20 @@ const SubtreeWalk = struct {
     }
 };
 
-/// True if `node` or any descendant has tag `target`, without entering nested
-/// functions (they have their own Yield/Await context). Implements
-/// "ArrowParameters Contains YieldExpression/AwaitExpression" for arrow
-/// parameter defaults.
-fn containsNodeTag(p: *Parser, node: NodeIndex, target: ast.Node.Tag) Error!bool {
+/// Check the whole cover parameter, including pattern defaults and computed
+/// keys. Nested function bodies have their own Yield/Await context.
+fn arrowParameterExpressionError(p: *Parser, node: NodeIndex) Error!?[]const u8 {
+    if (p.is_ts or (!p.in_generator and !p.in_async)) return null;
     var w = try SubtreeWalk.init(p, node);
     defer w.deinit();
     while (try w.next()) |n| {
-        const tag = p.node_tags_ptr[n.toInt()];
-        if (tag == target) return true;
-        switch (tag) {
+        switch (p.node_tags_ptr[n.toInt()]) {
+            .yield_expr, .yield_delegate => {
+                if (p.in_generator) return "Arrow function parameters cannot contain yield expressions";
+            },
+            .await_expr => {
+                if (p.in_async) return "Arrow function parameters cannot contain await expressions";
+            },
             .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
             .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
             .method_def, .getter_def, .setter_def, .constructor_def,
@@ -2268,7 +2271,7 @@ fn containsNodeTag(p: *Parser, node: NodeIndex, target: ast.Node.Tag) Error!bool
             else => w.pushChildren(n),
         }
     }
-    return false;
+    return null;
 }
 
 /// True if an `await` IdentifierReference occurs in `node` (an async arrow
@@ -3666,13 +3669,9 @@ const CoverAsyncArrow = struct {
                 try p.emitError("'await' is not allowed in async arrow parameter list");
                 return error.ParseError;
             }
-            // Async arrow params cannot contain await expressions in defaults.
-            if (!p.is_ts and (pt == .assign or pt == .assignment_pattern)) {
-                const d = p.node_data_ptr[param_node.toInt()];
-                if (d.rhs != .none and (try containsNodeTag(p, d.rhs, .await_expr))) {
-                    try p.emitError("Arrow function parameters cannot contain await expressions");
-                    return error.ParseError;
-                }
+            if (try arrowParameterExpressionError(p, param_node)) |message| {
+                try p.emitError(message);
+                return error.ParseError;
             }
         }
 
@@ -3881,30 +3880,7 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
             }
             const param_tag = p.node_tags_ptr[param_node.toInt()];
             switch (param_tag) {
-                .assign, .assignment_pattern => {
-                    // Recurse into LHS pattern for inner-parens validation.
-                    validateArrowParam(p, param_node) catch {
-                        return p.makeErrorNode();
-                    };
-                    // Check default expression for yield/await — spec early errors:
-                    // "ArrowParameters Contains YieldExpression/AwaitExpression"
-                    if (!p.is_ts) {
-                        const d = p.node_data_ptr[param_node.toInt()];
-                        if (d.rhs != .none) {
-                            if (p.in_generator and
-                                ((try containsNodeTag(p, d.rhs, .yield_expr)) or
-                                 (try containsNodeTag(p, d.rhs, .yield_delegate))))
-                            {
-                                try p.emitError("Arrow function parameters cannot contain yield expressions");
-                                return p.makeErrorNode();
-                            }
-                            if (p.in_async and (try containsNodeTag(p, d.rhs, .await_expr))) {
-                                try p.emitError("Arrow function parameters cannot contain await expressions");
-                                return p.makeErrorNode();
-                            }
-                        }
-                    }
-                },
+                .assign, .assignment_pattern,
                 .array_pattern, .object_pattern, .array_literal,
                 .object_literal,
                 => {
@@ -3967,6 +3943,10 @@ fn parseParenthesized(p: *Parser) Error!NodeIndex {
                     return p.makeErrorNode();
                 },
                 else => {},
+            }
+            if (try arrowParameterExpressionError(p, param_node)) |message| {
+                try p.emitError(message);
+                return p.makeErrorNode();
             }
         }
 
