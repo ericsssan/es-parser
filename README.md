@@ -112,8 +112,9 @@ defer tree.deinit(allocator);
 ```
 
 For Node.js CommonJS sources, pass `.{ .global_return = true }` to
-`Parser.parseWithOptions` to allow top-level `return`. The option defaults to
-`false` and applies only in script mode (`.is_module = false`).
+`Parser.parseWithOptions` to allow top-level `return` and `new.target`. The
+option defaults to `false` and applies only in script mode
+(`.is_module = false`).
 
 JSX files (`.jsx`, `.tsx`) under the classic runtime call a factory for every
 element, so semantic analysis adds a synthetic read reference to the binding

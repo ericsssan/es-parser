@@ -4825,9 +4825,11 @@ fn parseComputedProperty(p: *Parser) Error!NodeIndex {
         const saved_async = p.in_async;
         const saved_gen = p.in_generator;
         const saved_class_field = p.in_class_field;
+        const saved_constructor = p.in_constructor;
         p.in_function = true;
         p.in_method = true;
         p.in_class_field = false;
+        p.in_constructor = false;
         // An ordinary method does not inherit yield or await from its outer function.
         p.in_async = false;
         p.in_generator = false;
@@ -4838,6 +4840,7 @@ fn parseComputedProperty(p: *Parser) Error!NodeIndex {
         defer p.in_function = saved_fn;
         defer p.in_method = saved_method;
         defer p.in_class_field = saved_class_field;
+        defer p.in_constructor = saved_constructor;
         defer p.in_async = saved_async;
         defer { p.in_generator = saved_gen; p.syncYieldLex(); }
         const comp_method_scope_ev = try p.emitScopeOpen(.function, .none);
@@ -4898,9 +4901,11 @@ fn parseRegularProperty(p: *Parser) Error!NodeIndex {
         const saved_async = p.in_async;
         const saved_gen = p.in_generator;
         const saved_class_field = p.in_class_field;
+        const saved_constructor = p.in_constructor;
         p.in_function = true;
         p.in_method = true;
         p.in_class_field = false;
+        p.in_constructor = false;
         // An ordinary method does not inherit yield or await from its outer function.
         p.in_async = false;
         p.in_generator = false;
@@ -4911,6 +4916,7 @@ fn parseRegularProperty(p: *Parser) Error!NodeIndex {
         defer p.in_function = saved_fn;
         defer p.in_method = saved_method;
         defer p.in_class_field = saved_class_field;
+        defer p.in_constructor = saved_constructor;
         defer p.in_async = saved_async;
         defer { p.in_generator = saved_gen; p.syncYieldLex(); }
         const method_scope_ev = try p.emitScopeOpen(.function, .none);

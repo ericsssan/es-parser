@@ -138,6 +138,38 @@ test "static blocks still reject arguments outside the object method scope (#138
     }
 }
 
+test "object methods do not inherit super() from a constructor (#138)" {
+    for ([_][]const u8{
+        "class B extends A { constructor() { ({ m() { super(); } }); } }",
+        "class B extends A { constructor() { ({ [0]() { super(); } }); } }",
+        "class B extends A { constructor() { ({ m(a = super()) {} }); } }",
+        "class B extends A { constructor() { ({ [0](a = super()) {} }); } }",
+        "class B extends A { constructor() { class C extends D { static { ({ m() { super(); } }); } } } }",
+        "class B extends A { constructor() { class C extends D { static { ({ [0]() { super(); } }); } } } }",
+        "class B extends A { constructor() { class C { x = { m() { super(); } }; } } }",
+        "class B extends A { constructor() { class C { static x = { m() { super(); } }; } } }",
+    }) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Object method fixture: {s}\n", .{source});
+        try testing.expectEqual(@as(usize, 1), tree.errors.len);
+        try testing.expectEqualStrings("'super()' is only valid in class constructors", tree.errors[0].message);
+    }
+}
+
+test "object methods leave the constructor's super() intact (#138)" {
+    for ([_][]const u8{
+        "class B extends A { constructor() { ({ m() {}, [0]() {} }); super(); } }",
+        "class B extends A { constructor() { ({ [super()]() {} }); } }",
+        "class B extends A { constructor() { ({ m() { return super.x; } }); super(); } }",
+    }) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Constructor fixture: {s}\n", .{source});
+        try expectNoErrors(&tree);
+    }
+}
+
 // ── Variable Declarations ───────────────────────────────
 
 test "var declaration" {
