@@ -112,6 +112,32 @@ test "global_return does not allow return in class static blocks (#96)" {
     try testing.expectEqualStrings("'return' outside of function", tree.errors[0].message);
 }
 
+test "object methods in static blocks have their own arguments (#138)" {
+    for ([_][]const u8{
+        @embedFile("fixtures/static_block_object_method_arguments.js"),
+        "class A { static { ({ [0](a = arguments) { return () => arguments; } }) } }",
+    }) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Object method fixture: {s}\n", .{source});
+        try expectNoErrors(&tree);
+    }
+}
+
+test "static blocks still reject arguments outside the object method scope (#138)" {
+    for ([_][]const u8{
+        "class A { static { arguments; } }",
+        "class A { static { ({ [arguments]() {} }) } }",
+        "class A { static { ({ m() {} }); (() => arguments); } }",
+    }) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Static block fixture: {s}\n", .{source});
+        try testing.expect(tree.errors.len > 0);
+        try testing.expectEqualStrings("'arguments' is not allowed in class field initializer", tree.errors[0].message);
+    }
+}
+
 // ── Variable Declarations ───────────────────────────────
 
 test "var declaration" {
@@ -2570,6 +2596,23 @@ test "ts_infer_type constraint is reset when the extends is a conditional check 
 }
 
 // ── new.target placement (#115) ──────────────────────────
+
+test "CommonJS allows top-level new.target (#138)" {
+    const source = @embedFile("fixtures/new_target_commonjs.cjs");
+    var tree = try parseWithOptions(source, .{ .global_return = true });
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+}
+
+test "top-level new.target requires the CommonJS wrapper (#138)" {
+    const source = @embedFile("fixtures/new_target_commonjs.cjs");
+    for ([_]Parser.ParseOptions{ .{ .global_return = false }, .{ .is_module = true, .global_return = true } }) |options| {
+        var tree = try parseWithOptions(source, options);
+        defer tree.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), tree.errors.len);
+        try testing.expect(std.mem.indexOf(u8, tree.errors[0].message, "new.target") != null);
+    }
+}
 
 fn expectNewTargetError(tree: *const ast.Ast, src: []const u8) !void {
     for (tree.errors) |e| {
