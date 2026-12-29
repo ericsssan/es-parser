@@ -619,7 +619,7 @@ pub const Parser = struct {
     /// Set when a JSX text/gap node is built in TSX, so the post-parse pass
     /// (`rewriteTsxJsxTextTokens`) only runs when there is something to rewrite (#70).
     has_jsx_text: bool = false,
-    /// True when parsing the immediate body of a `with` statement.
+    /// True when parsing inside the body of a `with` statement.
     /// TypeScript does not emit TS1108 for `return` inside a `with` body at top level.
     in_with: bool = false,
     /// True when parsing inside a `declare` ambient context (e.g. `declare namespace N { ... }`).
@@ -694,7 +694,8 @@ pub const Parser = struct {
         language: Language = .js,
         is_module: bool = false,
         /// Allow top-level return and new.target in script mode, as in Node.js
-        /// CommonJS.
+        /// CommonJS. Also adds a function scope around the program, inside the
+        /// global scope.
         /// Ignored when `is_module` is true.
         global_return: bool = false,
         /// When non-null, overrides the strict mode that is otherwise implied by
@@ -4255,7 +4256,8 @@ pub const Parser = struct {
 
         const allows_global_return = self.global_return and !self.is_module and !self.in_static_block;
         // TypeScript doesn't emit TS1108 for `return` inside a `with` body.
-        if (!self.in_function and !self.in_with and !allows_global_return) {
+        const ts_in_with = self.is_ts and self.in_with;
+        if (!self.in_function and !ts_in_with and !allows_global_return) {
             try self.emitDiagnosticAtToken(ret_tok, "'return' outside of function", .{});
         }
 
