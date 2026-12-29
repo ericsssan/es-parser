@@ -1174,10 +1174,8 @@ fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!vo
             const escape_start = i;
             i += 2;
             // For \p{...}, \P{...} skip past the brace body.
-            // For \q{...}, its content is a ClassStringDisjunction that may
-            // itself contain \u{...} escapes — use a nested-escape-aware skip
-            // so the inner `}` isn't mistaken for the closing brace of \q{}.
-            // Same for \k<name>.
+            // For \q{...}, validate the ClassStringDisjunction before
+            // resuming the enclosing class. For \k<name>, skip the name.
             if (e == 'u') {
                 i = skipUnicodeEscape(body, escape_start);
             } else if ((e == 'p' or e == 'P') and i < body.len and body[i] == '{') {
@@ -1190,15 +1188,22 @@ fn validateRegexVFlagClass(p: *Parser, body: []const u8, i_ptr: *usize) Error!vo
                 i += 1; // skip {
                 while (i < body.len and body[i] != '}') {
                     if (body[i] == '\\' and i + 1 < body.len) {
-                        i += 2;
-                        if (i < body.len and body[i] == '{') {
-                            i += 1;
-                            while (i < body.len and body[i] != '}') : (i += 1) {}
-                            if (i < body.len) i += 1;
-                        }
-                    } else {
-                        i += 1;
+                        // A braced Unicode escape has its own closing brace.
+                        i = if (body[i + 1] == 'u' and i + 2 < body.len and body[i + 2] == '{')
+                            skipUnicodeEscape(body, i)
+                        else
+                            i + 2;
+                        continue;
                     }
+                    // Unescaped '|' separates alternatives and '}' ends the disjunction.
+                    switch (body[i]) {
+                        '(', ')', '[', ']', '{', '/', '-' => {
+                            try p.emitError("Unescaped class syntax character in v-mode class string");
+                            return error.ParseError;
+                        },
+                        else => {},
+                    }
+                    i += 1;
                 }
                 if (i < body.len) i += 1; // skip closing }
             } else if (e == 'k' and i < body.len and body[i] == '<') {

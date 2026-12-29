@@ -39,6 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Unicode Sets regular expression class strings (#93).** The parser now
+  rejects unescaped class syntax characters inside `\q{...}` disjunctions
+  with the `v` flag.
+
 - **JavaScript arrow parameter early errors (#93).** Plain and async arrows
   now reject illegal `yield` and `await` expressions throughout parameter
   patterns, including computed keys and nested defaults. Nested functions
