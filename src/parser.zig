@@ -627,6 +627,8 @@ pub const Parser = struct {
     in_ts_ambient: bool = false,
     /// True when parsing inside an abstract class body.
     in_abstract_class: bool = false,
+    /// Await context of the class's decorators, before entering method parameters.
+    class_decorator_await_reserved: bool = false,
     /// True when using legacy TypeScript experimental decorators (TS1.x decorator semantics).
     /// Affects which class member decorator placements are allowed.
     experimental_decorators: bool = false,
@@ -5112,7 +5114,7 @@ pub const Parser = struct {
         }
 
         const fn_type_params = try self.parseFunctionTypeParameters();
-        const params = try self.parseFormalParameters();
+        const params = try self.parseFormalParametersInContext(false);
         self.in_return_type = true;
         const fn_return_type = try self.parseOptionalTypeAnnotation();
         self.in_return_type = false;
@@ -5362,6 +5364,9 @@ pub const Parser = struct {
         const prev_in_class = self.in_class;
         const prev_strict = self.in_strict;
         const prev_in_static_block_cb = self.in_static_block;
+        const prev_decorator_await_reserved = self.class_decorator_await_reserved;
+        self.class_decorator_await_reserved = self.tsAwaitContext();
+        defer self.class_decorator_await_reserved = prev_decorator_await_reserved;
         self.in_class = true;
         self.in_strict = true; // class bodies are always strict
         self.in_static_block = false; // nested class resets static-block context
@@ -5671,36 +5676,22 @@ pub const Parser = struct {
 
     /// Parse a single class member.
     pub fn parseClassMember(self: *Parser) Error!NodeIndex {
-        // Skip decorators: @expr or @expr(args)
-        // Parse decorator as: identifier (.identifier)* (args)?
-        // Don't use parseAssignmentExpression — it's too greedy and consumes
-        // computed member `[` which starts the next class member.
+        // Decorator expressions are parsed but aren't attached to the member.
         var had_member_decorator = false;
         while (self.peek() == .at_sign) {
             had_member_decorator = true;
             _ = self.advance(); // eat @
-            if (self.peek() == .l_paren) {
+            if (self.is_ts) {
+                _ = try expressions.parseDecoratorExpression(self);
+            } else if (self.peek() == .l_paren) {
                 // @(expr) — parenthesized decorator expression
                 _ = self.advance(); // eat (
                 _ = try self.parseAssignmentExpression();
                 _ = try self.expect(.r_paren);
             } else {
                 _ = try self.parseIdentifier(); // decorator name
-                // TS non-null assertion: @x! or dotted: @foo.bar.baz
-                while (true) {
-                    if (self.peek() == .dot) {
-                        _ = self.advance();
-                        _ = try self.parseIdentifier();
-                    } else if (self.is_ts and self.peek() == .bang) {
-                        _ = self.advance(); // eat `!`
-                    } else break;
-                }
-                // TS type args + call: @g<number>()
-                if (self.is_ts and self.peek() == .less_than) {
-                    const saved = self.saveSpeculative();
-                    _ = typescript.parseTypeArguments(self) catch {
-                        self.restoreSpeculative(saved);
-                    };
+                while (self.eat(.dot) != null) {
+                    _ = try self.parseIdentifier();
                 }
                 // call: @dec() or @dec(args)
                 if (self.peek() == .l_paren) {
@@ -6621,8 +6612,12 @@ pub const Parser = struct {
         }
     }
 
-    /// Parse `(param, param = default, ...rest)`.
+    /// Parse a class member's formal parameters.
     pub fn parseFormalParameters(self: *Parser) Error!SubRange {
+        return self.parseFormalParametersInContext(true);
+    }
+
+    fn parseFormalParametersInContext(self: *Parser, comptime class_member: bool) Error!SubRange {
         _ = try self.expect(.l_paren);
 
         const prev_fp = self.in_fn_params;
@@ -6635,7 +6630,7 @@ pub const Parser = struct {
         defer self.scratch.shrinkRetainingCapacity(scratch_top);
 
         if (self.peek() != .r_paren) {
-            const first = try self.parseFormalParameter();
+            const first = try self.parseFormalParameterInContext(class_member);
             try self.scratchPush(first);
 
             // Check: rest parameter cannot have trailing comma
@@ -6647,7 +6642,7 @@ pub const Parser = struct {
 
             while (self.eat(.comma) != null) {
                 if (self.peek() == .r_paren) break; // trailing comma
-                const param = try self.parseFormalParameter();
+                const param = try self.parseFormalParameterInContext(class_member);
                 try self.scratchPush(param);
 
                 // Check: rest parameter cannot have trailing comma
@@ -6682,6 +6677,10 @@ pub const Parser = struct {
 
     /// Parse a single formal parameter (binding, possibly with type annotation and default or rest).
     pub fn parseFormalParameter(self: *Parser) Error!NodeIndex {
+        return self.parseFormalParameterInContext(false);
+    }
+
+    fn parseFormalParameterInContext(self: *Parser, comptime class_member: bool) Error!NodeIndex {
         // TS parameter decorators: @dec before parameter
         var had_param_decorator = false;
         if (self.is_ts) {
@@ -6703,7 +6702,9 @@ pub const Parser = struct {
                 self.in_fn_params = false;
                 defer self.in_async = _saved_in_async;
                 defer self.in_fn_params = _saved_in_fn_params;
-                if (self.peek() == .l_paren) {
+                if (class_member) {
+                    _ = try expressions.parseDecoratorExpression(self);
+                } else if (self.peek() == .l_paren) {
                     // @(expr) — parse the expression so await/yield errors surface.
                     _ = self.advance(); // eat '('
                     _ = try self.parseAssignmentExpression();
