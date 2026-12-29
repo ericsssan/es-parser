@@ -3021,6 +3021,28 @@ test "an anonymous class expression binds its type parameters (#168)" {
     try expectFirstUseTo("type T = string; const C = class<U extends T, T> {};", "T", ", T>");
 }
 
+test "a class expression with a missing body restores the surrounding scope (#168)" {
+    const allocator = testing.allocator;
+    const source = "type T = string; const C = class Inner<T>; type After = T;";
+    var lr = try Lexer.tokenizeWithLanguage(allocator, source, .ts);
+    defer lr.deinit(allocator);
+    var tree = try Parser.parseWithOptions(allocator, source, lr.tokens.slice(), .{
+        .language = .ts,
+        .emit_events = true,
+    });
+    defer tree.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), tree.errors.len);
+    try testing.expectEqualStrings("expected '{'", tree.errors[0].message);
+
+    var r = try semantic.SemanticAnalyzer.analyze(allocator, &tree);
+    defer r.deinit(allocator);
+    try expectSymbol(&r, "After", .type_decl, .global);
+    const outer = findSymbolByKind(&r, "T", .type_decl).?;
+    const refs = r.symbols.getRefRange(outer);
+    try testing.expectEqual(@as(u32, 1), refs.len());
+    try testing.expectEqual(r.symbols.getScope(outer), r.references.getScope(r.ref_by_sym[refs.start]));
+}
+
 test "a named class expression keeps its name and type parameters local (#168)" {
     var r = try analyzeTsModuleSource(
         \\type T = string;

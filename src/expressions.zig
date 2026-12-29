@@ -5273,12 +5273,10 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
     // scope and declare the name BEFORE parsing extends so the reference
     // resolves to the class-expr-name binding.
     const class_expr_scope_ev = try p.emitScopeOpen(.class, .none);
+    errdefer p.resetEventsTo(class_expr_scope_ev);
     if (name_node != .none) try p.emitDeclare(.class_expr_name, name_node);
 
-    const class_expr_type_params = p.parseBindingTypeParameters() catch |err| {
-        p.resetEventsTo(class_expr_scope_ev);
-        return err;
-    };
+    const class_expr_type_params = try p.parseBindingTypeParameters();
 
     // All parts of a class, including the heritage, are strict mode code.
     const prev_strict = p.in_strict;
