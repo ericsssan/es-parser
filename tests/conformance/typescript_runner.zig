@@ -218,18 +218,17 @@ pub fn main(init: std.process.Init) !void {
         for (baseline_names.items) |n| allocator.free(n);
         baseline_names.deinit(allocator);
     }
-    if (baselines_dir.len > 0) {
-        if (common.openIterable(io, Io.Dir.cwd(), baselines_dir)) |bdir| {
-            defer bdir.close(io);
-            var biter = bdir.iterate();
-            while (common.nextEntry(&biter, io, baselines_dir)) |entry| {
-                if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".errors.txt")) {
-                    try baseline_names.append(allocator, try allocator.dupe(u8, entry.name));
-                }
-            }
-        } else |e| {
-            // Without baselines every test would be scored as must-parse.
+    {
+        const bdir = common.openIterable(io, Io.Dir.cwd(), baselines_dir) catch |e|
             common.fatal("cannot open TypeScript baselines {s}: {s}", .{ baselines_dir, @errorName(e) });
+        defer bdir.close(io);
+        var biter = bdir.iterate();
+        var next_entry = common.nextEntry(&biter, io, baselines_dir);
+        if (next_entry == null) common.fatal("empty TypeScript baselines directory: {s}", .{baselines_dir});
+        while (next_entry) |entry| : (next_entry = common.nextEntry(&biter, io, baselines_dir)) {
+            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".errors.txt")) {
+                try baseline_names.append(allocator, try allocator.dupe(u8, entry.name));
+            }
         }
     }
 
