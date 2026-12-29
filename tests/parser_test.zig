@@ -1250,6 +1250,37 @@ test "ts: legacy class parameter decorator expressions" {
     }
 }
 
+test "ts: bare generic decorator before a generator method" {
+    const cases = [_]struct { source: []const u8, accepts: bool }{
+        .{ .source = "class C { @d<T> *m() {} }", .accepts = true },
+        .{ .source = "class C { @d<T>() *m() {} }", .accepts = true },
+        .{ .source = "class C { @d<A<B>> *[key]() {} }", .accepts = true },
+        .{ .source = "class C { @d<T> m() {} }", .accepts = false },
+        .{ .source = "class C { @d<T> **m() {} }", .accepts = false },
+    };
+    for (cases) |case| {
+        var tree = try parseTs(case.source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Unexpected decorator parsing result for {s}\n", .{case.source});
+        try testing.expectEqual(case.accepts, tree.errors.len == 0);
+    }
+}
+
+test "ts: nested class expression decorators use the enclosing await context" {
+    const cases = [_]struct { source: []const u8, accepts: bool }{
+        .{ .source = "async function outer() { class C { m() { return class { @await x; }; } } }", .accepts = true },
+        .{ .source = "class C { async m() { return class { @await x; }; } }", .accepts = false },
+        .{ .source = "async function f() { return class { @(await d) m() {} }; }", .accepts = true },
+        .{ .source = "export const C = class { @await x; };", .accepts = false },
+    };
+    for (cases) |case| {
+        var tree = try parseTs(case.source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Unexpected decorator parsing result for {s}\n", .{case.source});
+        try testing.expectEqual(case.accepts, tree.errors.len == 0);
+    }
+}
+
 test "ts: class member decorators respect expression and placement boundaries" {
     const sources = [_][]const u8{
         "class C { @d + e x = 1; }",
