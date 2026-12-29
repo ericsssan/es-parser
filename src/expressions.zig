@@ -3210,6 +3210,9 @@ fn parseAsyncFunctionExpression(p: *Parser, async_tok: TokenIndex) Error!NodeInd
     const saved_ic_afe = p.in_class;
     const saved_nta_afe = p.new_target_allowed;
     p.in_function = true;
+    const saved_constructor = p.in_constructor;
+    p.in_constructor = false;
+    defer p.in_constructor = saved_constructor;
     p.in_async = true;
     p.in_generator = is_generator;
     p.in_class_field = false;
@@ -4541,6 +4544,9 @@ fn parseGetterSetter(p: *Parser) Error!NodeIndex {
     const saved_cf_gs = p.in_class_field;
     p.in_function = true;
     p.in_method = true;
+    const saved_constructor = p.in_constructor;
+    p.in_constructor = false;
+    defer p.in_constructor = saved_constructor;
     const _saved_nta_x = p.new_target_allowed;
     p.new_target_allowed = true;
     defer p.new_target_allowed = _saved_nta_x;
@@ -4711,6 +4717,9 @@ fn parseAsyncMethod(p: *Parser) Error!NodeIndex {
     p.in_async = true;
     p.in_generator = is_generator;
     p.in_method = true;
+    const saved_constructor = p.in_constructor;
+    p.in_constructor = false;
+    defer p.in_constructor = saved_constructor;
     const _saved_nta_x = p.new_target_allowed;
     p.new_target_allowed = true;
     defer p.new_target_allowed = _saved_nta_x;
@@ -4764,6 +4773,9 @@ fn parseGeneratorMethod(p: *Parser) Error!NodeIndex {
     p.in_async = false;
     p.in_generator = true;
     p.in_method = true;
+    const saved_constructor = p.in_constructor;
+    p.in_constructor = false;
+    defer p.in_constructor = saved_constructor;
     const _saved_nta_x = p.new_target_allowed;
     p.new_target_allowed = true;
     defer p.new_target_allowed = _saved_nta_x;
@@ -5146,6 +5158,9 @@ fn parseFunctionExpression(p: *Parser) Error!NodeIndex {
     const saved_fn = p.in_function;
     p.in_function = true;
     defer p.in_function = saved_fn;
+    const saved_constructor = p.in_constructor;
+    p.in_constructor = false;
+    defer p.in_constructor = saved_constructor;
     const saved_nta_fe = p.new_target_allowed;
     p.new_target_allowed = true;
     defer p.new_target_allowed = saved_nta_fe;

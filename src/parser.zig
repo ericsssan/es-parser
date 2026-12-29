@@ -5091,6 +5091,9 @@ pub const Parser = struct {
         const prev_in_switch_fd = self.in_switch;
         const prev_ts_label_count_fd = self.ts_label_count;
         self.in_function = true;
+        const saved_constructor = self.in_constructor;
+        self.in_constructor = false;
+        defer self.in_constructor = saved_constructor;
         self.in_async = is_async;
         self.in_generator = is_generator;
         // Function body has its own `arguments` binding — clears class-field restriction.
