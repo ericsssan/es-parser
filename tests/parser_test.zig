@@ -1414,6 +1414,40 @@ test "regex v-flag \\q{} with nested \\u{} escapes" {
     try testing.expect(!hasErrorNode(&tree));
 }
 
+test "v-flag class strings reject unescaped syntax characters (#93)" {
+    for ([_][]const u8{
+        "x=/[\\q{(}]/v;",
+        "/[\\q{cat|d)og}]/v",
+        "/[\\q{a-b}]/v",
+        "/[\\q{a{b}]/v",
+        "/[\\q{a[b}]/v",
+        "/[\\q{a]b}]/v",
+        "/[\\q{a/b}]/v",
+        "/[\\q{a}b}]/v",
+    }) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Expected a regex diagnostic for {s}\n", .{source});
+        try testing.expect(tree.errors.len > 0);
+    }
+}
+
+test "v-flag class strings accept escapes and alternation (#93)" {
+    for ([_][]const u8{
+        "/[\\q{cat}]/v",
+        "/[\\q{cat|dog}]/v",
+        "/[\\q{\\(\\)\\[\\]\\{\\}\\/\\-\\\\}]/v",
+        "/[[a]\\q{\\|+}]/v",
+        "/[\\q{\\u{28}|\\u0029}]/v",
+    }) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Expected a valid regex for {s}\n", .{source});
+        try expectNoErrors(&tree);
+        try testing.expect(hasRegexLiteral(&tree));
+    }
+}
+
 // ── Issue #8: TS error-recovery for invalid assignment/property forms ────────
 
 test "#8a compound assign to paren object literal" {
