@@ -115,11 +115,24 @@ pub fn parseAssignmentExpression(p: *Parser) callconv(hot_inline) Error!NodeInde
     return parseExpressionPrec(p, .assignment);
 }
 
+/// TypeScript decorators take a left-hand-side expression. At the outer
+/// level, an ordinary '[' belongs to the decorated member or parameter.
+pub fn parseDecoratorExpression(p: *Parser) Error!NodeIndex {
+    const saved_arrow = p.allow_arrow;
+    p.allow_arrow = false;
+    defer p.allow_arrow = saved_arrow;
+    return parseExpressionPrecMode(p, .call, true);
+}
+
 // =====================================================================
 // Core Pratt loop
 // =====================================================================
 
 fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
+    return parseExpressionPrecMode(p, min_prec, false);
+}
+
+fn parseExpressionPrecMode(p: *Parser, min_prec: Precedence, comptime decorator: bool) Error!NodeIndex {
     // Depth guard. Every expression operand is parsed through here, including
     // the right-recursive edges that never pass through parsePrimaryExpression:
     // assignment RHS, conditional branches, the `**` RHS, concise arrow
@@ -135,7 +148,10 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
     const saved_priv_lhs = p.private_in_lhs_allowed;
     p.private_in_lhs_allowed = (@intFromEnum(min_prec) <= @intFromEnum(Precedence.relational));
     defer p.private_in_lhs_allowed = saved_priv_lhs;
-    var left = try parsePrefixExpression(p, min_prec);
+    var left = if (decorator)
+        try parseDecoratorHead(p)
+    else
+        try parsePrefixExpression(p, min_prec);
     // After consuming the LHS, nested operands (e.g. RHS of `in`) are not
     // valid `#x` positions at this same level — but they go through their
     // own parseExpressionPrec recursion which sets its own flag.
@@ -158,6 +174,12 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
         // .kw_in have relational prec (11), never 18, so those guards are also
         // irrelevant on this path.
         if (prec_entry == @intFromEnum(Precedence.call)) {
+            if (decorator and (tag == .question_dot or tag == .dot) and p.peekAt(1) == .hash and
+                (tag == .question_dot or containsOptionalChain(p, left, true)))
+            {
+                try p.emitError("An optional chain cannot contain private identifiers");
+                return error.ParseError;
+            }
             // Fast paths for the two dominant call-level tokens.  Both always
             // consume at least one token, so the before_call progress check is
             // not needed — saving a save + load + compare per member/call site.
@@ -182,6 +204,13 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
             // Remaining call-level tokens (.l_bracket, .question_dot, .template_*)
             // may legitimately fail to make progress (e.g. .l_bracket after a
             // postfix op on a new line inside a class field triggers ASI).
+            if (decorator) {
+                if (tag == .l_bracket) break;
+                if ((tag == .template_head or tag == .template_no_sub) and containsOptionalChain(p, left, false)) {
+                    try p.emitError("Tagged template cannot follow an optional chain");
+                    return error.ParseError;
+                }
+            }
             const before_call = p.tok_i;
             left = try parseCallLevelInfix(p, left, tag);
             if (p.tok_i == before_call) break; // no progress (ASI in class field)
@@ -221,7 +250,7 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
                     },
                     .bang => if (!p.isOnNewLine() and is_ts) {
                         const post_prec = Precedence.postfix;
-                        if (@intFromEnum(post_prec) < @intFromEnum(min_prec)) break;
+                        if (!decorator and @intFromEnum(post_prec) < @intFromEnum(min_prec)) break;
                         left = try parseTsNonNullExpression(p, left);
                         continue;
                     },
@@ -246,13 +275,16 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
             const is_retry = retry_key != null and p.ts_type_args_retry_key == retry_key;
             const retry_capped = is_retry and p.ts_type_args_retry_capped;
             const cap_hits_before = p.depth_cap_hits;
-            if (!is_retry or retry_capped) if (tryParseTsTypeArguments(p)) |type_args_range| {
+            if (!is_retry or retry_capped) if (tryParseTsTypeArguments(p, decorator)) |type_args_range| {
                 if (retry_capped) {
                     try p.emitDiagnosticAtToken(lt_tok, "maximum nesting depth ({d}) exceeded", .{Parser.max_recursion_depth});
                 }
                 // TS1477: An instantiation expression cannot be followed by a property access.
-                // Only applies to regular member access (.prop), not to optional calls (?.()/?.[]()).
-                if (p.peek() == .dot) {
+                // TypeScript also rejects optional property access in decorators.
+                if (p.peek() == .dot or
+                    (decorator and p.peek() == .question_dot and
+                        (p.peekAt(1) == .identifier or p.peekAt(1).isKeyword() or p.peekAt(1) == .escaped_keyword)))
+                {
                     try p.emitError("An instantiation expression cannot be followed by a property access");
                     return error.ParseError;
                 }
@@ -359,6 +391,20 @@ fn parseExpressionPrec(p: *Parser, min_prec: Precedence) Error!NodeIndex {
 // Prefix dispatch
 // =====================================================================
 
+fn parseDecoratorHead(p: *Parser) Error!NodeIndex {
+    return switch (p.peek()) {
+        .kw_new => parseNewExpression(p, true),
+        .less_than, .less_less => {
+            try p.emitError("Expected decorator expression");
+            return error.ParseError;
+        },
+        // TypeScript leaves strict-mode identifier restrictions here to the checker.
+        .kw_let, .kw_static, .kw_implements, .kw_interface => parseIdentifierRef(p),
+        .kw_yield => if (p.in_generator) parsePrimaryExpression(p) else parseIdentifierRef(p),
+        else => parsePrimaryExpression(p),
+    };
+}
+
 fn parsePrefixExpression(p: *Parser, min_prec: Precedence) Error!NodeIndex {
     const tag = p.peek();
     // Fast path: plain identifier is the most common primary expression.
@@ -414,7 +460,7 @@ fn parsePrefixExpression(p: *Parser, min_prec: Precedence) Error!NodeIndex {
         },
 
         // ── New ──────────────────────────────────────────────
-        .kw_new => try parseNewExpression(p),
+        .kw_new => try parseNewExpression(p, false),
 
         // ── Everything else → primary ────────────────────────
         else => try parsePrimaryExpression(p),
@@ -5471,15 +5517,16 @@ fn parseClassExpression(p: *Parser) Error!NodeIndex {
 // =====================================================================
 
 /// Walk an expression subtree looking for optional chain nodes.
-/// Used by `new`-expression validation. Stops at non-member/call boundaries.
-fn containsOptionalChain(p: *Parser, node: NodeIndex) bool {
+/// Used by `new`-expression and decorator validation.
+fn containsOptionalChain(p: *Parser, node: NodeIndex, comptime through_non_null: bool) bool {
     if (node == .none) return false;
     var cur = node;
     while (true) {
         const t = p.node_tags_ptr[cur.toInt()];
         switch (t) {
             .optional_member_expr, .optional_computed_member_expr, .optional_call_expr => return true,
-            .member_expr, .computed_member_expr, .call_expr => {
+            .member_expr, .computed_member_expr, .call_expr, .ts_non_null_expr => {
+                if (t == .ts_non_null_expr and !through_non_null) return false;
                 cur = p.node_data_ptr[cur.toInt()].lhs;
                 if (cur == .none) return false;
             },
@@ -5494,7 +5541,7 @@ fn containsOptionalChain(p: *Parser, node: NodeIndex) bool {
     }
 }
 
-fn parseNewExpression(p: *Parser) Error!NodeIndex {
+fn parseNewExpression(p: *Parser, comptime decorator: bool) Error!NodeIndex {
     try p.enterRecursion();
     defer p.leaveRecursion();
     const new_tok = p.advance(); // consume `new`
@@ -5540,7 +5587,7 @@ fn parseNewExpression(p: *Parser) Error!NodeIndex {
     // Recursive: `new new Foo()` is valid.
     var callee: NodeIndex = undefined;
     if (p.peek() == .kw_new) {
-        callee = try parseNewExpression(p);
+        callee = try parseNewExpression(p, decorator);
     } else {
         if (p.peek() == .kw_async and (p.peekAt(1) == .l_paren or (p.is_ts and p.peekAt(1) == .less_than))) {
             // `new async()` constructs `async`: the list is `new`'s.
@@ -5591,6 +5638,7 @@ fn parseNewExpression(p: *Parser) Error!NodeIndex {
                 });
             },
             .l_bracket => {
+                if (decorator) break;
                 const bracket = p.advance();
                 const saved_allow_in_new = p.allow_in;
                 p.allow_in = true;
@@ -5630,7 +5678,7 @@ fn parseNewExpression(p: *Parser) Error!NodeIndex {
 
     // Optional chains in new target are SyntaxError: `new foo?.bar()` etc.
     // TypeScript emits TS1209 (non-fatal) for this case.
-    if (callee != .none and containsOptionalChain(p, callee)) {
+    if (callee != .none and containsOptionalChain(p, callee, false)) {
         try p.emitError("Optional chain not allowed as new expression target");
         if (!p.is_ts) return error.ParseError;
     }
@@ -5639,7 +5687,7 @@ fn parseNewExpression(p: *Parser) Error!NodeIndex {
     // argument list so the type params don't become a phantom inner NewExpression.
     if (p.is_ts and p.peek() == .less_than) {
         const lt_tok: u32 = @intCast(p.tok_i);
-        if (tryParseTsTypeArguments(p)) |type_args_range| {
+        if (tryParseTsTypeArguments(p, decorator)) |type_args_range| {
             const range_extra = try p.addExtra(SubRange, type_args_range);
             callee = try p.addNode(.{
                 .tag = .ts_instantiation_expr,
@@ -6553,7 +6601,7 @@ fn parseOptionalChain(p: *Parser, object: NodeIndex) Error!NodeIndex {
     // Wrap the callee in ts_instantiation_expr so consumers can detect type args.
     if (p.is_ts and p.peek() == .less_than) {
         const lt_tok: u32 = @intCast(p.tok_i);
-        if (tryParseTsTypeArguments(p)) |type_args_range| {
+        if (tryParseTsTypeArguments(p, false)) |type_args_range| {
             if (p.peek() == .l_paren) {
                 const range_extra = try p.addExtra(SubRange, type_args_range);
                 const inst = try p.addNode(.{
@@ -7626,10 +7674,10 @@ test "isYieldTerminator" {
 /// Try to parse `<Type, Type>` as type arguments in expression position.
 /// Returns the SubRange of type args on success, null if it's actually a comparison.
 /// Uses token position save/restore for backtracking.
-fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
+fn tryParseTsTypeArguments(p: *Parser, comptime decorator: bool) ?ast.SubRange {
     // Already failed from this `<` (directly, or nested inside an earlier
     // attempt): the parse below would fail again and backtrack to here.
-    if (p.typeArgsKnownToFail(p.tok_i)) return null;
+    if (!decorator and p.typeArgsKnownToFail(p.tok_i)) return null;
     const saved_tok = p.tok_i;
     const typescript = @import("typescript.zig");
     // Inside an attempt from an earlier `<`, a failure here is recorded as
@@ -7653,6 +7701,15 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
 
     // Check what follows — if it's a valid continuation for type arguments, accept
     const next = p.peek();
+    // A line break can separate a bare instantiation from its decorated name.
+    // Same-line '!' and '{' can start an expression, so the TypeScript parser
+    // doesn't take '<...>' as a type argument list before them here.
+    if (decorator and p.isOnNewLine() and next != .less_than and next != .less_less and
+        next != .greater_than and next != .greater_greater and next != .greater_greater_greater and
+        next != .plus and next != .minus)
+    {
+        return range;
+    }
     if (next == .l_paren or next == .r_paren or next == .r_bracket or
         next == .dot or next == .question_dot or next == .comma or next == .semicolon or
         next == .question or next == .colon or next == .arrow or
@@ -7662,15 +7719,15 @@ fn tryParseTsTypeArguments(p: *Parser) ?ast.SubRange {
         next == .ampersand_ampersand or next == .pipe_pipe or
         next == .question_question or next == .template_head or
         next == .template_no_sub or next == .eof or next == .r_brace or
-        next == .bang or next == .l_brace or next == .kw_implements or
+        (!decorator and (next == .bang or next == .l_brace)) or next == .kw_implements or
         next == .kw_extends or next == .kw_as or next == .kw_satisfies or
         next == .kw_instanceof or next == .kw_in)
     {
         return range;
     }
 
-    // Not a valid type argument context — backtrack
-    typescript.noteTypeArgsFailed(p, frame, saved_tok, 0);
+    // A decorator has different continuation rules from a full expression.
+    if (!decorator) typescript.noteTypeArgsFailed(p, frame, saved_tok, 0);
     p.restoreSpeculative(saved);
     return null;
 }

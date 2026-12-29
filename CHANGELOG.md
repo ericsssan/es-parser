@@ -39,6 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **TypeScript class member decorators (#149).** Decorators on class members
+  and legacy class parameters now parse chained calls, optional chaining,
+  non-null assertions, tagged templates, and type arguments.
+
 - **Nested functions in `using` and `await using` initializers (#164).**
   A nested function in a sloppy script can use an escaped `let` binding in
   these initializers, just as it can in a `let` or `const` initializer.
