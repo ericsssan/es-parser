@@ -398,6 +398,10 @@ fn parseDecoratorHead(p: *Parser) Error!NodeIndex {
             try p.emitError("Expected decorator expression");
             return error.ParseError;
         },
+        .kw_await => if (p.class_decorator_await_reserved) {
+            try p.emitError("Expected decorator expression");
+            return error.ParseError;
+        } else parseIdentifierRef(p),
         // TypeScript leaves strict-mode identifier restrictions here to the checker.
         .kw_let, .kw_static, .kw_implements, .kw_interface => parseIdentifierRef(p),
         .kw_yield => if (p.in_generator) parsePrimaryExpression(p) else parseIdentifierRef(p),

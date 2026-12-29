@@ -1232,6 +1232,9 @@ test "ts: legacy class parameter decorator expressions" {
         .{ .source = "class C { [key](@d()() {x}: T, @d<T>\ny: T) {} }", .accepts = true },
         .{ .source = "class C { m(@d<T> x: T) {} }", .accepts = false },
         .{ .source = "class C { set x(@d + e v: T) {} }", .accepts = false },
+        .{ .source = "function outer() { class C { m(@await x: T) {} } }", .accepts = true },
+        .{ .source = "class C { [key](@await x: T) {} }", .accepts = true },
+        .{ .source = "async function outer() { class C { m(@await x: T) {} } }", .accepts = false },
     };
     for (cases) |case| {
         const source = case.source;

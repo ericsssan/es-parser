@@ -627,6 +627,8 @@ pub const Parser = struct {
     in_ts_ambient: bool = false,
     /// True when parsing inside an abstract class body.
     in_abstract_class: bool = false,
+    /// Await context of the class's decorators, before entering method parameters.
+    class_decorator_await_reserved: bool = false,
     /// True when using legacy TypeScript experimental decorators (TS1.x decorator semantics).
     /// Affects which class member decorator placements are allowed.
     experimental_decorators: bool = false,
@@ -5362,6 +5364,9 @@ pub const Parser = struct {
         const prev_in_class = self.in_class;
         const prev_strict = self.in_strict;
         const prev_in_static_block_cb = self.in_static_block;
+        const prev_decorator_await_reserved = self.class_decorator_await_reserved;
+        self.class_decorator_await_reserved = self.tsAwaitContext();
+        defer self.class_decorator_await_reserved = prev_decorator_await_reserved;
         self.in_class = true;
         self.in_strict = true; // class bodies are always strict
         self.in_static_block = false; // nested class resets static-block context
