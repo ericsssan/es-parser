@@ -5674,6 +5674,22 @@ pub const Parser = struct {
         return m;
     }
 
+    /// Open the method scope before parsing constraints and defaults. The
+    /// caller has already parsed the member name in the class scope.
+    fn parseClassMethodTypeParameters(self: *Parser, method_scope: *?u32) Error!ast.SubRange {
+        const scope_ev = try self.emitScopeOpen(.function, .none);
+        errdefer self.resetEventsTo(scope_ev);
+        const params = try self.parseFunctionTypeParameters();
+        if (self.peek() == .l_paren) {
+            method_scope.* = scope_ev;
+        } else {
+            // Recovery may still parse this member as a field.
+            self.cancelTypeParamDeclares(scope_ev, params);
+            self.elideScope(scope_ev);
+        }
+        return params;
+    }
+
     /// Parse a single class member.
     pub fn parseClassMember(self: *Parser) Error!NodeIndex {
         // Decorator expressions are parsed but aren't attached to the member.
@@ -5906,8 +5922,13 @@ pub const Parser = struct {
                 try self.emitDiagnostic(self.currentSpan(), "An accessor cannot be optional", .{});
             }
             var computed_class_type_params = ast.SubRange{ .start = 0, .end = 0 };
+            var type_param_scope: ?u32 = null;
+            errdefer if (type_param_scope) |scope_ev| self.resetEventsTo(scope_ev);
             if (self.is_ts and self.peek() == .less_than) {
-                computed_class_type_params = try typescript.parseTypeParameterList(self);
+                computed_class_type_params = if (is_getter or is_setter)
+                    try typescript.parseTypeParameterList(self)
+                else
+                    try self.parseClassMethodTypeParameters(&type_param_scope);
             }
 
             if ((is_getter or is_setter or is_generator_method or (is_async_method and !self.is_ts)) and self.peek() != .l_paren) {
@@ -5939,7 +5960,7 @@ pub const Parser = struct {
                 defer self.in_method = prev_in_method;
                 defer self.in_generator = prev_in_generator;
                 defer self.in_async = prev_in_async;
-                const method_scope_ev = try self.emitScopeOpen(.function, .none);
+                const method_scope_ev = type_param_scope orelse try self.emitScopeOpen(.function, .none);
                 const params = try self.parseFormalParameters();
 
                 // TS return type annotation
@@ -6076,8 +6097,10 @@ pub const Parser = struct {
             try self.emitDiagnostic(self.currentSpan(), "An accessor cannot be optional", .{});
         }
 
-        // TS generic method: skip type parameters before `(`
+        // TS generic method: parse type parameters before `(`.
         var named_class_type_params = ast.SubRange{ .start = 0, .end = 0 };
+        var type_param_scope: ?u32 = null;
+        errdefer if (type_param_scope) |scope_ev| self.resetEventsTo(scope_ev);
         if (self.is_ts and self.peek() == .less_than) {
             // TS1092: Type parameters cannot appear on a constructor declaration.
             const key_tag_tp = self.node_tags_ptr[key.toInt()];
@@ -6085,7 +6108,10 @@ pub const Parser = struct {
             const is_ctor_tp = !is_static and !is_getter and !is_setter and
                 ((key_tag_tp == .identifier and self.tokenNameIs(key_tok_tp, "constructor")) or
                  (key_tag_tp == .string_literal and self.tokenNameIs(key_tok_tp, "constructor")));
-            named_class_type_params = try typescript.parseTypeParameterList(self);
+            named_class_type_params = if (is_ctor_tp or is_getter or is_setter)
+                try typescript.parseTypeParameterList(self)
+            else
+                try self.parseClassMethodTypeParameters(&type_param_scope);
             if (is_ctor_tp) {
                 try self.emitDiagnostic(self.currentSpan(), "Type parameters cannot appear on a constructor declaration", .{});
             }
@@ -6171,7 +6197,7 @@ pub const Parser = struct {
                     self.in_constructor = prev_in_constructor_early;
                 }
                 // Open method's function scope before params so declares land in it.
-                method_scope_ev = try self.emitScopeOpen(.function, .none);
+                method_scope_ev = type_param_scope orelse try self.emitScopeOpen(.function, .none);
                 break :params_blk try self.parseFormalParameters();
             };
 

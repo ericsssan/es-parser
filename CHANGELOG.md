@@ -39,6 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **TypeScript class method type parameters (#154, #168).** Methods in class
+  declarations and class expressions now declare their type parameters in
+  their own scope, where they can shadow same-named outer types.
+
 - **TypeScript class member decorators (#149).** Decorators on class members
   and legacy class parameters now parse chained calls, optional chaining,
   non-null assertions, tagged templates, and type arguments. A member
