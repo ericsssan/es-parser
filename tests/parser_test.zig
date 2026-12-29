@@ -170,6 +170,62 @@ test "object methods leave the constructor's super() intact (#138)" {
     }
 }
 
+test "nested functions do not inherit super() from a constructor (#138)" {
+    for ([_][]const u8{
+        "class B extends A { constructor() { ({ get x() { super(); } }); } }",
+        "class B extends A { constructor() { ({ set x(v) { super(); } }); } }",
+        "class B extends A { constructor() { ({ get [0]() { super(); } }); } }",
+        "class B extends A { constructor() { ({ set [0](v) { super(); } }); } }",
+        "class B extends A { constructor() { ({ set x(v = super()) {} }); } }",
+        "class B extends A { constructor() { ({ async m() { super(); } }); } }",
+        "class B extends A { constructor() { ({ async [0]() { super(); } }); } }",
+        "class B extends A { constructor() { ({ async m(a = super()) {} }); } }",
+        "class B extends A { constructor() { ({ *m() { super(); } }); } }",
+        "class B extends A { constructor() { ({ *[0]() { super(); } }); } }",
+        "class B extends A { constructor() { ({ *m(a = super()) {} }); } }",
+        "class B extends A { constructor() { ({ async *m() { super(); } }); } }",
+        "class B extends A { constructor() { function f() { super(); } } }",
+        "class B extends A { constructor() { function f(a = super()) {} } }",
+        "class B extends A { constructor() { async function f() { super(); } } }",
+        "class B extends A { constructor() { function* f() { super(); } } }",
+        "class B extends A { constructor() { async function* f() { super(); } } }",
+        "class B extends A { constructor() { (function () { super(); }); } }",
+        "class B extends A { constructor() { (function (a = super()) {}); } }",
+        "class B extends A { constructor() { (function* () { super(); }); } }",
+        "class B extends A { constructor() { (async function () { super(); }); } }",
+        "class B extends A { constructor() { (async function (a = super()) {}); } }",
+        "class B extends A { constructor() { (async function* () { super(); }); } }",
+        "class B extends A { constructor() { (function () { () => super(); }); } }",
+    }) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Nested function fixture: {s}\n", .{source});
+        try testing.expectEqual(@as(usize, 1), tree.errors.len);
+        try testing.expectEqualStrings("'super()' is only valid in class constructors", tree.errors[0].message);
+    }
+}
+
+test "arrows, computed keys and later code keep the constructor's super() (#138)" {
+    for ([_][]const u8{
+        "class B extends A { constructor() { (() => super())(); } }",
+        "class B extends A { constructor() { (async () => super()); } }",
+        "class B extends A { constructor() { (async (a = super()) => a); } }",
+        "class B extends A { constructor() { ({ get x() { return super.x; }, set y(v) { super.x = v; } }); super(); } }",
+        "class B extends A { constructor() { ({ async m() { super.x; }, *g() { super.x; }, async *h() { super.x; } }); super(); } }",
+        "class B extends A { constructor() { function f() {} async function g() {} (function () {}); (async function () {}); super(); } }",
+        "class B extends A { constructor() { ({ get x() { return 1; }, set x(v) {}, async m() {}, *g() {} }); super(); } }",
+        "class B extends A { constructor() { ({ get [super()]() { return 1; } }); } }",
+        "class B extends A { constructor() { ({ set [super()](v) {} }); } }",
+        "class B extends A { constructor() { ({ async [super()]() {} }); } }",
+        "class B extends A { constructor() { ({ *[super()]() {} }); } }",
+    }) |source| {
+        var tree = try parseSource(source);
+        defer tree.deinit(testing.allocator);
+        errdefer std.debug.print("Constructor fixture: {s}\n", .{source});
+        try expectNoErrors(&tree);
+    }
+}
+
 // ── Variable Declarations ───────────────────────────────
 
 test "var declaration" {

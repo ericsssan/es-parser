@@ -45,6 +45,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   object methods (with plain or computed keys) no longer inherit `super()`
   from an enclosing constructor.
 
+- **`super()` in nested functions (#138).** Function declarations and
+  expressions, object getters and setters, and async and generator object
+  methods no longer inherit `super()` from an enclosing constructor, in their
+  parameters or bodies. Arrow functions still do. TypeScript behavior is
+  unchanged.
+
 - **Unicode Sets regular expression class strings (#93).** The parser now
   rejects unescaped class syntax characters inside `\q{...}` disjunctions
   with the `v` flag.
