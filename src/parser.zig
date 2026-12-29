@@ -693,7 +693,8 @@ pub const Parser = struct {
     pub const ParseOptions = struct {
         language: Language = .js,
         is_module: bool = false,
-        /// Allow top-level return in script mode, as in Node.js CommonJS.
+        /// Allow top-level return and new.target in script mode, as in Node.js
+        /// CommonJS.
         /// Ignored when `is_module` is true.
         global_return: bool = false,
         /// When non-null, overrides the strict mode that is otherwise implied by
@@ -861,7 +862,7 @@ pub const Parser = struct {
             .in_generator = false,
             .in_class = false,
             .in_static_block = false,
-            .new_target_allowed = false,
+            .new_target_allowed = global_return and !is_module_file,
             .in_loop = false,
             .in_switch = false,
             .allow_in = true,

@@ -39,6 +39,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **CommonJS `new.target` and object methods in static blocks (#138).**
+  Scripts parsed with `global_return` now accept top-level `new.target`, and
+  object methods inside a class static block can use `arguments`. Plain
+  object methods (with plain or computed keys) no longer inherit `super()`
+  from an enclosing constructor.
+
 - **Unicode Sets regular expression class strings (#93).** The parser now
   rejects unescaped class syntax characters inside `\q{...}` disjunctions
   with the `v` flag.
