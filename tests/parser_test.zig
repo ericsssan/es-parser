@@ -1602,6 +1602,115 @@ test "v-flag class strings accept escapes and alternation (#93)" {
     }
 }
 
+fn expectRegexParse(source: []const u8, message: ?[]const u8) !void {
+    var tree = try parseSource(source);
+    defer tree.deinit(testing.allocator);
+    errdefer std.debug.print("Unexpected parse result for {s}\n", .{source});
+    try testing.expect(hasRegexLiteral(&tree));
+    if (message) |expected| {
+        try testing.expect(tree.errors.len > 0);
+        try testing.expectEqualStrings(expected, tree.errors[0].message);
+    } else {
+        try expectNoErrors(&tree);
+    }
+}
+
+test "u-flag group count treats [ inside a class as a literal (#142)" {
+    for ([_][]const u8{
+        "/[[](a)\\1/u",
+        "/[[[](a)[[](b)\\2/u",
+        "/[[(](a)\\1/u",
+        "/[[](a)\\1/",
+    }) |source| try expectRegexParse(source, null);
+    const message = "Back-reference to non-existent group in regular expression with u/v flag";
+    for ([_][]const u8{ "/[[](a)\\2/u", "/[(](a)\\2/u", "/[[(](a)\\2/u" }) |source|
+        try expectRegexParse(source, message);
+}
+
+test "u-flag escapes follow the UnicodeMode grammar (#142)" {
+    for ([_][]const u8{
+        "/[\\-]/u",
+        "/[\\-a]/u",
+        "/[\\b]/u",
+        "/\\b\\B/u",
+        "/(?<a>b)\\k<a>/u",
+        "/\\^\\$\\\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\//u",
+        "/[\\^\\$\\\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\/]/u",
+        "/[\\f\\n\\r\\t\\v\\cA\\0\\x41\\u0041\\u{41}\\d\\D\\s\\S\\w\\W\\p{L}\\P{L}]/u",
+        "/[\\q{ab}]/v",
+        "/[\\&]/v",
+        // Without the u flag these are Annex B identity escapes.
+        "/\\-/",
+        "/[\\&]/",
+        "/[\\q{ab}]/",
+    }) |source| try expectRegexParse(source, null);
+    const outside = "Invalid identity escape in regular expression with u/v flag";
+    for ([_][]const u8{
+        "/\\-/u", "/a\\-b/u", "/[a]\\-/u", "/\\&/u", "/\\é/u", "/\\q{ab}/u",
+    }) |source| try expectRegexParse(source, outside);
+    const inside = "Invalid escape in character class in regular expression with u flag";
+    for ([_][]const u8{
+        "/[\\&]/u",  "/[\\z]/u", "/[\\_]/u", "/[\\é]/u",
+        "/[\\B]/u",  "/[\\k]/u", "/[\\q]/u", "/[\\q{ab}]/u",
+        "/[[\\&]/u",
+    }) |source| try expectRegexParse(source, inside);
+}
+
+test "u-flag class ranges compare code points (#142)" {
+    for ([_][]const u8{
+        "/[a-b]/u",
+        "/[a-a]/u",
+        "/[e-é]/u",
+        "/[+--]/u",
+        "/[--\\/]/u",
+        "/[a-c-b]/u", // the second hyphen is a literal
+        "/[b-]/u",
+        "/[\\b-\\t]/u",
+        "/[\\t-\\n]/u",
+        "/[\\v-\\f]/u",
+        "/[\\f-\\r]/u",
+        "/[\\0-\\x01]/u",
+        "/[\\cj-\\cJ]/u",
+        "/[\\u{000061}-\\x61]/u",
+        "/[\\u{1F600}-\\u{1F601}]/u",
+        "/[\\uD83D\\uDE00-\\uD83D\\uDE01]/u",
+        "/[😀-😁]/u",
+        "/[\\u{1F600}-😀]/u",
+        "/[😀-\\uD83D\\uDE00]/u",
+        "/[\\uFFFF-😀]/u",
+        "/[\\uD83D-\\uDE00]/u",
+        "/[\\d-]/u",
+    }) |source| try expectRegexParse(source, null);
+    const order = "Character class range out of order in regular expression with u flag";
+    for ([_][]const u8{
+        "/[b-a]/u",
+        "/[^b-a]/u",
+        "/[a-cb-a]/u",
+        "/[é-e]/u",
+        "/[--+]/u",
+        "/[\\/-\\-]/u",
+        "/[\\t-\\b]/u",
+        "/[\\n-\\t]/u",
+        "/[\\f-\\v]/u",
+        "/[\\r-\\f]/u",
+        "/[\\x01-\\0]/u",
+        "/[\\cJ-\\cI]/u",
+        "/[\\u{1F601}-\\u{1F600}]/u",
+        "/[\\uD83D\\uDE01-\\uD83D\\uDE00]/u",
+        "/[😁-😀]/u",
+        "/[😀-\\uFFFF]/u",
+        "/[\\uDE00-\\uD83D]/u",
+    }) |source| try expectRegexParse(source, order);
+    const set = "Invalid character class range in regular expression with u/v flag";
+    for ([_][]const u8{ "/[\\d-a]/u", "/[a-\\d]/u", "/[\\d-\\w]/u", "/[\\p{L}-a]/u" }) |source|
+        try expectRegexParse(source, set);
+}
+
+test "u-flag class ranges tolerate malformed UTF-8 (#142)" {
+    for ([_][]const u8{ "/[\xF0]/u", "/[a-\xF0]/u", "/[\xE2\x82]/u", "/[\xFF]/u" }) |source|
+        try expectRegexParse(source, null);
+}
+
 // ── Issue #8: TS error-recovery for invalid assignment/property forms ────────
 
 test "#8a compound assign to paren object literal" {

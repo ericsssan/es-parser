@@ -1561,7 +1561,8 @@ fn validateRegexNamedGroups(p: *Parser, body: []const u8, is_unicode: bool) Erro
 }
 
 /// With the u flag, class ranges X-Y cannot have class-escape (\\d, \\D, \\s, \\S,
-/// \\w, \\W) or property-escape (\\p{...}) on either side.
+/// \\w, \\W) or property-escape (\\p{...}) on either side, and X must not be a
+/// greater code point than Y. Escapes must already be validated.
 fn validateRegexClassRangesUnicode(p: *Parser, body: []const u8) Error!void {
     var i: usize = 0;
     while (i < body.len) {
@@ -1570,14 +1571,18 @@ fn validateRegexClassRangesUnicode(p: *Parser, body: []const u8) Error!void {
         i += 1;
         if (i < body.len and body[i] == '^') i += 1;
         while (i < body.len and body[i] != ']') {
-            const left_is_set = consumeUnicodeClassAtom(body, &i);
+            const left = consumeUnicodeClassAtom(body, &i);
             // A hyphen starts a range only between atoms. After consuming
             // the range, its endpoint cannot start another range.
             if (i + 1 >= body.len or body[i] != '-' or body[i + 1] == ']') continue;
             i += 1;
-            const right_is_set = consumeUnicodeClassAtom(body, &i);
-            if (left_is_set or right_is_set) {
+            const right = consumeUnicodeClassAtom(body, &i);
+            if (left == null or right == null) {
                 try p.emitError("Invalid character class range in regular expression with u/v flag");
+                return error.ParseError;
+            }
+            if (left.? > right.?) {
+                try p.emitError("Character class range out of order in regular expression with u flag");
                 return error.ParseError;
             }
         }
@@ -1585,31 +1590,67 @@ fn validateRegexClassRangesUnicode(p: *Parser, body: []const u8) Error!void {
     }
 }
 
-/// Consume one class atom and report whether it represents a set of characters.
-fn consumeUnicodeClassAtom(body: []const u8, i: *usize) bool {
-    if (body[i.*] != '\\' or i.* + 1 >= body.len) {
-        i.* += @max(@as(usize, 1), std.unicode.utf8ByteSequenceLength(body[i.*]) catch 1);
-        return false;
+/// Consume one class atom and return its code point, or null when it is a
+/// class escape, which represents a set of characters.
+fn consumeUnicodeClassAtom(body: []const u8, i: *usize) ?u21 {
+    const start = i.*;
+    if (body[start] != '\\' or start + 1 >= body.len) {
+        // Malformed UTF-8 counts as one replacement character per byte.
+        i.* = start + 1;
+        const len = std.unicode.utf8ByteSequenceLength(body[start]) catch return std.unicode.replacement_character;
+        if (start + len > body.len) return std.unicode.replacement_character;
+        const cp = std.unicode.utf8Decode(body[start..][0..len]) catch return std.unicode.replacement_character;
+        i.* = start + len;
+        return cp;
     }
-    const escape = body[i.* + 1];
+    const escape = body[start + 1];
     if (escape == 'u') {
-        i.* = skipUnicodeEscape(body, i.*);
-        return false;
+        i.* = skipUnicodeEscape(body, start);
+        return unicodeEscapeValue(body[start..i.*]);
     }
-    i.* += 2;
+    i.* = start + 2;
     switch (escape) {
+        'd', 'D', 's', 'S', 'w', 'W' => return null,
         'p', 'P' => {
             if (i.* < body.len and body[i.*] == '{') {
                 i.* += 1;
                 while (i.* < body.len and body[i.*] != '}') : (i.* += 1) {}
                 if (i.* < body.len) i.* += 1;
             }
+            return null;
         },
-        'x' => i.* = @min(i.* + 2, body.len),
-        'c' => i.* = @min(i.* + 1, body.len),
-        else => {},
+        'x' => {
+            i.* = @min(start + 4, body.len);
+            return parseHexEscape(body[start + 2 .. i.*]);
+        },
+        'c' => {
+            i.* = @min(start + 3, body.len);
+            return body[i.* - 1] % 32;
+        },
+        '0' => return 0,
+        'b' => return 0x08,
+        't' => return 0x09,
+        'n' => return 0x0A,
+        'v' => return 0x0B,
+        'f' => return 0x0C,
+        'r' => return 0x0D,
+        else => return escape,
     }
-    return isRegexClassEscape(escape);
+}
+
+/// Code point of a complete `\u` escape, as delimited by `skipUnicodeEscape`.
+fn unicodeEscapeValue(escape: []const u8) u21 {
+    if (escape.len > 3 and escape[2] == '{') return parseHexEscape(escape[3 .. escape.len - 1]);
+    if (escape.len == 12) {
+        const high = parseHexEscape(escape[2..6]);
+        const low = parseHexEscape(escape[8..12]);
+        return 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+    }
+    return parseHexEscape(escape[2..]);
+}
+
+fn parseHexEscape(digits: []const u8) u21 {
+    return std.fmt.parseInt(u21, digits, 16) catch std.unicode.replacement_character;
 }
 
 /// Return the index after the `\u` escape whose backslash is at `start`. With
@@ -1884,7 +1925,11 @@ fn validateRegexBodyUnicode(p: *Parser, body: []const u8, v_mode: bool) Error!vo
         while (j < body.len) : (j += 1) {
             const ch = body[j];
             if (ch == '\\' and j + 1 < body.len) { j += 1; continue; }
-            if (ch == '[') { class_d2 += 1; continue; }
+            if (ch == '[') {
+                // Only the v flag nests classes; with u, `[` in a class is a literal.
+                if (v_mode or class_d2 == 0) class_d2 += 1;
+                continue;
+            }
             if (ch == ']') { if (class_d2 > 0) class_d2 -= 1; continue; }
             if (class_d2 > 0) continue;
             if (ch != '(') continue;
@@ -1952,6 +1997,13 @@ fn validateRegexBodyUnicode(p: *Parser, body: []const u8, v_mode: bool) Error!vo
             return error.ParseError;
         }
         const esc = body[i];
+        if (!v_mode and !isUnicodeEscapeStart(esc, class_depth > 0)) {
+            try p.emitError(if (class_depth > 0)
+                "Invalid escape in character class in regular expression with u flag"
+            else
+                "Invalid identity escape in regular expression with u/v flag");
+            return error.ParseError;
+        }
         switch (esc) {
             'f', 'n', 'r', 't', 'v' => i += 1,
             '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/', '-' => i += 1,
@@ -2091,7 +2143,8 @@ fn validateRegexBodyUnicode(p: *Parser, body: []const u8, v_mode: bool) Error!vo
                 return error.ParseError;
             },
             else => {
-                // IdentityEscape in u-mode requires SyntaxCharacter or `/` or `-` (in class).
+                // Only v mode gets here: `isUnicodeEscapeStart` has rejected
+                // these with the u flag.
                 // ASCII letters/digits/_ are invalid identity escapes outside class.
                 if (class_depth == 0 and ((esc >= 'a' and esc <= 'z') or (esc >= 'A' and esc <= 'Z') or esc == '_')) {
                     try p.emitError("Invalid identity escape in regular expression with u/v flag");
@@ -2101,6 +2154,22 @@ fn validateRegexBodyUnicode(p: *Parser, body: []const u8, v_mode: bool) Error!vo
             },
         }
     }
+}
+
+/// Whether `\` followed by `esc` can start an AtomEscape[+UnicodeMode], or a
+/// ClassEscape[+UnicodeMode] when `in_class`. The caller checks what follows
+/// `esc`, including which decimal escapes are valid.
+fn isUnicodeEscapeStart(esc: u8, in_class: bool) bool {
+    return switch (esc) {
+        // SyntaxCharacter and '/', the only identity escapes.
+        '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/' => true,
+        'f', 'n', 'r', 't', 'v', 'c', 'x', 'u', '0'...'9' => true,
+        'd', 'D', 's', 'S', 'w', 'W', 'p', 'P' => true,
+        'b' => true, // word boundary, or backspace in a class
+        'B', 'k' => !in_class,
+        '-' => in_class,
+        else => false,
+    };
 }
 
 /// Run every regex *body-grammar* validator over `body`. These check the inner
