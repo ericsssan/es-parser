@@ -56,6 +56,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   parameters or bodies. Arrow functions still do. TypeScript behavior is
   unchanged.
 
+- **Regular expression escapes and class ranges with the `u` flag (#142).**
+  With the `u` flag, the parser now rejects escapes the grammar does not
+  allow, such as `/\-/u` outside a class, `/[\&]/u` and `/[\q{ab}]/u`, and
+  class ranges whose code points are out of order, such as `/[b-a]/u`. A
+  literal `[` inside a class no longer hides the groups after it, so
+  `/[[](a)\1/u` is accepted.
+
 - **Unicode Sets regular expression class strings (#93).** The parser now
   rejects unescaped class syntax characters inside `\q{...}` disjunctions
   with the `v` flag.
