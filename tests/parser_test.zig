@@ -3712,16 +3712,58 @@ test "issue #143 await divides in a plain function or method inside an async one
         ,
         .js, false, 8, 1,
     );
-    // Past the limit on lexing again, the source is rejected.
-    const long = "function f() {\n" ++ "x = await / 2 + '/';\n" ++ "x = await / 2 + '/';\n";
+}
+
+fn expectRejected(source: []const u8, lang: es_parser.token.Language) !void {
+    errdefer std.debug.print("{s}\n", .{source[0..@min(source.len, 200)]});
+    var lexer = try Lexer.tokenizeWithLanguage(testing.allocator, source, lang);
+    defer lexer.deinit(testing.allocator);
+    var tree = Parser.parseWithOptions(testing.allocator, source, lexer.tokens.slice(), .{ .language = lang }) catch |err|
+        return testing.expectEqual(error.ParseError, err);
+    defer tree.deinit(testing.allocator);
+    try testing.expect(tree.errors.len > 0);
+}
+
+test "issue #143 a misread regex that changes the context after it" {
+    const source = "async function a() { x = function () { await/2 } / 1; await /x/ }";
+    for ([_]es_parser.token.Language{ .js, .ts }) |lang| {
+        try expectAwaitDivisions(source, lang, false, 2, 1);
+        try expectRejected(source ++ " ]]] ;", lang);
+    }
+    try expectAwaitDivisions("f = () => await / 1, g = async y => y / await /x/", .js, false, 2, 1);
+}
+
+test "issue #143 many divisions after await" {
+    for ([_][]const u8{ "x = await / 2;\n", "x = await /a/g;\n", "x = await / 2 + '/';\n", "x = await / 2 // c\n" }) |line| {
+        const source = try std.mem.concat(testing.allocator, u8, &(.{"function f() {\n"} ++ @as([200][]const u8, @splat(line)) ++ .{"}"}));
+        defer testing.allocator.free(source);
+        const per_line: usize = if (std.mem.indexOf(u8, line, "/a/") != null) 2 else 1;
+        try expectAwaitDivisions(source, .js, false, 200 * per_line, 0);
+    }
+    try expectAwaitDivisions(
+        "function f() { return [" ++ "await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g, await /a/g] }",
+        .ts, false, 34, 0,
+    );
+}
+
+// The number of passes allowed shrinks as the source grows.
+test "issue #143 a large source with too many hidden divisions is rejected" {
+    const comment = try std.mem.concat(testing.allocator, u8, &.{ "/*", &@as([4096]u8, @splat(' ')), "*/" });
+    defer testing.allocator.free(comment);
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(testing.allocator);
-    try source.appendSlice(testing.allocator, long);
+    for (0..600) |_| try source.appendSlice(testing.allocator, comment);
+    try source.appendSlice(testing.allocator, "function f() {\n");
     for (0..40) |_| try source.appendSlice(testing.allocator, "x = await / 2 + '/';\n");
     try source.appendSlice(testing.allocator, "}");
-    var lexer = try Lexer.tokenize(testing.allocator, source.items);
-    defer lexer.deinit(testing.allocator);
-    try testing.expectError(error.ParseError, Parser.parse(testing.allocator, source.items, lexer.tokens.slice()));
+    try expectRejected(source.items, .js);
+}
+
+// As in JavaScript, this is `await / x / .test(s)`.
+test "issue #143 a regex method call after await in a non-async function" {
+    for ([_]es_parser.token.Language{ .js, .ts }) |lang| {
+        try expectRejected("function f(s) { return await /x/.test(s) }", lang);
+    }
 }
 
 test "issue #143 await still takes a regular expression in async functions and modules" {

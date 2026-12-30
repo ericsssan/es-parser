@@ -21,6 +21,7 @@ const Diagnostic = @import("diagnostic.zig").Diagnostic;
 
 const TokenList = Ast.TokenList;
 const scalar_lexer = @import("scalar_lexer.zig");
+const LexHelpers = @import("lexer_helpers.zig");
 
 const scope_events_mod = @import("scope_events.zig");
 const ScopeEventStream = scope_events_mod.EventStream;
@@ -677,6 +678,8 @@ pub const Parser = struct {
     /// Offsets of the slashes to lex as division on the next pass, owned by
     /// `parseInternal`. See `requireDivisionAfterAwait`.
     divisions: *std.ArrayList(u32),
+    /// How many of `divisions`, sorted, this pass's tokens were lexed with.
+    lexed_divisions: usize,
 
     // ────────────────────────────────────────────────────────────
     // Public API
@@ -827,8 +830,12 @@ pub const Parser = struct {
     /// The lexer has no function context, so it always starts a regular
     /// expression after `await`. Where a pass finds `await` used as a name, the
     /// source is lexed again with those slashes as division and parsed afresh.
-    /// A misread regex can hide the next one, so this can take several passes;
-    /// past `max_relexes` the source is rejected, which bounds the work.
+    ///
+    /// A pass goes on past a misread regex that `isContainedRegex` accepts, so
+    /// that one pass finds most of them. Past any other one the rest of the
+    /// pass may see the wrong context, and what it finds there is dropped. The
+    /// number of passes is limited in proportion to 1 / source length, which
+    /// bounds the total work.
     fn parseInternal(
         allocator: std.mem.Allocator,
         source: []const u8,
@@ -849,8 +856,8 @@ pub const Parser = struct {
         var relexed: TokenList = .empty;
         defer relexed.deinit(allocator);
         var pass_tokens = tokens;
-        const max_relexes = 16;
-        var relexes: u8 = 0;
+        const max_relexes = @max(32, (64 << 20) / @max(source.len, 1));
+        var relexes: usize = 0;
         while (true) : (relexes += 1) {
             const known = divisions.items.len;
             var result = parsePass(allocator, source, pass_tokens, language, is_module_file, global_return, is_strict_mode, events_out, emit_events, annex_b, experimental_decorators, jsx_pragma, jsx_fragment_name, &divisions);
@@ -872,6 +879,12 @@ pub const Parser = struct {
             } else |err| if (err == error.OutOfMemory) return err;
             if (relexes == max_relexes) return error.ParseError;
 
+            std.mem.sort(u32, divisions.items[known..], {}, std.sort.asc(u32));
+            for (divisions.items[known..], known..) |offset, i| {
+                if (isContainedRegex(source, offset)) continue;
+                divisions.shrinkRetainingCapacity(i + 1);
+                break;
+            }
             std.mem.sort(u32, divisions.items, {}, std.sort.asc(u32));
             const next = try scalar_lexer.tokenizeScalarWithOptions(allocator, source, language, .{
                 .is_module = is_module_file,
@@ -882,6 +895,37 @@ pub const Parser = struct {
             relexed = next;
             pass_tokens = relexed.slice();
         }
+    }
+
+    /// Whether reading the regex at `slash` as an opaque operand leaves the
+    /// parse after it in the same context as reading the division would: its
+    /// text closes every bracket and quote it opens, and holds no arrow and
+    /// does not run into a comment.
+    fn isContainedRegex(source: []const u8, slash: u32) bool {
+        const end = LexHelpers.regexEnd(source, slash);
+        if (end < source.len and (source[end] == '/' or source[end] == '*')) return false;
+        var body = source[slash + 1 .. end];
+        if (std.mem.lastIndexOfScalar(u8, body, '/')) |close| {
+            const flags = body[close + 1 ..];
+            if (std.mem.eql(u8, flags, "async") or std.mem.eql(u8, flags, "function")) return false;
+            body = body[0..close];
+        }
+        if (std.mem.indexOf(u8, body, "=>") != null) return false;
+        var depth: usize = 0;
+        var i: usize = 0;
+        while (i < body.len) : (i += 1) {
+            switch (body[i]) {
+                '(', '[', '{' => depth += 1,
+                ')', ']', '}' => {
+                    if (depth == 0) return false;
+                    depth -= 1;
+                },
+                '\'', '"', '`' => |quote| i = std.mem.indexOfScalarPos(u8, body, i + 1, quote) orelse return false,
+                '/', '\\' => return false,
+                else => {},
+            }
+        }
+        return depth == 0;
     }
 
     fn parsePass(
@@ -902,6 +946,7 @@ pub const Parser = struct {
     ) !Ast {
         var p = Parser{
             .divisions = divisions,
+            .lexed_divisions = divisions.items.len,
             .stack_base = @frameAddress(),
             .source = source,
             .tokens = tokens,
@@ -8906,10 +8951,12 @@ pub const Parser = struct {
     }
 
     /// Called with `await` current and about to be read as a name: a regular
-    /// expression lexed right after it is really a division.
-    pub fn requireDivisionAfterAwait(self: *Parser) !void {
-        if (self.peekAt(1) != .regex_literal) return;
+    /// expression lexed right after it is really a division. Returns whether
+    /// there is one, for the caller to skip: this pass's tree is discarded.
+    pub fn requireDivisionAfterAwait(self: *Parser) !bool {
+        if (self.peekAt(1) != .regex_literal) return false;
         try self.divisions.append(self.gpa, self.tokenStart(self.tokIdx() + 1));
+        return true;
     }
 
     /// Directly in a class static block, outside any function nested in it.

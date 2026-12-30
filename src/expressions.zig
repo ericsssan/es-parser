@@ -657,8 +657,10 @@ fn parseAwaitExpression(p: *Parser) Error!NodeIndex {
                     try p.emitError("'await' is not allowed as an identifier in static initialization block");
                     return error.ParseError;
                 }
-                try p.requireDivisionAfterAwait();
-                return parseIdentifierRef(p);
+                const misread = try p.requireDivisionAfterAwait();
+                const name = try parseIdentifierRef(p);
+                if (misread) _ = p.advance();
+                return name;
             }
         }
     } else if (!p.in_async) {
@@ -674,8 +676,10 @@ fn parseAwaitExpression(p: *Parser) Error!NodeIndex {
             return error.ParseError;
         }
         // `await` used outside async context — treat as identifier reference.
-        try p.requireDivisionAfterAwait();
-        return parseIdentifierRef(p);
+        const misread = try p.requireDivisionAfterAwait();
+        const name = try parseIdentifierRef(p);
+        if (misread) _ = p.advance();
+        return name;
     }
     // await expressions are forbidden inside async parameter lists.
     // TypeScript emits TS2524 (semantic) — skip parse-time fatal error in TS mode.
@@ -2614,8 +2618,10 @@ pub fn parsePrimaryExpression(p: *Parser) Error!NodeIndex {
             !p.tsAwaitContext()
         else
             !p.is_module and !p.in_async and !(p.in_static_block and !p.in_function)) blk: {
-            try p.requireDivisionAfterAwait();
-            break :blk try parseIdentifierOrArrow(p);
+            const misread = try p.requireDivisionAfterAwait();
+            const name = try parseIdentifierOrArrow(p);
+            if (misread) _ = p.advance();
+            break :blk name;
         } else {
             try p.emitError("Expected expression");
             return p.makeErrorNode();
@@ -2884,14 +2890,22 @@ pub fn parsePrimaryExpression(p: *Parser) Error!NodeIndex {
 // regex literal.  Advance past all pre-tokenized tokens that fall within
 // the regex span.
 
+fn orderOffset(a: u32, b: u32) std.math.Order {
+    return std.math.order(a, b);
+}
+
 fn rescanSlashAsRegex(p: *Parser) Error!NodeIndex {
     const slash_tok: u32 = p.tokIdx();
     const start = p.tokenStart(slash_tok);
     const source = p.source;
 
-    // A slash forced to division must not turn into a regex again: the tokens
+    // A slash lexed as division must not turn into a regex again: the tokens
     // after it were not lexed as following one.
-    if (std.mem.indexOfScalar(u32, p.divisions.items, start) != null) return error.ParseError;
+    const lexed = p.divisions.items[0..p.lexed_divisions];
+    if (std.sort.binarySearch(u32, lexed, start, orderOffset) != null) {
+        try p.emitError("Expected expression");
+        return error.ParseError;
+    }
 
     // Body starts after the opening `/`
     var idx: u32 = start + 1;
