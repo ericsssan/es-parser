@@ -3653,8 +3653,94 @@ test "issue #155 namespace bodies take the await context of the enclosing functi
     }
 }
 
-// The reference reads two divisions. The lexer has already made a regex, which
-// is kept as the operand so the file still parses.
+fn expectAwaitDivisions(source: []const u8, lang: es_parser.token.Language, is_module: bool, divisions: usize, regexes: usize) !void {
+    errdefer std.debug.print("{s} {s} (module={}): {s}\n", .{ "await division", @tagName(lang), is_module, source });
+    var lexer = try Lexer.tokenizeWithOptions(testing.allocator, source, lang, is_module);
+    defer lexer.deinit(testing.allocator);
+    var tree = try dumpChecked(Parser.parseWithOptions(testing.allocator, source, lexer.tokens.slice(), .{
+        .language = lang,
+        .is_module = is_module,
+        .emit_events = true,
+    }));
+    defer tree.deinit(testing.allocator);
+    try expectNoErrors(&tree);
+    var found_divisions: usize = 0;
+    var found_regexes: usize = 0;
+    for (0..tree.nodes.len) |i| switch (tree.nodeTag(@enumFromInt(i))) {
+        .divide => found_divisions += 1,
+        .regex_literal => found_regexes += 1,
+        else => {},
+    };
+    try testing.expectEqual(divisions, found_divisions);
+    try testing.expectEqual(regexes, found_regexes);
+}
+
+test "issue #143 await divides in a plain function or method inside an async one" {
+    for ([_]es_parser.token.Language{ .js, .jsx, .ts, .tsx }) |lang| {
+        for ([_][]const u8{
+            "async () => ({ m() { return await/a/g } })",
+            "async () => { function f() { return await/a/g } }",
+            "async function o() { ({ m() { await / a / g } }) }",
+            "async function o() { function f() { await/a/g; } }",
+            "async function o() { (function () { x = new await / a / g }) }",
+        }) |source| try expectAwaitDivisions(source, lang, false, 2, 0);
+        // The misread regex runs into a comment, a string or a template.
+        for ([_][]const u8{
+            "async () => { function f() { return await / 2 // half\n } }",
+            "async () => { function f() { return await / 2 + '/' } }",
+            "async () => { function f() { return `${await / 2}/` } }",
+        }) |source| try expectAwaitDivisions(source, lang, false, 1, 0);
+        try expectAwaitDivisions(
+            "async () => { function f() { await / 2; await / 3 } await /re/g; x = /y/ }",
+            lang, false, 2, 2,
+        );
+    }
+    try expectAwaitDivisions("await/a/g", .js, false, 2, 0);
+    // Each misread regex hides the errors after it.
+    try expectAwaitDivisions(
+        \\function f() {
+        \\x = await / 2 + '/';
+        \\x = await / 2 + '/';
+        \\x = await / 2 + '/';
+        \\x = await / 2 + '/';
+        \\x = await / 2 + '/';
+        \\x = await / 2 + '/';
+        \\x = await / 2 + '/';
+        \\x = await / 2 + '/';
+        \\}
+        \\async function g() { await /re/g }
+        ,
+        .js, false, 8, 1,
+    );
+    // Past the limit on lexing again, the source is rejected.
+    const long = "function f() {\n" ++ "x = await / 2 + '/';\n" ++ "x = await / 2 + '/';\n";
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, long);
+    for (0..40) |_| try source.appendSlice(testing.allocator, "x = await / 2 + '/';\n");
+    try source.appendSlice(testing.allocator, "}");
+    var lexer = try Lexer.tokenize(testing.allocator, source.items);
+    defer lexer.deinit(testing.allocator);
+    try testing.expectError(error.ParseError, Parser.parse(testing.allocator, source.items, lexer.tokens.slice()));
+}
+
+test "issue #143 await still takes a regular expression in async functions and modules" {
+    for ([_]es_parser.token.Language{ .js, .ts }) |lang| {
+        for ([_]bool{ false, true }) |is_module| {
+            for ([_][]const u8{
+                "async function f() { await /a/g }",
+                "async () => { await /a/g }",
+                "x = { async m() { await /a/g } }",
+                "class C { async m() { await /a/g } }",
+                "function f() { return async () => await /a/g }",
+            }) |source| try expectAwaitDivisions(source, lang, is_module, 0, 1);
+        }
+        try expectAwaitDivisions("await /a/g", lang, true, 0, 1);
+    }
+}
+
+// TypeScript reads two divisions in a function. At the top level of a file not
+// parsed as a module the regex is kept as the operand.
 test "issue #155 a slash after await outside an await context is not an error" {
     for ([_][]const u8{
         "x = await /a/g", "await /re/g", "function f() { await /a/g }",

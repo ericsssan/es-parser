@@ -39,6 +39,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`await` used as a name can be divided (#143).** In a plain function or
+  object method inside an async function, and in sloppy JavaScript scripts,
+  `await/a/g` is two divisions; it was lexed as a regular expression. TypeScript
+  reads the divisions in any non-async function. The parser
+  lexes such a file again, so read tokens from `Ast.tokens`.
+
 - **`return` inside `with` in JavaScript (#138).** In JavaScript, `return`
   inside a `with` statement but outside any function is now an error in scripts
   parsed without `global_return`, and inside a class static block with or

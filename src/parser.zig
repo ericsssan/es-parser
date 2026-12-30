@@ -674,6 +674,9 @@ pub const Parser = struct {
     jsx_has_factory_site: bool = false,
     /// Same, for `<>…</>` and the fragment factory name.
     jsx_has_fragment_site: bool = false,
+    /// Offsets of the slashes to lex as division on the next pass, owned by
+    /// `parseInternal`. See `requireDivisionAfterAwait`.
+    divisions: *std.ArrayList(u32),
 
     // ────────────────────────────────────────────────────────────
     // Public API
@@ -821,6 +824,11 @@ pub const Parser = struct {
         return out;
     }
 
+    /// The lexer has no function context, so it always starts a regular
+    /// expression after `await`. Where a pass finds `await` used as a name, the
+    /// source is lexed again with those slashes as division and parsed afresh.
+    /// A misread regex can hide the next one, so this can take several passes;
+    /// past `max_relexes` the source is rejected, which bounds the work.
     fn parseInternal(
         allocator: std.mem.Allocator,
         source: []const u8,
@@ -836,7 +844,64 @@ pub const Parser = struct {
         jsx_pragma: ?[]const u8,
         jsx_fragment_name: ?[]const u8,
     ) !Ast {
+        var divisions: std.ArrayList(u32) = .empty;
+        defer divisions.deinit(allocator);
+        var relexed: TokenList = .empty;
+        defer relexed.deinit(allocator);
+        var pass_tokens = tokens;
+        const max_relexes = 16;
+        var relexes: u8 = 0;
+        while (true) : (relexes += 1) {
+            const known = divisions.items.len;
+            var result = parsePass(allocator, source, pass_tokens, language, is_module_file, global_return, is_strict_mode, events_out, emit_events, annex_b, experimental_decorators, jsx_pragma, jsx_fragment_name, &divisions);
+            if (divisions.items.len == known) {
+                var tree = try result;
+                // An Ast with split tokens already owns its own buffer.
+                if (relexed.capacity > 0 and !tree.owns_tokens) {
+                    tree.owns_tokens = true;
+                    relexed = .empty;
+                }
+                return tree;
+            }
+            if (result) |*tree| {
+                tree.deinit(allocator);
+                if (events_out) |out| {
+                    out.deinit(allocator);
+                    out.* = .{};
+                }
+            } else |err| if (err == error.OutOfMemory) return err;
+            if (relexes == max_relexes) return error.ParseError;
+
+            std.mem.sort(u32, divisions.items, {}, std.sort.asc(u32));
+            const next = try scalar_lexer.tokenizeScalarWithOptions(allocator, source, language, .{
+                .is_module = is_module_file,
+                .annex_b = annex_b,
+                .division_at = divisions.items,
+            });
+            relexed.deinit(allocator);
+            relexed = next;
+            pass_tokens = relexed.slice();
+        }
+    }
+
+    fn parsePass(
+        allocator: std.mem.Allocator,
+        source: []const u8,
+        tokens: TokenList.Slice,
+        language: Language,
+        is_module_file: bool,
+        global_return: bool,
+        is_strict_mode: bool,
+        events_out: ?*ScopeEventStream,
+        emit_events: bool,
+        annex_b: bool,
+        experimental_decorators: bool,
+        jsx_pragma: ?[]const u8,
+        jsx_fragment_name: ?[]const u8,
+        divisions: *std.ArrayList(u32),
+    ) !Ast {
         var p = Parser{
+            .divisions = divisions,
             .stack_base = @frameAddress(),
             .source = source,
             .tokens = tokens,
@@ -899,8 +964,8 @@ pub const Parser = struct {
         defer p.extra_data.deinit(allocator);
         defer p.scratch.deinit(allocator);
         defer p.parent_fixups.deinit(allocator);
-        // If events were requested, hand the stream back; otherwise free it.
-        defer if (events_out == null) p.scope_events.deinit(allocator);
+        // A stream handed back through `events_out` is reset first.
+        defer p.scope_events.deinit(allocator);
         defer if (p.ref_event_idx.len > 0) allocator.free(p.ref_event_idx);
         defer if (p.node_end_toks.len > 0) allocator.free(p.node_end_toks);
         defer p.private_decls.deinit(allocator);
@@ -8840,6 +8905,13 @@ pub const Parser = struct {
         return self.in_async and (self.in_function or self.in_fn_params or self.in_ts_namespace);
     }
 
+    /// Called with `await` current and about to be read as a name: a regular
+    /// expression lexed right after it is really a division.
+    pub fn requireDivisionAfterAwait(self: *Parser) !void {
+        if (self.peekAt(1) != .regex_literal) return;
+        try self.divisions.append(self.gpa, self.tokenStart(self.tokIdx() + 1));
+    }
+
     /// Directly in a class static block, outside any function nested in it.
     pub fn inStaticBlockScope(self: *const Parser) bool {
         return self.in_static_block and !self.in_function and !self.in_fn_params;
@@ -9978,6 +10050,7 @@ pub const Parser = struct {
         extra_len: usize,
         ev_mark: u32,
         split_mark: TokenSplitMark,
+        division_len: usize,
     };
 
     pub fn saveSpeculative(self: *const Parser) SpeculativeState {
@@ -9988,11 +10061,13 @@ pub const Parser = struct {
             .extra_len = self.extra_data.items.len,
             .ev_mark = self.eventMark(),
             .split_mark = self.markTokenSplits(),
+            .division_len = self.divisions.items.len,
         };
     }
 
     pub fn restoreSpeculative(self: *Parser, s: SpeculativeState) void {
         self.restoreTokenSplits(s.split_mark);
+        self.divisions.shrinkRetainingCapacity(s.division_len);
         self.tok_i = s.tok_i;
         self.truncateDiagnostics(s.diag_len);
         self.truncateNodes(@intCast(s.nodes_len));

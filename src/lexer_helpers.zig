@@ -60,6 +60,10 @@ pub const TokenizeOptions = struct {
     annex_b: bool = true,
     /// When non-null, the scalar lexer records comment spans here (trivia).
     comment_sink: ?*CommentSink = null,
+    /// Sorted byte offsets of `/` characters to read as division even though a
+    /// regular expression could start there. The parser fills this in after
+    /// finding `await` used as a name.
+    division_at: []const u32 = &.{},
 };
 
 /// Scan to the end of a `/*…*/` block comment. `has_nl` reports whether the

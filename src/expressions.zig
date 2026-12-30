@@ -649,13 +649,15 @@ fn parseAwaitExpression(p: *Parser) Error!NodeIndex {
             const operand_follows = !p.newlines_ptr[p.tok_i + 1] and
                 (nxt == .identifier or nxt == .escaped_keyword or nxt.isKeyword() or
                 nxt == .number_literal or nxt == .bigint_literal or nxt == .string_literal);
-            // The lexer reads a `/` after `await` as the start of a regex, so
-            // there is no division to fall back to: keep it as the operand.
-            if (!operand_follows and (static_block or nxt != .regex_literal)) {
+            // The lexer reads a `/` after `await` as the start of a regex. In
+            // a function that is a division; elsewhere keep it as the operand.
+            const keep_regex = nxt == .regex_literal and !static_block and !p.in_function and !p.in_fn_params;
+            if (!operand_follows and !keep_regex) {
                 if (static_block) {
                     try p.emitError("'await' is not allowed as an identifier in static initialization block");
                     return error.ParseError;
                 }
+                try p.requireDivisionAfterAwait();
                 return parseIdentifierRef(p);
             }
         }
@@ -672,6 +674,7 @@ fn parseAwaitExpression(p: *Parser) Error!NodeIndex {
             return error.ParseError;
         }
         // `await` used outside async context — treat as identifier reference.
+        try p.requireDivisionAfterAwait();
         return parseIdentifierRef(p);
     }
     // await expressions are forbidden inside async parameter lists.
@@ -2610,7 +2613,10 @@ pub fn parsePrimaryExpression(p: *Parser) Error!NodeIndex {
         .kw_await => if (if (p.is_ts)
             !p.tsAwaitContext()
         else
-            !p.is_module and !p.in_async and !(p.in_static_block and !p.in_function)) try parseIdentifierOrArrow(p) else {
+            !p.is_module and !p.in_async and !(p.in_static_block and !p.in_function)) blk: {
+            try p.requireDivisionAfterAwait();
+            break :blk try parseIdentifierOrArrow(p);
+        } else {
             try p.emitError("Expected expression");
             return p.makeErrorNode();
         },
@@ -2882,6 +2888,10 @@ fn rescanSlashAsRegex(p: *Parser) Error!NodeIndex {
     const slash_tok: u32 = p.tokIdx();
     const start = p.tokenStart(slash_tok);
     const source = p.source;
+
+    // A slash forced to division must not turn into a regex again: the tokens
+    // after it were not lexed as following one.
+    if (std.mem.indexOfScalar(u32, p.divisions.items, start) != null) return error.ParseError;
 
     // Body starts after the opening `/`
     var idx: u32 = start + 1;

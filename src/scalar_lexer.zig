@@ -577,6 +577,10 @@ pub fn tokenizeScalarWithOptions(
     return tokenizeScalarImpl(false, alloc, src, language, opts);
 }
 
+fn orderOffset(a: u32, b: u32) std.math.Order {
+    return std.math.order(a, b);
+}
+
 fn tokenizeScalarImpl(
     comptime jsx_text_mode: bool,
     alloc: std.mem.Allocator,
@@ -878,7 +882,9 @@ fn tokenizeScalarImpl(
                     continue;
                 }
                 // Not a comment: regex literal (if allowed) or slash operator.
-                if (Lex.regexAllowed(prev) and !(is_jsx and (prev == .less_than or prev == .greater_than))) {
+                if (Lex.regexAllowed(prev) and !(is_jsx and (prev == .less_than or prev == .greater_than)) and
+                    !(prev == .kw_await and std.sort.binarySearch(u32, opts.division_at, start, orderOffset) != null))
+                {
                     tag = .regex_literal;
                     i = Lex.regexEnd(src, start);
                 } else {
