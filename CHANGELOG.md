@@ -136,14 +136,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`typeof object`), and `export { x }`, `export default x` and `export = x`
   take either. The superclass of a TypeScript class expression is now parsed as
   an expression, as in a class declaration: it is a `read` reference rather than
-  a `type_read`, and type syntax such as `extends A[]` is an error.
+  a `type_read`, and type syntax such as `extends A[]` is an error. Other
+  expressions after `extends`, such as `class extends a > b {}` and
+  `class extends a = b {}`, are now accepted, as they are in a class declaration.
 
 - **The JSX factory reference reaches every kind of binding (#77).** `const h`,
   `function h` and parameters now get it, as imports do, and so does the
   `@jsxFrag` / `jsx_fragment_name` binding. The name is resolved from the scope
-  of the first JSX element that sees a binding, so an inner binding that shadows
-  an import receives the reference. The reference's scope is the one that
-  declares the binding. `scope_events.EventKind` has a new `jsx_factory` variant,
+  of every JSX element, and each binding found gets one reference. In
+  `xs.map(h => <li>{h}</li>); <div/>;` both the parameter `h` and an imported
+  `h` are therefore used. An import that is shadowed at every element gets none.
+  The reference's scope is the one that declares the binding. `scope_events.EventKind` has a new `jsx_factory` variant,
   and `Ast` carries the factory names.
 
 - **Names spelled with `\u` escapes are compared by value (#76).** `a` and

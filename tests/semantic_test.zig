@@ -1830,19 +1830,19 @@ test "JSX factory reference reaches any binding of the name (#77)" {
 }
 
 test "JSX factory reference follows scope from the JSX (#77)" {
-    // The inner `h` is the factory of the first element, and the file gets one reference.
-    try expectJsxReads("/** @jsx h */ import { h } from 'p'; function f() { const h = 1; return <div/>; } <p/>;", "h", &.{ 0, 1 });
-    try expectJsxReads("/** @jsx h */ import { h } from 'p'; function f() { return <div/>; } function g() { const h = 2; return <p/>; }", "h", &.{ 1, 0 });
+    // Each binding that is the factory of some element gets one reference.
+    try expectJsxReads("/** @jsx h */ import { h } from 'p'; function f() { const h = 1; return <div/>; } <p/>;", "h", &.{ 1, 1 });
+    try expectJsxReads("/** @jsx h */ import { h } from 'p'; function f() { return <div/>; } function g() { const h = 2; return <p/>; }", "h", &.{ 1, 1 });
     // A binding that is not visible from any JSX is not the factory.
     try expectJsxReads("/** @jsx h */ function f() { const h = 1; } <div/>;", "h", &.{0});
-    // The next element is tried when nothing is bound at the first one.
+    // An element where nothing is bound adds no reference.
     try expectJsxReads("/** @jsx h */ <div/>; function f() { const h = 1; return <p/>; }", "h", &.{1});
     // A type declaration does not shadow the value.
     try expectJsxReads("/** @jsx h */ const h = 1; function f() { interface h {} return <div/>; }", "h", &.{ 1, 0 });
     try expectJsxReads("/** @jsx h */ type h = 1; <div/>;", "h", &.{0});
     try expectJsxReads("/** @jsx h */ import type h from 'p'; <div/>;", "h", &.{0});
     try expectJsxReads("/** @jsx h */ import type * as h from 'p'; <div/>;", "h", &.{0});
-    // The fragment factory is looked up separately, from the first fragment.
+    // The fragment factory is looked up separately, from the fragments only.
     const src = "/** @jsx h */ /** @jsxFrag F */ import { h, F } from 'p'; <div/>; function g(F) { return <></>; }";
     try expectJsxReads(src, "h", &.{1});
     try expectJsxReads(src, "F", &.{ 0, 1 });
@@ -1880,7 +1880,50 @@ test "JSX factory in a parameter default does not see the function body (#77)" {
     // The body still sees its own declarations.
     try expectJsxReads(imported ++ "function f(a = 1) { <a/>; var h }", "h", &.{ 0, 1 });
     try expectJsxReads(imported ++ "const f = (a = 1) => { <a/>; var h };", "h", &.{ 0, 1 });
-    try expectJsxReads(imported ++ "function f(a = <a/>) { var h; return <p/>; }", "h", &.{ 1, 0 });
+    try expectJsxReads(imported ++ "function f(a = <a/>) { var h; return <p/>; }", "h", &.{ 1, 1 });
+}
+
+test "each binding used as the JSX factory gets one reference" {
+    // An element under a shadowing binding comes before the import's.
+    try expectJsxReads("/** @jsx h */ import h from './h'; xs.map(h => <li>{h}</li>); export const box = () => <div/>;", "h", &.{ 1, 2 });
+    try expectJsxReads("/** @jsx h */ import * as h from './h'; xs.map(h => <li>{h}</li>); export const box = () => <div/>;", "h", &.{ 1, 2 });
+    try expectJsxReads("import React from 'react'; function A(React) { return <a/> } function B() { return <b/> }", "React", &.{ 1, 1 });
+    try expectJsxReads("import React from 'react'; function A(React) { return <></> } function B() { return <></> }", "React", &.{ 1, 1 });
+    // The fragment factory, named separately.
+    const frag = "/** @jsx h */ /** @jsxFrag F */ import { h, F } from './h'; ";
+    try expectJsxReads(frag ++ "function A(F) { return <></> } function B() { return <></> }", "F", &.{ 1, 1 });
+    try expectJsxReads(frag ++ "function A(F) { return <></> } function B() { return <></> }", "h", &.{1});
+    try expectJsxReads(frag ++ "function A(F) { return <></> } function B() { return <b/> }", "F", &.{ 0, 1 });
+
+    // More elements do not add references.
+    try expectJsxReads("import React from 'react'; const a = <><a/><b/></>; { <c/>; { <d/>; } } function f() { return <e/>; } <g/>;", "React", &.{1});
+    try expectJsxReads("import React from 'react'; function f(React) { <a/>; { <b/>; } return () => <c/>; } <d/>; function g() { <e/>; } <i/>;", "React", &.{ 1, 1 });
+    // An import that every element shadows is unused.
+    try expectJsxReads("import React from 'react'; function A(React) { return <a/> }", "React", &.{ 0, 1 });
+    // A type-only import gets none, and other bindings still do.
+    try expectJsxReads("/** @jsx h */ import type h from 'p'; <a/>; function f(h) { return <b/>; }", "h", &.{ 0, 1 });
+
+    // Parameter defaults and bodies of one function are looked up separately.
+    const imported = "/** @jsx h */ import { h } from 'p'; ";
+    try expectJsxReads(imported ++ "const x = function h(a = <a/>) { var h; <b/>; }; <c/>;", "h", &.{ 1, 1, 1 });
+    try expectJsxReads(imported ++ "function f(a = <a/>, b = () => <b/>) { var h; { <c/>; } } <d/>;", "h", &.{ 1, 1 });
+}
+
+test "a JSX factory reference has the scope of its binding" {
+    var r = try analyzeTsxModuleSource("import React from 'react'; function A(React) { return <a/> } function B() { return <b/> }");
+    defer r.deinit(testing.allocator);
+    var found: usize = 0;
+    for (r.symbols.list.items(.name), 0..) |name, i| {
+        if (!std.mem.eql(u8, name, "React")) continue;
+        const sym = SymbolId.fromInt(@intCast(i));
+        const range = r.symbols.getRefRange(sym);
+        try testing.expectEqual(1, range.len());
+        const ref_id = r.ref_by_sym[range.start];
+        try testing.expectEqual(r.symbols.getScope(sym), r.references.getScope(ref_id));
+        try testing.expectEqual(r.symbols.list.items(.decl_node)[i], r.references.list.items(.node_id)[ref_id.toInt()]);
+        found += 1;
+    }
+    try testing.expectEqual(2, found);
 }
 
 test "JSX factory reference to an enum is on its declaration (#77)" {

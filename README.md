@@ -132,13 +132,12 @@ Pragmas override these options, as in Babel and TypeScript:
 `jsx_pragma = null`) or `@jsxRuntime classic` (uses `jsx_pragma`, or `"React"`
 if that is null).
 
-The factory name is looked up from the scope of the first JSX element or
-fragment, and the fragment factory name from the first fragment, as
-`@typescript-eslint/scope-manager` does, so any binding can match: an import, a
-`const`, a function or a parameter. A binding declared after the JSX matches too,
-though a parameter default does not see declarations in the function body. There
-is one reference per file for each factory. If nothing binds the name there, the
-next element or fragment is tried; if none does, no reference is added. Type
+The factory name is looked up from the scope of each JSX element and fragment,
+and the fragment factory name from each fragment, so any binding can match: an
+import, a `const`, a function or a parameter. A binding declared after the JSX
+matches too, though a parameter default does not see declarations in the function
+body. Each binding found this way gets one reference per factory, however many
+elements use it. If nothing binds the name, no reference is added. Type
 declarations, `import type` and inline `type` specifiers never match, except
 `import type h = require("x")`, which gets the reference. For an enum the
 referenced node is the enum declaration; otherwise it is the binding identifier.
