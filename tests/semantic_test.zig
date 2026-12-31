@@ -3093,3 +3093,155 @@ test "a named class expression keeps its name and type parameters local (#168)" 
     try testing.expectEqual(ScopeKind.function, r.scopes.kind(r.symbols.getScope(method_param)));
     try testing.expectEqual(@as(u32, 2), r.symbols.getRefRange(method_param).len());
 }
+
+// ── References of `async`, parenthesized targets and JSX names ──────────────
+
+/// Check the references of `source`, in order, written as `name:kind`.
+fn expectReferences(source: []const u8, language: Language, expected: []const u8) !void {
+    var t = try Analyzed.init(source, language);
+    defer t.deinit();
+    var found: std.ArrayList(u8) = .empty;
+    defer found.deinit(testing.allocator);
+    for (0..t.r.references.count()) |i| {
+        const id = ReferenceId.fromInt(@intCast(i));
+        if (i > 0) try found.append(testing.allocator, ' ');
+        try found.appendSlice(testing.allocator, t.tree.nodeName(t.r.references.getNode(id)));
+        try found.append(testing.allocator, ':');
+        try found.appendSlice(testing.allocator, @tagName(t.r.references.getKind(id)));
+    }
+    errdefer std.debug.print("in {s}: {s}\n", .{ @tagName(language), source });
+    try testing.expectEqual(@as(usize, 0), t.tree.errors.len);
+    try testing.expectEqualStrings(expected, found.items);
+}
+
+test "async as an expression is a reference" {
+    for ([_]Language{ .js, .ts }) |language| {
+        for ([_][2][]const u8{
+            .{ "async;", "async:read" },
+            .{ "async + 1;", "async:read" },
+            .{ "async\nx;", "async:read x:read" },
+            .{ "async\nfunction f() {}", "async:read" },
+            .{ "async.x;", "async:read" },
+            .{ "async = 1;", "async:write" },
+            .{ "async += 1;", "async:read_write" },
+            .{ "async++;", "async:read_write" },
+            .{ "typeof async;", "async:type_of" },
+            .{ "[async] = x;", "async:write x:read" },
+            .{ "for (async in x);", "async:write x:read" },
+            // The callee comes before its arguments.
+            .{ "async();", "async:read" },
+            .{ "async(x);", "async:read x:read" },
+            .{ "async(x, ...y);", "async:read x:read y:read" },
+            .{ "async(async(x));", "async:read async:read x:read" },
+            .{ "async(async = 1);", "async:read async:write" },
+            .{ "async((x) => x);", "async:read x:read" },
+            .{ "x ? async(y) : z;", "x:read async:read y:read z:read" },
+            .{ "x ? async : z;", "x:read async:read z:read" },
+            .{ "new async(x);", "async:read x:read" },
+        }) |case| try expectReferences(case[0], language, case[1]);
+    }
+    try expectReferences("async as T;", .ts, "async:read T:type_read");
+}
+
+test "async before a call resolves to its binding" {
+    for ([_][]const u8{
+        "function f(async) { { async(async); } }",
+        "function f(async) { { async<T>(async); } }",
+    }) |source| {
+        var t = try Analyzed.init(source, .ts);
+        defer t.deinit();
+        const param = findSymbolByKind(&t.r, "async", .parameter) orelse return error.SymbolNotFound;
+        try testing.expectEqual(@as(u32, 2), t.r.symbols.getRefRange(param).len());
+    }
+}
+
+test "async in an arrow function head is not a reference" {
+    for ([_]Language{ .js, .ts }) |language| {
+        for ([_][2][]const u8{
+            .{ "async x => x;", "x:read" },
+            .{ "async (x) => x;", "x:read" },
+            .{ "async () => 1;", "" },
+            .{ "async (x = y) => x;", "y:read x:read" },
+            .{ "async ({ x }, ...y) => x;", "x:read" },
+            .{ "async => 1;", "" },
+            .{ "(async) => 1;", "" },
+            .{ "(async, x) => x;", "x:read" },
+            .{ "(async = x) => 1;", "x:read" },
+            .{ "x(async (y) => y);", "x:read y:read" },
+            .{ "x ? async (y) => y : z;", "x:read y:read z:read" },
+        }) |case| try expectReferences(case[0], language, case[1]);
+    }
+    for ([_][2][]const u8{
+        .{ "async (x: number) => x;", "x:read" },
+        .{ "async (x): number => x;", "x:read" },
+        .{ "async (x: T = y): Promise<T> => x;", "T:type_read y:read Promise:type_read T:type_read x:read" },
+        .{ "async <T>(x: T) => x;", "T:type_read x:read" },
+        .{ "async <T>(x) => x;", "x:read" },
+        .{ "(async): number => 1;", "" },
+    }) |case| try expectReferences(case[0], .ts, case[1]);
+}
+
+test "a rejected arrow reading leaves one reference to async" {
+    // The `:` belongs to the conditional, not to a return type.
+    for ([_][2][]const u8{
+        .{ "x ? async (y) : z => z;", "x:read async:read y:read z:read" },
+        .{ "x ? (async) : z => z;", "x:read async:read z:read" },
+        .{ "x ? async(y) : z;", "x:read async:read y:read z:read" },
+        .{ "x ? async(async(y)) : z;", "x:read async:read async:read y:read z:read" },
+        .{ "async(x ? y : z);", "async:read x:read y:read z:read" },
+        .{ "async({ x: y });", "async:read y:read" },
+    }) |case| try expectReferences(case[0], .ts, case[1]);
+}
+
+test "a parenthesized target has the kind of the bare name" {
+    for ([_]Language{ .js, .ts }) |language| {
+        for ([_][2][]const u8{
+            .{ "(x) = 1;", "x:write" },
+            .{ "((x)) = 1;", "x:write" },
+            .{ "(x) = y;", "x:write y:read" },
+            .{ "(async) = 1;", "async:write" },
+            .{ "(x) += 1;", "x:read_write" },
+            .{ "((x)) ??= 1;", "x:read_write" },
+            .{ "(x)++;", "x:read_write" },
+            .{ "((x))--;", "x:read_write" },
+            .{ "++(x);", "x:read_write" },
+            .{ "--((x));", "x:read_write" },
+            .{ "typeof (x);", "x:type_of" },
+            .{ "typeof ((x));", "x:type_of" },
+            .{ "[(x)] = y;", "x:write y:read" },
+            // Only the name itself is a target.
+            .{ "(a.b) = 1;", "a:read" },
+            .{ "(a.b) += 1;", "a:read" },
+            .{ "(a[b])++;", "a:read b:read" },
+            .{ "++(a.b);", "a:read" },
+            .{ "typeof (a.b);", "a:read" },
+            .{ "typeof (a, b);", "a:read b:read" },
+            .{ "-(x);", "x:read" },
+            .{ "(x) + 1;", "x:read" },
+        }) |case| try expectReferences(case[0], language, case[1]);
+    }
+}
+
+test "a JSX name is a reference unless it names an intrinsic element" {
+    for ([_]Language{ .jsx, .tsx }) |language| {
+        for ([_][2][]const u8{
+            .{ "<Icon />;", "Icon:read" },
+            .{ "<_Icon />;", "_Icon:read" },
+            .{ "<$ />;", "$:read" },
+            .{ "<$></$>;", "$:read" },
+            .{ "<É />;", "É:read" },
+            // TypeScript compiles this to `createElement(é)`: only a-z starts an
+            // intrinsic name. typescript-eslint counts every lower-case letter
+            // as one and has no reference here. The compiled code reads the
+            // variable, so it is a reference.
+            .{ "<é />;", "é:read" },
+            .{ "<a.b />;", "a:read" },
+            .{ "<div />;", "" },
+            .{ "<my-element />;", "" },
+            .{ "<_my-element />;", "" },
+            .{ "<My-element />;", "" },
+            .{ "<a:b />;", "" },
+            .{ "<A:b />;", "" },
+        }) |case| try expectReferences(case[0], language, case[1]);
+    }
+}

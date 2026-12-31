@@ -765,9 +765,9 @@ fn jsxIdentEql(p: *Parser, a: NodeIndex, b: NodeIndex) bool {
 const std = @import("std");
 
 /// Emit a read reference for JSX component names.
-/// In JSX, uppercase-initial names (e.g. <Foo>, <Foo.Bar>) are variable
-/// references, not HTML intrinsics. We emit a .read reference so the scope
-/// analysis tracks that the variable is used.
+/// Names such as <Foo>, <_foo> and <foo.Bar> are variable references, not
+/// intrinsic elements. We emit a .read reference so the scope analysis tracks
+/// that the variable is used.
 fn emitJsxComponentRef(p: *Parser, name_node: NodeIndex) !void {
     if (!p.emit_scope_events) return;
     // The classic transform calls the factory for every element, intrinsic or not.
@@ -790,13 +790,15 @@ fn emitJsxComponentRef(p: *Parser, name_node: NodeIndex) !void {
             return; // namespaced names (foo:Bar) — no variable reference
         }
     }
-    // For direct identifiers only uppercase-initial names are components.
+    // As in TypeScript, a name that starts with a-z or contains a hyphen is an
+    // intrinsic element, and any other name is a variable, `<é />` included.
     // For member expressions the root object is always a variable reference.
     if (!is_member) {
-        const root_tok = p.node_main_token_ptr[@intFromEnum(root)];
-        const text = p.tokenText(root_tok);
-        // Intrinsic element: no component variable ref.
-        if (text.len == 0 or text[0] < 'A' or text[0] > 'Z') return;
+        const idx = @intFromEnum(root);
+        // A hyphenated name keeps its last token in `lhs`.
+        if (p.nodeData(idx).lhs != .none) return;
+        const text = p.tokenText(p.node_main_token_ptr[idx]);
+        if (text.len == 0 or std.ascii.isLower(text[0])) return;
     }
     try p.emitReference(.read, root);
 }

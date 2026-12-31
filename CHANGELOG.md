@@ -39,6 +39,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Missing and wrong references in the scope data.** Code that finds unused
+  or reassigned variables from the references now sees these:
+  - `async` used as a plain name, as in `async;`, `async(x)` or `async = 1`,
+    is a reference. The `async` of an async arrow function is not.
+  - A name in parentheses has the same reference kind as without them:
+    `(x) = 1` is a `write`, `(x) += 1`, `(x)++` and `++(x)` are `read_write`,
+    and `typeof (x)` is `type_of`. They were all `read`.
+  - JSX elements such as `<_Icon />`, `<$ />` and `<É />` read the variable of
+    that name. As in TypeScript, only names that start with `a` to `z` or
+    contain a hyphen are intrinsic elements, so `<é />` is a reference, and
+    `<My-element />` no longer counts as a use of `My`.
+
 - **`return` inside `with` in JavaScript (#138).** In JavaScript, `return`
   inside a `with` statement but outside any function is now an error in scripts
   parsed without `global_return`, and inside a class static block with or
