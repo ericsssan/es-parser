@@ -117,9 +117,9 @@ option also adds a function scope around the program, inside the global scope.
 It defaults to `false` and applies only in script mode (`.is_module = false`).
 
 JSX files (`.jsx`, `.tsx`) under the classic runtime call a factory for every
-element, so semantic analysis adds a synthetic read reference to the binding
-named by the factory. This keeps `import React from "react"` from looking
-unused or type-only. Two options control it:
+element, so semantic analysis adds a synthetic read reference to each binding
+the factory name resolves to. This keeps `import React from "react"` from
+looking unused or type-only. Two options control it:
 
 - `jsx_pragma: ?[]const u8 = "React"`: the factory root identifier, such as
   `"h"` for Preact. Set it to `null` for the automatic runtime (React 17+),
@@ -132,13 +132,12 @@ Pragmas override these options, as in Babel and TypeScript:
 `jsx_pragma = null`) or `@jsxRuntime classic` (uses `jsx_pragma`, or `"React"`
 if that is null).
 
-The factory name is looked up from the scope of the first JSX element or
-fragment, and the fragment factory name from the first fragment, as
-`@typescript-eslint/scope-manager` does, so any binding can match: an import, a
-`const`, a function or a parameter. A binding declared after the JSX matches too,
-though a parameter default does not see declarations in the function body. There
-is one reference per file for each factory. If nothing binds the name there, the
-next element or fragment is tried; if none does, no reference is added. Type
+The factory name is looked up from the scope of each JSX element and fragment,
+and the fragment factory name from each fragment, so any binding can match: an
+import, a `const`, a function or a parameter. A binding declared after the JSX
+matches too, though a parameter default does not see declarations in the function
+body. Each binding found this way gets one reference per factory, however many
+elements use it. If nothing binds the name, no reference is added. Type
 declarations, `import type` and inline `type` specifiers never match, except
 `import type h = require("x")`, which gets the reference. For an enum the
 referenced node is the enum declaration; otherwise it is the binding identifier.

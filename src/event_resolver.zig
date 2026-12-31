@@ -1171,9 +1171,9 @@ fn orderSymbolId(a: SymbolId, b: SymbolId) std.math.Order {
     return std.math.order(a.toInt(), b.toInt());
 }
 
-/// Add the implicit read of a JSX factory, as typescript-eslint's scope manager
-/// does: one per file, on the binding that `name` means at the first JSX site
-/// where it is bound. No binding, no reference.
+/// Add the implicit reads of a JSX factory: one on each binding that `name`
+/// means at some JSX site, placed at the first such site. No binding, no
+/// reference.
 fn referenceJsxName(
     name: []const u8,
     sites: []const JsxSite,
@@ -1189,6 +1189,7 @@ fn referenceJsxName(
     const scope_ids = symbols.list.items(.scope_id);
 
     var by_scope: std.AutoHashMapUnmanaged(ScopeId, JsxBinding) = .empty;
+    var binding_count: u32 = 0;
     for (names, kinds, scope_ids, 0..) |symbol_name, kind, scope_id, i| {
         switch (kind) {
             .type_decl, .interface_decl, .type_param, .implicit_global => continue,
@@ -1198,18 +1199,29 @@ fn referenceJsxName(
         const entry = try by_scope.getOrPut(sa, scope_id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         switch (kind) {
-            .fn_expr_name, .class_expr_name => entry.value_ptr.own_name = @intCast(i),
+            .fn_expr_name, .class_expr_name => {
+                entry.value_ptr.own_name = @intCast(i);
+                binding_count += 1;
+            },
             else => if (entry.value_ptr.declared == null) {
                 entry.value_ptr.declared = @intCast(i);
+                binding_count += 1;
             },
         }
     }
     if (by_scope.count() == 0) return;
 
+    // Scopes from which the lookup has already run, seeing every declaration.
+    var searched = try std.DynamicBitSetUnmanaged.initEmpty(sa, scopes.len());
+    var referenced: std.AutoHashMapUnmanaged(SymbolId, void) = .empty;
     for (sites) |site| {
         var scope_id = site.scope;
         var depth: u32 = 0;
         while (true) : (depth += 1) {
+            if (depth >= 32 or site.in_params >> @intCast(depth) == 0) {
+                if (searched.isSet(scope_id.toInt())) break;
+                searched.set(scope_id.toInt());
+            }
             if (by_scope.get(scope_id)) |binding| found: {
                 // A parameter default cannot see the function body.
                 const in_params = depth < 32 and site.in_params & (@as(u32, 1) << @intCast(depth)) != 0;
@@ -1223,12 +1235,14 @@ fn referenceJsxName(
                 // `erased_imports` is in declaration order, so sorted by id.
                 if (kinds[i] == .type_import_binding or
                     std.sort.binarySearch(SymbolId, erased_imports, sym_id, orderSymbolId) != null) break;
+                if ((try referenced.getOrPut(sa, sym_id)).found_existing) break;
                 const decl_node = symbols.list.items(.decl_node)[i];
                 const ref_id = try references.addReference(.read, decl_node, scope_id, .none);
                 references.list.items(.seg_id)[ref_id.toInt()] = site.seg_id;
                 references.resolve(ref_id, sym_id);
                 symbols.markRead(sym_id);
-                return;
+                if (referenced.count() == binding_count) return;
+                break;
             }
             const parent = scopes.parent(scope_id);
             if (!parent.isValid() or parent == scope_id) break;
