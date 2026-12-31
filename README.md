@@ -117,9 +117,9 @@ option also adds a function scope around the program, inside the global scope.
 It defaults to `false` and applies only in script mode (`.is_module = false`).
 
 JSX files (`.jsx`, `.tsx`) under the classic runtime call a factory for every
-element, so semantic analysis adds a synthetic read reference to the binding
-named by the factory. This keeps `import React from "react"` from looking
-unused or type-only. Two options control it:
+element, so semantic analysis adds a synthetic read reference to each binding
+the factory name resolves to. This keeps `import React from "react"` from
+looking unused or type-only. Two options control it:
 
 - `jsx_pragma: ?[]const u8 = "React"`: the factory root identifier, such as
   `"h"` for Preact. Set it to `null` for the automatic runtime (React 17+),

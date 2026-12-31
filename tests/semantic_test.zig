@@ -1907,6 +1907,8 @@ test "each binding used as the JSX factory gets one reference" {
     const imported = "/** @jsx h */ import { h } from 'p'; ";
     try expectJsxReads(imported ++ "const x = function h(a = <a/>) { var h; <b/>; }; <c/>;", "h", &.{ 1, 1, 1 });
     try expectJsxReads(imported ++ "function f(a = <a/>, b = () => <b/>) { var h; { <c/>; } } <d/>;", "h", &.{ 1, 1 });
+    // Both find the parameter, which still gets one reference.
+    try expectJsxReads("/** @jsx h */ import { h } from 'p'; function f(h, a = <a/>) { <b/>; }", "h", &.{ 0, 1 });
 }
 
 test "a JSX factory reference has the scope of its binding" {
