@@ -1730,6 +1730,24 @@ pub const Parser = struct {
         self.ref_event_idx[@intFromEnum(node)] = event_idx + 1;
     }
 
+    /// Keep a place in the event stream for a reference that `fillReference` may
+    /// put there later.
+    pub fn reserveReference(self: *Parser) !u32 {
+        const event_idx = self.eventMark();
+        if (self.emit_scope_events) try self.evPush(.{ .kind = .nop, .aux = 0, .node = 0 });
+        return event_idx;
+    }
+
+    pub fn fillReference(self: *Parser, event_idx: u32, kind: ReferenceKindU8, node: NodeIndex) void {
+        if (!self.emit_scope_events) return;
+        self.ev_ptr[event_idx] = .{
+            .kind = .reference,
+            .aux = @intFromEnum(kind),
+            .node = @intFromEnum(node),
+        };
+        self.ref_event_idx[@intFromEnum(node)] = event_idx + 1;
+    }
+
     /// Set `scope_events_mod.ref_pad` bits on the reference event of `node`. Does
     /// nothing for a node that is not itself a reference.
     pub fn setReferencePad(self: *Parser, node: NodeIndex, bits: u16) void {
@@ -2067,8 +2085,7 @@ pub const Parser = struct {
     /// for `node` and upgrade its kind — used by the assignment parser to turn
     /// a speculative `.read` into `.write` / `.read_write` once we see `=` / `+=`.
     ///
-    /// Searches up to `max_back` events to handle compound expressions where
-    /// the target identifier may be wrapped (e.g. `(x) = 1`).
+    /// `node` is the identifier itself, without the parentheses of `(x) = 1`.
     pub fn upgradeReferenceKind(self: *Parser, node: NodeIndex, new_kind: ReferenceKindU8) void {
         if (!self.emit_scope_events) return;
         const node_u32 = @intFromEnum(node);

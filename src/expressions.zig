@@ -51,6 +51,13 @@ pub fn unwrapGrouping(p: *const Parser, node: NodeIndex) UnwrapResult {
     return .{ .node = current, .tag = tag };
 }
 
+/// Set the kind of the reference that `operand` is, also in parentheses.
+fn upgradeOperandReference(p: *Parser, operand: NodeIndex, kind: @import("reference.zig").ReferenceKind) void {
+    if (operand == .none) return;
+    const inner = unwrapGrouping(p, operand);
+    if (inner.tag == .identifier) p.upgradeReferenceKind(inner.node, kind);
+}
+
 // ── Precedence ────────────────────────────────────────────────────────
 
 pub const Precedence = enum(u8) {
@@ -567,15 +574,9 @@ fn parseUnaryOp(p: *Parser, node_tag: Node.Tag) Error!NodeIndex {
     // Delete/typeof/void are read-only — leave the reference as `.read`, but
     // typeof gets marked separately by event consumer via kind.
     if (node_tag == .prefix_inc or node_tag == .prefix_dec) {
-        if (operand != .none and p.node_tags_ptr[operand.toInt()] == .identifier) {
-            const RK = @import("reference.zig").ReferenceKind;
-            p.upgradeReferenceKind(operand, RK.read_write);
-        }
+        upgradeOperandReference(p, operand, .read_write);
     } else if (node_tag == .typeof_expr) {
-        if (operand != .none and p.node_tags_ptr[operand.toInt()] == .identifier) {
-            const RK = @import("reference.zig").ReferenceKind;
-            p.upgradeReferenceKind(operand, RK.type_of);
-        }
+        upgradeOperandReference(p, operand, .type_of);
     }
 
     return p.addNode(.{
@@ -620,10 +621,7 @@ fn parsePostfixUpdate(p: *Parser, operand: NodeIndex, postfix_tag: TokenTag) Err
     const tok = p.advance();
 
     // Postfix `x++` / `x--` reads and writes `x`.
-    if (op_tag == .identifier) {
-        const RK = @import("reference.zig").ReferenceKind;
-        p.upgradeReferenceKind(operand, RK.read_write);
-    }
+    upgradeOperandReference(p, operand, .read_write);
 
     return p.addNode(.{
         .tag = node_tag,
@@ -3165,6 +3163,17 @@ fn parseIdentifierOrArrow(p: *Parser) Error!NodeIndex {
     return node;
 }
 
+/// `async`, already consumed, as a plain name.
+fn parseAsyncIdentifier(p: *Parser, async_tok: TokenIndex) Error!NodeIndex {
+    const node = try p.addNode(.{
+        .tag = .identifier,
+        .main_token = async_tok,
+        .data = .{ .lhs = .none, .rhs = .none },
+    });
+    try p.emitReference(.read, node);
+    return node;
+}
+
 // ── async expression or identifier ───────────────────────────────
 // `async` is a keyword token (.kw_async).  It can appear as:
 //   1. `async function ...`  → async function expression
@@ -3177,11 +3186,7 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
 
     // Must be on the same line to be an async prefix (ASI rule).
     if (p.isOnNewLine()) {
-        return p.addNode(.{
-            .tag = .identifier,
-            .main_token = async_tok,
-            .data = .{ .lhs = .none, .rhs = .none },
-        });
+        return parseAsyncIdentifier(p, async_tok);
     }
 
     const next_tag = p.peek();
@@ -3231,11 +3236,7 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
         // checkpoint/restore mechanism.  For now, emit `async` as
         // identifier and re-parse from ident_tok.
         p.putBack(ident_tok);
-        return p.addNode(.{
-            .tag = .identifier,
-            .main_token = async_tok,
-            .data = .{ .lhs = .none, .rhs = .none },
-        });
+        return parseAsyncIdentifier(p, async_tok);
     }
 
     // `async => expr` — async used as a parameter name in arrow function
@@ -3244,11 +3245,7 @@ fn parseAsyncExpressionOrIdentifier(p: *Parser) Error!NodeIndex {
     }
 
     // Standalone `async` as identifier.
-    return p.addNode(.{
-        .tag = .identifier,
-        .main_token = async_tok,
-        .data = .{ .lhs = .none, .rhs = .none },
-    });
+    return parseAsyncIdentifier(p, async_tok);
 }
 
 // ── async function expression ────────────────────────────────────
@@ -3378,6 +3375,10 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
         if (try tryArrow(p, p.nodes.len, param_ev_mark, &typed)) |arrow| return arrow;
     }
 
+    // Whether this is a call is known only after the arguments. The reference to
+    // the callee comes before theirs, so keep its place.
+    const callee_ev = try p.reserveReference();
+
     // Collect inner expressions into scratch space.
     const first_node = p.nodes.len;
     const scratch_top = p.scratchLen();
@@ -3433,6 +3434,7 @@ fn parseAsyncParenArrowOrCall(p: *Parser, async_tok: TokenIndex, type_params: as
         .main_token = async_tok,
         .data = .{ .lhs = .none, .rhs = .none },
     });
+    p.fillReference(callee_ev, .read, callee);
 
     const args = p.scratchSlice(scratch_top);
     for (args) |raw| p.checkCoverInitializedNameFast(NodeIndex.fromInt(raw));
@@ -6420,11 +6422,8 @@ fn parseAssignment(p: *Parser, left: NodeIndex) Error!NodeIndex {
     // Upgrade the LHS reference event kind from the speculative `.read` that
     // parseIdentifierRef emitted to the actual write kind. Plain `=` → .write;
     // compound ops (`+=`, `*=`, etc.) → .read_write.
-    // `(x) = 1` wraps the identifier in a grouping — walk back further.
     if (effective_left_tag == .identifier) {
-        const RK = @import("reference.zig").ReferenceKind;
-        const ref_kind: RK = if (op_tag == .equal) .write else .read_write;
-        p.upgradeReferenceKind(left, ref_kind);
+        upgradeOperandReference(p, left, if (op_tag == .equal) .write else .read_write);
     }
 
     // Plain `=` may need the LHS converted to a pattern.
